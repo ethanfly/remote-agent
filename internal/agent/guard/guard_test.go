@@ -118,3 +118,31 @@ func TestResolvePathWildcardAllFolders(t *testing.T) {
 		}
 	}
 }
+
+func TestFullControlNeedsApproval(t *testing.T) {
+	p := proto.DefaultDevicePolicy()
+	p.FullControl = true
+	p.RequireLocalHighRisk = true
+	p.AutoApproveRead = false
+	p.AutoApproveWrite = false
+	p.AutoApproveShell = false
+
+	cases := []struct {
+		tool string
+		risk proto.RiskLevel
+	}{
+		{proto.ToolFSRead, proto.RiskLow},
+		{proto.ToolFSRead, proto.RiskHigh},
+		{proto.ToolFSWrite, proto.RiskMedium},
+		{proto.ToolShellExec, proto.RiskMedium},
+		{proto.ToolShellExec, proto.RiskHigh},
+		{proto.ToolShellExec, proto.RiskCritical},
+		{"unknown.tool", proto.RiskCritical},
+	}
+	for _, tc := range cases {
+		need, reqLocal := NeedsApproval(tc.tool, tc.risk, p)
+		if need || reqLocal {
+			t.Errorf("full_control=true for %s (%s): got (%v, %v), want (false, false)", tc.tool, tc.risk, need, reqLocal)
+		}
+	}
+}

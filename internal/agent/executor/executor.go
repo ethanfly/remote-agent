@@ -522,6 +522,7 @@ func runRipgrep(ctx context.Context, rgPath, root string, a proto.SearchGrepArgs
 	args = append(args, "-e", a.Pattern, "--", root)
 
 	cmd := exec.CommandContext(ctx, rgPath, args...)
+	hideSubprocessWindow(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError

@@ -154,3 +154,57 @@ type ModelProfile struct {
 	CreatedAt    int64   `json:"created_at"`
 	UpdatedAt    int64   `json:"updated_at"`
 }
+
+type AgentSkill struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Content     string `json:"content"`
+	Source      string `json:"source"` // "manual" | "openviking"
+	SourceURI   string `json:"source_uri,omitempty"`
+	Enabled     bool   `json:"enabled"`
+	CreatedBy   string `json:"created_by,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+type MCPServer struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Transport  string   `json:"transport"` // "http" | "sse" | "stdio"
+	URL        string   `json:"url"`
+	HeadersEnc string   `json:"-"`
+	HasHeaders bool     `json:"has_headers"`
+	HeaderKeys []string `json:"header_keys,omitempty"`
+	Command    string   `json:"command"`
+	Args       []string `json:"args"`
+	EnvEnc     string   `json:"-"`
+	HasEnv     bool     `json:"has_env"`
+	EnvKeys    []string `json:"env_keys,omitempty"`
+	Enabled    bool     `json:"enabled"`
+	ToolCount  int      `json:"tool_count"`
+	LastStatus string   `json:"last_status"`
+	LastError  string   `json:"last_error,omitempty"`
+	LastSyncAt int64    `json:"last_sync_at"`
+	CreatedBy  string   `json:"created_by,omitempty"`
+	CreatedAt  int64    `json:"created_at"`
+	UpdatedAt  int64    `json:"updated_at"`
+}
+
+type MemoryConfig struct {
+	ID              string `json:"id"`
+	Provider        string `json:"provider"` // "openviking"
+	Enabled         bool   `json:"enabled"`
+	BaseURL         string `json:"base_url"`
+	Account         string `json:"account"`
+	APIKeyEnc       string `json:"-"`
+	APIKeyMasked    string `json:"api_key_masked,omitempty"`
+	HasAPIKey       bool   `json:"has_api_key"`
+	AutoRecall      bool   `json:"auto_recall"`
+	AutoSave        bool   `json:"auto_save"`
+	RecallLimit     int    `json:"recall_limit"`
+	RecallMaxTokens int    `json:"recall_max_tokens"`
+	SyncSkills      bool   `json:"sync_skills"`
+	UpdatedBy       string `json:"updated_by,omitempty"`
+	UpdatedAt       int64  `json:"updated_at"`
+}

@@ -11,6 +11,9 @@ export interface Meta {
   needs_bootstrap: boolean
   db_dialect: string
   installer_available?: boolean
+  skills_count?: number
+  mcp_count?: number
+  memory_enabled?: boolean
 }
 
 export interface User {
@@ -40,6 +43,7 @@ export interface ModelProfile {
 }
 
 export interface DevicePolicy {
+  full_control: boolean
   auto_approve_read: boolean
   auto_approve_write: boolean
   auto_approve_shell: boolean
@@ -147,4 +151,79 @@ export interface PairCodeResponse {
   download_url: string
   download_ps1_url: string
   installer_available: boolean
+}
+
+export interface AgentSkill {
+  id: string
+  name: string
+  description: string
+  content: string
+  source: 'manual' | 'openviking' | string
+  source_uri?: string
+  enabled: boolean
+  created_by?: string
+  created_at: number
+  updated_at: number
+}
+
+export interface MCPToolInfo {
+  name: string
+  description?: string
+  inputSchema?: Record<string, unknown>
+}
+
+export interface MCPServer {
+  id: string
+  name: string
+  transport: 'http' | 'sse' | 'stdio' | string
+  url: string
+  has_headers: boolean
+  header_keys?: string[]
+  command: string
+  args: string[]
+  has_env: boolean
+  env_keys?: string[]
+  enabled: boolean
+  tool_count: number
+  last_status: string
+  last_error?: string
+  last_sync_at: number
+  created_by?: string
+  created_at: number
+  updated_at: number
+}
+
+export interface MemoryConfig {
+  id: string
+  provider: string
+  enabled: boolean
+  base_url: string
+  account: string
+  api_key_masked?: string
+  has_api_key: boolean
+  auto_recall: boolean
+  auto_save: boolean
+  recall_limit: number
+  recall_max_tokens: number
+  sync_skills: boolean
+  updated_by?: string
+  updated_at: number
+}
+
+export interface MemoryStatusResult {
+  ok: boolean
+  initialized: boolean
+  user: string
+  total_memories: number
+  by_category?: Record<string, number>
+  latency_ms: number
+  error?: string
+}
+
+export interface MemorySearchHit {
+  context_type: string
+  uri: string
+  level: number
+  score: number
+  abstract: string
 }

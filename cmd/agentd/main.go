@@ -53,6 +53,7 @@ func main() {
 
 	sub := os.Args[1]
 	args := os.Args[2:]
+	attachConsoleForCLI(sub)
 	switch sub {
 	case "pair":
 		pairCmd(args)

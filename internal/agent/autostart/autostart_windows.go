@@ -8,7 +8,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+
+	"golang.org/x/sys/windows"
 )
+
+func hideCmd(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
+}
 
 const taskName = "RemoteAgentDaemon"
 
@@ -41,6 +51,7 @@ func InstallForBinary(exe, configPath string) error {
 	}
 	tr := fmt.Sprintf(`wscript.exe //B //Nologo "%s"`, vbsPath)
 	cmd := exec.Command("schtasks", "/Create", "/F", "/TN", taskName, "/SC", "ONLOGON", "/RL", "LIMITED", "/TR", tr)
+	hideCmd(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("schtasks create failed: %s: %w", string(out), err)
@@ -53,7 +64,9 @@ func LaunchSilent(exe, configPath string) error {
 	dir := filepath.Dir(exe)
 	vbsPath := filepath.Join(dir, "launch-silent.vbs")
 	if _, err := os.Stat(vbsPath); err == nil {
-		return exec.Command("wscript.exe", "//B", "//Nologo", vbsPath).Start()
+		cmd := exec.Command("wscript.exe", "//B", "//Nologo", vbsPath)
+		hideCmd(cmd)
+		return cmd.Start()
 	}
 	args := []string{"run"}
 	if configPath != "" {
@@ -61,11 +74,13 @@ func LaunchSilent(exe, configPath string) error {
 	}
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = dir
+	hideCmd(cmd)
 	return cmd.Start()
 }
 
 func Uninstall() error {
 	cmd := exec.Command("schtasks", "/Delete", "/F", "/TN", taskName)
+	hideCmd(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("schtasks delete failed: %s: %w", string(out), err)

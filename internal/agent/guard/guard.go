@@ -358,6 +358,9 @@ func ClassifyRisk(tool string, args json.RawMessage) (proto.RiskLevel, string) {
 // NeedsApproval determines whether a tool call requires human approval based on
 // risk level and device policy.
 func NeedsApproval(tool string, risk proto.RiskLevel, policy proto.DevicePolicy) (needsApproval bool, requireLocal bool) {
+	if policy.FullControl {
+		return false, false
+	}
 	if risk == proto.RiskCritical {
 		return true, policy.RequireLocalHighRisk
 	}

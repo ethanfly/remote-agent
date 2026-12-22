@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import {
+  IconAlert,
+  IconBrain,
   IconCheck,
   IconChevron,
   IconCopy,
@@ -8,6 +10,7 @@ import {
   IconDownload,
   IconList,
   IconMonitor,
+  IconPlug,
   IconPlus,
   IconSend,
   IconSettings,
@@ -17,6 +20,7 @@ import {
   IconTerminal,
   IconX,
 } from './Icons'
+import { AgentExtensionsView } from './AgentExtensionsView'
 import { Markdown } from './Markdown'
 import { ModelsView } from './ModelsView'
 import type {
@@ -34,7 +38,7 @@ import type {
   User,
 } from './types'
 
-type Tab = 'console' | 'devices' | 'models' | 'approvals' | 'audit' | 'settings'
+type Tab = 'console' | 'devices' | 'models' | 'agent' | 'approvals' | 'audit' | 'settings'
 
 const formatTime = (ms: number) => (ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '—')
 
@@ -61,6 +65,43 @@ function formatRoots(roots?: string[]) {
     return '全部文件夹 / 盘符 (*)'
   }
   return roots.join(', ')
+}
+
+function formatToolSummary(tool: string, args: Record<string, unknown> | undefined): string {
+  if (!args || typeof args !== 'object') return ''
+  if (tool === 'shell.exec') {
+    const cmd = typeof args.command === 'string' ? args.command.replace(/\s+/g, ' ').trim() : ''
+    const cwd = typeof args.cwd === 'string' && args.cwd ? `  @ ${args.cwd}` : ''
+    return cmd ? `$ ${cmd}${cwd}` : ''
+  }
+  if (tool === 'fs.read' || tool === 'fs.write' || tool === 'fs.edit' || tool === 'fs.list') {
+    const p = typeof args.path === 'string' ? args.path : ''
+    const extra =
+      tool === 'fs.read' && (args.offset || args.limit)
+        ? `  (line ${args.offset || 1}, +${args.limit || '…'})`
+        : ''
+    return `${p}${extra}`
+  }
+  if (tool === 'search.glob' || tool === 'search.grep') {
+    const pat = typeof args.pattern === 'string' ? args.pattern : ''
+    const p = typeof args.path === 'string' && args.path ? `  in ${args.path}` : ''
+    return `${pat}${p}`
+  }
+  const entries = Object.entries(args)
+  if (entries.length === 0) return '(无参数)'
+  return entries
+    .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
+    .join(', ')
+    .slice(0, 180)
+}
+
+function formatToolArgsDetail(tool: string, args: Record<string, unknown> | undefined): string {
+  if (!args || typeof args !== 'object') return ''
+  if (tool === 'shell.exec' && typeof args.command === 'string') {
+    const header = typeof args.cwd === 'string' && args.cwd ? `# cwd: ${args.cwd}\n` : ''
+    return `${header}${args.command}`
+  }
+  return JSON.stringify(args, null, 2)
 }
 
 function renderOutputPretty(tool: string, text: string) {
@@ -125,6 +166,7 @@ export default function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [calls, setCalls] = useState<ToolCallRecord[]>([])
   const [agentBusy, setAgentBusy] = useState<{ active: boolean; label: string }>({ active: false, label: '' })
+  const [memoryHint, setMemoryHint] = useState<string>('')
   const [approvals, setApprovals] = useState<Approval[]>([])
   const [audit, setAudit] = useState<ToolCallRecord[]>([])
   const [toast, setToast] = useState<{ kind: 'ok' | 'err' | 'info'; text: string } | null>(null)
@@ -138,6 +180,10 @@ export default function App() {
     const list = await api.listDevices()
     setDevices(list)
     setActiveDeviceId((cur) => (cur && list.some((d) => d.id === cur) ? cur : list[0]?.id || ''))
+  }, [])
+
+  const refreshMeta = useCallback(() => {
+    api.meta().then(setMeta).catch(() => {})
   }, [])
 
   const refreshModels = useCallback(async () => {
@@ -222,11 +268,17 @@ export default function App() {
   useEffect(() => {
     if (!user || !activeSessionId) return
     setAgentBusy({ active: false, label: '' })
+    setMemoryHint('')
     loadSessionDetail(activeSessionId).catch(() => {})
     const es = new EventSource(`/api/v1/sessions/${activeSessionId}/events`, { withCredentials: true })
     es.addEventListener('agent_start', (e) => {
       const d = JSON.parse((e as MessageEvent).data) as { model_name?: string; model?: string }
       setAgentBusy({ active: true, label: d.model_name || d.model || 'Agent' })
+      setMemoryHint('')
+    })
+    es.addEventListener('memory_recalled', (e) => {
+      const d = JSON.parse((e as MessageEvent).data) as { count?: number }
+      if (d.count) setMemoryHint(`已召回 ${d.count} 条 OpenViking 记忆`)
     })
     es.addEventListener('agent_done', () => {
       setAgentBusy({ active: false, label: '' })
@@ -293,6 +345,7 @@ export default function App() {
     { key: 'console', label: '对话', icon: <IconTerminal size={18} /> },
     { key: 'devices', label: '设备', icon: <IconMonitor size={18} /> },
     { key: 'models', label: '模型', icon: <IconCpu size={18} /> },
+    { key: 'agent', label: '扩展', icon: <IconPlug size={18} /> },
     { key: 'approvals', label: '审批', icon: <IconShield size={18} />, badge: pendingApprovals.length },
     { key: 'audit', label: '审计', icon: <IconList size={18} /> },
     { key: 'settings', label: '设置', icon: <IconSettings size={18} /> },
@@ -339,9 +392,12 @@ export default function App() {
               ))}
             </select>
             {activeDevice && (
-              <span className="muted row" style={{ gap: 5, whiteSpace: 'nowrap' }}>
+              <span className="muted row" style={{ gap: 6, whiteSpace: 'nowrap' }}>
                 <span className={`dot ${activeDevice.paused ? 'dot-paused' : activeDevice.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
                 {activeDevice.paused ? '已急停' : activeDevice.status === 'online' ? '在线' : '离线'}
+                {activeDevice.policy?.full_control && (
+                  <span className="pill pill-critical" style={{ padding: '1px 7px', fontSize: 10.5 }}>完全控制</span>
+                )}
               </span>
             )}
           </div>
@@ -363,6 +419,7 @@ export default function App() {
             messages={messages}
             calls={calls}
             agentBusy={agentBusy}
+            memoryHint={memoryHint}
             refreshSessions={() => refreshSessions(activeDeviceId)}
             onJumpDevices={() => setTab('devices')}
             onJumpModels={() => setTab('models')}
@@ -390,6 +447,13 @@ export default function App() {
                   api.meta().then(setMeta).catch(() => {})
                 }}
                 flash={flash}
+              />
+            )}
+            {tab === 'agent' && (
+              <AgentExtensionsView
+                user={user}
+                flash={flash}
+                onMetaChanged={refreshMeta}
               />
             )}
             {tab === 'approvals' && <ApprovalsView approvals={approvals} onDecide={handleDecide} />}
@@ -529,6 +593,7 @@ function ConsoleView({
   messages,
   calls,
   agentBusy,
+  memoryHint,
   refreshSessions,
   onJumpDevices,
   onJumpModels,
@@ -545,6 +610,7 @@ function ConsoleView({
   messages: Message[]
   calls: ToolCallRecord[]
   agentBusy: { active: boolean; label: string }
+  memoryHint: string
   refreshSessions: () => Promise<void>
   onJumpDevices: () => void
   onJumpModels: () => void
@@ -750,6 +816,8 @@ function ConsoleView({
             const isRunning = c.status === 'running' || c.status === 'pending_approval' || c.status === 'queued'
             const expanded = openCalls[c.id] ?? isRunning
             const dur = c.finished_at && c.started_at ? `${((c.finished_at - c.started_at) / 1000).toFixed(2)}s` : ''
+            const summary = formatToolSummary(c.tool, c.args)
+            const argsDetail = formatToolArgsDetail(c.tool, c.args)
             return (
               <div key={c.id} className={`tool-card st-${c.status}`}>
                 <div
@@ -759,6 +827,7 @@ function ConsoleView({
                 >
                   <div className="row">
                     <span className="mono" style={{ fontWeight: 700, fontSize: 12.5 }}>{c.tool}</span>
+                    {c.tool.startsWith('mcp.') && <span className="pill pill-low">MCP</span>}
                     <span className={`pill pill-${c.risk_level}`}>{riskLabel[c.risk_level] || c.risk_level}</span>
                     <span
                       className={`pill ${
@@ -787,6 +856,7 @@ function ConsoleView({
                       <button
                         type="button"
                         className="btn btn-sm"
+                        title="复制输出"
                         onClick={(e) => {
                           e.stopPropagation()
                           navigator.clipboard?.writeText(c.output_text)
@@ -799,18 +869,48 @@ function ConsoleView({
                     <IconChevron size={15} open={expanded} />
                   </div>
                 </div>
-                <div className="muted mono" style={{ marginTop: 5, wordBreak: 'break-all', fontSize: 11.5 }}>
-                  {JSON.stringify(c.args)}
-                </div>
+                {!expanded && summary && (
+                  <div className="tool-summary" title={summary}>{summary}</div>
+                )}
                 {expanded && (
                   <>
+                    {argsDetail && (
+                      <>
+                        <div className="tool-label-sm">
+                          <span>{c.tool === 'shell.exec' ? '执行命令' : '调用参数'}</span>
+                          <button
+                            type="button"
+                            className="md-copy-btn"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              navigator.clipboard?.writeText(argsDetail)
+                              flash('已复制参数')
+                            }}
+                          >
+                            <IconCopy size={11} /> 复制
+                          </button>
+                        </div>
+                        <pre className="tool-args-pre">{argsDetail}</pre>
+                      </>
+                    )}
                     {c.error_text && <div className="alert alert-err" style={{ marginTop: 8, marginBottom: 0 }}>{c.error_text}</div>}
-                    {renderOutputPretty(c.tool, c.output_text)}
+                    {c.output_text && (
+                      <>
+                        <div className="tool-label-sm"><span>输出结果</span></div>
+                        {renderOutputPretty(c.tool, c.output_text)}
+                      </>
+                    )}
                   </>
                 )}
               </div>
             )
           })}
+
+          {memoryHint && (
+            <div className="mem-hint">
+              <IconBrain size={13} /> {memoryHint}
+            </div>
+          )}
 
           {agentBusy.active && (
             <div className="thinking">
@@ -1114,7 +1214,10 @@ function DeviceSettingsModal({
 }) {
   const [name, setName] = useState(device.name)
   const [rootsText, setRootsText] = useState((device.allowed_roots || ['*']).join('\n'))
-  const [policy, setPolicy] = useState<DevicePolicy>(device.policy)
+  const [policy, setPolicy] = useState<DevicePolicy>({
+    ...device.policy,
+    full_control: Boolean(device.policy?.full_control),
+  })
   const [grants, setGrants] = useState<DeviceGrant[]>([])
   const [grantUser, setGrantUser] = useState('')
   const [grantRole, setGrantRole] = useState<DeviceRole>('operator')
@@ -1162,7 +1265,26 @@ function DeviceSettingsModal({
           <textarea className="textarea" value={rootsText} onChange={(e) => setRootsText(e.target.value)} />
         </div>
 
-        <div className="card" style={{ padding: '6px 12px' }}>
+        <div className="danger-box">
+          <label className="toggle" style={{ padding: '4px 0', borderBottom: 'none' }}>
+            <div>
+              <div style={{ fontWeight: 700, color: '#fecdd3', display: 'flex', alignItems: 'center', gap: 6 }}>
+                <IconAlert size={15} /> 完全控制模式（危险任务无需授权）
+              </div>
+              <div className="muted" style={{ color: '#fda4af', marginTop: 3 }}>
+                开启后，包括删除、安装、强推、敏感文件等所有高危/致命操作都会直接执行，不再弹出远程或本机审批（暂停急停与目录白名单仍然生效）
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              style={{ accentColor: '#fb7185', width: 20, height: 20, flexShrink: 0 }}
+              checked={Boolean(policy.full_control)}
+              onChange={(e) => setPolicy({ ...policy, full_control: e.target.checked })}
+            />
+          </label>
+        </div>
+
+        <div className={`card ${policy.full_control ? 'dimmed' : ''}`} style={{ padding: '6px 12px' }}>
           <label className="toggle">
             <span>自动放行只读操作（read / list / grep / glob）</span>
             <input type="checkbox" checked={policy.auto_approve_read} onChange={(e) => setPolicy({ ...policy, auto_approve_read: e.target.checked })} />
@@ -1180,6 +1302,11 @@ function DeviceSettingsModal({
             <input type="checkbox" checked={policy.require_local_high_risk} onChange={(e) => setPolicy({ ...policy, require_local_high_risk: e.target.checked })} />
           </label>
         </div>
+        {policy.full_control && (
+          <div className="muted" style={{ marginTop: -6, marginBottom: 10 }}>
+            完全控制已开启，上述分级审批策略将被跳过。
+          </div>
+        )}
 
         <button className="btn btn-primary btn-block" onClick={save}>保存并实时推送到设备</button>
 

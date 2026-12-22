@@ -143,6 +143,7 @@ func NewFrame(frameType, id, callID string, seq int64, payload any) (Frame, erro
 
 // DevicePolicy governs automatic approval and local confirmation rules.
 type DevicePolicy struct {
+	FullControl           bool `json:"full_control"`
 	AutoApproveRead       bool `json:"auto_approve_read"`
 	AutoApproveWrite      bool `json:"auto_approve_write"`
 	AutoApproveShell      bool `json:"auto_approve_shell"`
@@ -153,6 +154,7 @@ type DevicePolicy struct {
 
 func DefaultDevicePolicy() DevicePolicy {
 	return DevicePolicy{
+		FullControl:          false,
 		AutoApproveRead:      true,
 		AutoApproveWrite:     false,
 		AutoApproveShell:     false,

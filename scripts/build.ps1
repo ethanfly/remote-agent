@@ -21,7 +21,7 @@ try {
     $env:CGO_ENABLED = "0"
     $env:GOOS = "windows"
     $env:GOARCH = "amd64"
-    go build -trimpath -ldflags="-s -w -X main.Version=$Version" -o "bin/agentd.exe" ./cmd/agentd
+    go build -trimpath -ldflags="-s -w -H=windowsgui -X main.Version=$Version" -o "bin/agentd.exe" ./cmd/agentd
 
     Write-Host "==> Building Windows server (bin/remote-agent-server.exe)..." -ForegroundColor Cyan
     go build -trimpath -ldflags="-s -w -X main.Version=$Version" -o "bin/remote-agent-server.exe" ./cmd/server

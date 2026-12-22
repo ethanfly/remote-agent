@@ -26,6 +26,8 @@ func configureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+func hideSubprocessWindow(_ *exec.Cmd) {}
+
 func attachProcessTree(cmd *exec.Cmd) (kill func(), cleanup func()) {
 	var once sync.Once
 	killFn := func() {

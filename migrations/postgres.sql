@@ -141,3 +141,51 @@ CREATE TABLE IF NOT EXISTS model_profiles (
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS agent_skills (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    source_uri TEXT NOT NULL DEFAULT '',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    transport TEXT NOT NULL DEFAULT 'http',
+    url TEXT NOT NULL DEFAULT '',
+    headers_enc TEXT NOT NULL DEFAULT '',
+    command TEXT NOT NULL DEFAULT '',
+    args_json TEXT NOT NULL DEFAULT '[]',
+    env_enc TEXT NOT NULL DEFAULT '',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    tool_count INTEGER NOT NULL DEFAULT 0,
+    last_status TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    last_sync_at BIGINT NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_config (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL DEFAULT 'openviking',
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    base_url TEXT NOT NULL DEFAULT '',
+    account TEXT NOT NULL DEFAULT '',
+    api_key_enc TEXT NOT NULL DEFAULT '',
+    auto_recall BOOLEAN NOT NULL DEFAULT TRUE,
+    auto_save BOOLEAN NOT NULL DEFAULT TRUE,
+    recall_limit INTEGER NOT NULL DEFAULT 5,
+    recall_max_tokens INTEGER NOT NULL DEFAULT 1500,
+    sync_skills BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at BIGINT NOT NULL DEFAULT 0
+);

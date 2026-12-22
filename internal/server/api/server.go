@@ -143,6 +143,23 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Post("/models/discover", s.handleDiscoverModels)
 			pr.Post("/models/test", s.handleTestModel)
 
+			pr.Get("/skills", s.handleListSkills)
+			pr.Post("/skills", s.handleCreateSkill)
+			pr.Patch("/skills/{id}", s.handleUpdateSkill)
+			pr.Delete("/skills/{id}", s.handleDeleteSkill)
+
+			pr.Get("/mcp", s.handleListMCPServers)
+			pr.Post("/mcp", s.handleCreateMCPServer)
+			pr.Patch("/mcp/{id}", s.handleUpdateMCPServer)
+			pr.Delete("/mcp/{id}", s.handleDeleteMCPServer)
+			pr.Post("/mcp/{id}/test", s.handleTestMCPServer)
+
+			pr.Get("/memory", s.handleGetMemoryConfig)
+			pr.Put("/memory", s.handleSaveMemoryConfig)
+			pr.Post("/memory/test", s.handleTestMemory)
+			pr.Post("/memory/search", s.handleSearchMemory)
+			pr.Post("/memory/sync-skills", s.handleSyncMemorySkills)
+
 			pr.Get("/events", s.handleUserSSE)
 
 			pr.Get("/devices", s.handleListDevices)
@@ -302,6 +319,10 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		llmModel = mp.Model
 	}
 	_, exeErr := os.Stat(s.agentExePath())
+	skills, _ := s.store.ListEnabledAgentSkills(r.Context())
+	mcpSrvs, _ := s.store.ListEnabledMCPServers(r.Context())
+	memCfg, _ := s.store.GetMemoryConfig(r.Context())
+	memEnabled := memCfg != nil && memCfg.Enabled && memCfg.BaseURL != ""
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":              s.version,
 		"protocol_version":     proto.ProtocolVersion,
@@ -312,6 +333,9 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"update_pubkey":        s.cfg.AgentUpdatePubKey,
 		"db_dialect":           s.store.Dialect(),
 		"installer_available":  exeErr == nil,
+		"skills_count":         len(skills),
+		"mcp_count":            len(mcpSrvs),
+		"memory_enabled":       memEnabled,
 	})
 }
 

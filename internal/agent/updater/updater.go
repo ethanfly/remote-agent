@@ -139,6 +139,7 @@ func CheckAndApply(ctx context.Context, serverURL, currentVersion, pubKeyHex str
 
 	if len(restartArgs) > 0 {
 		cmd := exec.Command(exePath, restartArgs...)
+		hideWindow(cmd)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Start(); err != nil {

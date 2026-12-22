@@ -1105,3 +1105,344 @@ func scanModelProfile(sc scanner) (*ModelProfile, error) {
 	mp.HasAPIKey = mp.APIKeyEnc != ""
 	return &mp, nil
 }
+
+// ---------- Agent Skills ----------
+
+func (s *Store) ListAgentSkills(ctx context.Context) ([]AgentSkill, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(`
+		SELECT id, name, description, content, source, source_uri, enabled, created_by, created_at, updated_at
+		FROM agent_skills ORDER BY enabled DESC, name ASC
+	`))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AgentSkill
+	for rows.Next() {
+		sk, err := scanAgentSkill(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *sk)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListEnabledAgentSkills(ctx context.Context) ([]AgentSkill, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(`
+		SELECT id, name, description, content, source, source_uri, enabled, created_by, created_at, updated_at
+		FROM agent_skills WHERE enabled = ? ORDER BY name ASC
+	`), true)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AgentSkill
+	for rows.Next() {
+		sk, err := scanAgentSkill(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *sk)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetAgentSkill(ctx context.Context, id string) (*AgentSkill, error) {
+	row := s.db.QueryRowContext(ctx, s.q(`
+		SELECT id, name, description, content, source, source_uri, enabled, created_by, created_at, updated_at
+		FROM agent_skills WHERE id = ?
+	`), id)
+	return scanAgentSkill(row)
+}
+
+func (s *Store) GetAgentSkillByName(ctx context.Context, name string) (*AgentSkill, error) {
+	row := s.db.QueryRowContext(ctx, s.q(`
+		SELECT id, name, description, content, source, source_uri, enabled, created_by, created_at, updated_at
+		FROM agent_skills WHERE name = ?
+	`), name)
+	return scanAgentSkill(row)
+}
+
+func (s *Store) CreateAgentSkill(ctx context.Context, sk *AgentSkill) error {
+	now := time.Now().UnixMilli()
+	if sk.CreatedAt == 0 {
+		sk.CreatedAt = now
+	}
+	sk.UpdatedAt = now
+	if sk.Source == "" {
+		sk.Source = "manual"
+	}
+	_, err := s.db.ExecContext(ctx, s.q(`
+		INSERT INTO agent_skills (id, name, description, content, source, source_uri, enabled, created_by, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), sk.ID, sk.Name, sk.Description, sk.Content, sk.Source, sk.SourceURI, sk.Enabled, sk.CreatedBy, sk.CreatedAt, sk.UpdatedAt)
+	if isUniqueErr(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (s *Store) UpdateAgentSkill(ctx context.Context, sk *AgentSkill) error {
+	sk.UpdatedAt = time.Now().UnixMilli()
+	_, err := s.db.ExecContext(ctx, s.q(`
+		UPDATE agent_skills
+		SET name = ?, description = ?, content = ?, source = ?, source_uri = ?, enabled = ?, updated_at = ?
+		WHERE id = ?
+	`), sk.Name, sk.Description, sk.Content, sk.Source, sk.SourceURI, sk.Enabled, sk.UpdatedAt, sk.ID)
+	if isUniqueErr(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (s *Store) UpsertAgentSkillByName(ctx context.Context, sk *AgentSkill) error {
+	existing, err := s.GetAgentSkillByName(ctx, sk.Name)
+	if err == nil && existing != nil {
+		sk.ID = existing.ID
+		sk.CreatedAt = existing.CreatedAt
+		sk.CreatedBy = existing.CreatedBy
+		return s.UpdateAgentSkill(ctx, sk)
+	}
+	return s.CreateAgentSkill(ctx, sk)
+}
+
+func (s *Store) DeleteAgentSkill(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, s.q(`DELETE FROM agent_skills WHERE id = ?`), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanAgentSkill(sc scanner) (*AgentSkill, error) {
+	var sk AgentSkill
+	err := sc.Scan(&sk.ID, &sk.Name, &sk.Description, &sk.Content, &sk.Source, &sk.SourceURI,
+		&sk.Enabled, &sk.CreatedBy, &sk.CreatedAt, &sk.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &sk, nil
+}
+
+// ---------- MCP Servers ----------
+
+func (s *Store) ListMCPServers(ctx context.Context) ([]MCPServer, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(`
+		SELECT id, name, transport, url, headers_enc, command, args_json, env_enc,
+		       enabled, tool_count, last_status, last_error, last_sync_at, created_by, created_at, updated_at
+		FROM mcp_servers ORDER BY enabled DESC, name ASC
+	`))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MCPServer
+	for rows.Next() {
+		srv, err := scanMCPServer(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *srv)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListEnabledMCPServers(ctx context.Context) ([]MCPServer, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(`
+		SELECT id, name, transport, url, headers_enc, command, args_json, env_enc,
+		       enabled, tool_count, last_status, last_error, last_sync_at, created_by, created_at, updated_at
+		FROM mcp_servers WHERE enabled = ? ORDER BY name ASC
+	`), true)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MCPServer
+	for rows.Next() {
+		srv, err := scanMCPServer(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *srv)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetMCPServer(ctx context.Context, id string) (*MCPServer, error) {
+	row := s.db.QueryRowContext(ctx, s.q(`
+		SELECT id, name, transport, url, headers_enc, command, args_json, env_enc,
+		       enabled, tool_count, last_status, last_error, last_sync_at, created_by, created_at, updated_at
+		FROM mcp_servers WHERE id = ?
+	`), id)
+	return scanMCPServer(row)
+}
+
+func (s *Store) CreateMCPServer(ctx context.Context, srv *MCPServer) error {
+	now := time.Now().UnixMilli()
+	if srv.CreatedAt == 0 {
+		srv.CreatedAt = now
+	}
+	srv.UpdatedAt = now
+	if srv.Args == nil {
+		srv.Args = []string{}
+	}
+	argsJSON, _ := json.Marshal(srv.Args)
+	_, err := s.db.ExecContext(ctx, s.q(`
+		INSERT INTO mcp_servers (id, name, transport, url, headers_enc, command, args_json, env_enc,
+		                         enabled, tool_count, last_status, last_error, last_sync_at, created_by, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), srv.ID, srv.Name, srv.Transport, srv.URL, srv.HeadersEnc, srv.Command, string(argsJSON), srv.EnvEnc,
+		srv.Enabled, srv.ToolCount, srv.LastStatus, srv.LastError, srv.LastSyncAt, srv.CreatedBy, srv.CreatedAt, srv.UpdatedAt)
+	if isUniqueErr(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (s *Store) UpdateMCPServer(ctx context.Context, srv *MCPServer) error {
+	srv.UpdatedAt = time.Now().UnixMilli()
+	if srv.Args == nil {
+		srv.Args = []string{}
+	}
+	argsJSON, _ := json.Marshal(srv.Args)
+	_, err := s.db.ExecContext(ctx, s.q(`
+		UPDATE mcp_servers
+		SET name = ?, transport = ?, url = ?, headers_enc = ?, command = ?, args_json = ?, env_enc = ?,
+		    enabled = ?, tool_count = ?, last_status = ?, last_error = ?, last_sync_at = ?, updated_at = ?
+		WHERE id = ?
+	`), srv.Name, srv.Transport, srv.URL, srv.HeadersEnc, srv.Command, string(argsJSON), srv.EnvEnc,
+		srv.Enabled, srv.ToolCount, srv.LastStatus, srv.LastError, srv.LastSyncAt, srv.UpdatedAt, srv.ID)
+	if isUniqueErr(err) {
+		return ErrConflict
+	}
+	return err
+}
+
+func (s *Store) UpdateMCPServerStatus(ctx context.Context, id string, toolCount int, status, lastErr string, syncAt int64) error {
+	_, err := s.db.ExecContext(ctx, s.q(`
+		UPDATE mcp_servers SET tool_count = ?, last_status = ?, last_error = ?, last_sync_at = ?, updated_at = ?
+		WHERE id = ?
+	`), toolCount, status, lastErr, syncAt, syncAt, id)
+	return err
+}
+
+func (s *Store) DeleteMCPServer(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, s.q(`DELETE FROM mcp_servers WHERE id = ?`), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanMCPServer(sc scanner) (*MCPServer, error) {
+	var srv MCPServer
+	var argsStr string
+	err := sc.Scan(&srv.ID, &srv.Name, &srv.Transport, &srv.URL, &srv.HeadersEnc,
+		&srv.Command, &argsStr, &srv.EnvEnc, &srv.Enabled, &srv.ToolCount,
+		&srv.LastStatus, &srv.LastError, &srv.LastSyncAt, &srv.CreatedBy, &srv.CreatedAt, &srv.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if argsStr != "" {
+		_ = json.Unmarshal([]byte(argsStr), &srv.Args)
+	}
+	if srv.Args == nil {
+		srv.Args = []string{}
+	}
+	srv.HasHeaders = srv.HeadersEnc != ""
+	srv.HasEnv = srv.EnvEnc != ""
+	return &srv, nil
+}
+
+// ---------- Memory Config (OpenViking) ----------
+
+func DefaultMemoryConfig() *MemoryConfig {
+	return &MemoryConfig{
+		ID:              "default",
+		Provider:        "openviking",
+		Enabled:         false,
+		AutoRecall:      true,
+		AutoSave:        true,
+		RecallLimit:     5,
+		RecallMaxTokens: 1500,
+		SyncSkills:      false,
+	}
+}
+
+func (s *Store) GetMemoryConfig(ctx context.Context) (*MemoryConfig, error) {
+	var mc MemoryConfig
+	err := s.db.QueryRowContext(ctx, s.q(`
+		SELECT id, provider, enabled, base_url, account, api_key_enc,
+		       auto_recall, auto_save, recall_limit, recall_max_tokens, sync_skills, updated_by, updated_at
+		FROM memory_config WHERE id = 'default'
+	`)).Scan(&mc.ID, &mc.Provider, &mc.Enabled, &mc.BaseURL, &mc.Account, &mc.APIKeyEnc,
+		&mc.AutoRecall, &mc.AutoSave, &mc.RecallLimit, &mc.RecallMaxTokens, &mc.SyncSkills, &mc.UpdatedBy, &mc.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DefaultMemoryConfig(), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if mc.RecallLimit <= 0 {
+		mc.RecallLimit = 5
+	}
+	if mc.RecallMaxTokens <= 0 {
+		mc.RecallMaxTokens = 1500
+	}
+	mc.HasAPIKey = mc.APIKeyEnc != ""
+	return &mc, nil
+}
+
+func (s *Store) SaveMemoryConfig(ctx context.Context, mc *MemoryConfig) error {
+	mc.ID = "default"
+	if mc.Provider == "" {
+		mc.Provider = "openviking"
+	}
+	if mc.RecallLimit <= 0 {
+		mc.RecallLimit = 5
+	}
+	if mc.RecallLimit > 20 {
+		mc.RecallLimit = 20
+	}
+	if mc.RecallMaxTokens <= 0 {
+		mc.RecallMaxTokens = 1500
+	}
+	if mc.RecallMaxTokens > 16000 {
+		mc.RecallMaxTokens = 16000
+	}
+	mc.UpdatedAt = time.Now().UnixMilli()
+
+	// Upsert works uniformly across SQLite and PostgreSQL.
+	var exists int
+	_ = s.db.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM memory_config WHERE id = 'default'`)).Scan(&exists)
+	if exists == 0 {
+		_, err := s.db.ExecContext(ctx, s.q(`
+			INSERT INTO memory_config (id, provider, enabled, base_url, account, api_key_enc,
+			                           auto_recall, auto_save, recall_limit, recall_max_tokens, sync_skills, updated_by, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`), mc.ID, mc.Provider, mc.Enabled, mc.BaseURL, mc.Account, mc.APIKeyEnc,
+			mc.AutoRecall, mc.AutoSave, mc.RecallLimit, mc.RecallMaxTokens, mc.SyncSkills, mc.UpdatedBy, mc.UpdatedAt)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, s.q(`
+		UPDATE memory_config
+		SET provider = ?, enabled = ?, base_url = ?, account = ?, api_key_enc = ?,
+		    auto_recall = ?, auto_save = ?, recall_limit = ?, recall_max_tokens = ?, sync_skills = ?, updated_by = ?, updated_at = ?
+		WHERE id = 'default'
+	`), mc.Provider, mc.Enabled, mc.BaseURL, mc.Account, mc.APIKeyEnc,
+		mc.AutoRecall, mc.AutoSave, mc.RecallLimit, mc.RecallMaxTokens, mc.SyncSkills, mc.UpdatedBy, mc.UpdatedAt)
+	return err
+}

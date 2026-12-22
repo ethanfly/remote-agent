@@ -1,10 +1,16 @@
 import type {
+  AgentSkill,
   Approval,
   ChatSession,
   Device,
   DeviceGrant,
   DevicePolicy,
   DeviceRole,
+  MCPServer,
+  MCPToolInfo,
+  MemoryConfig,
+  MemorySearchHit,
+  MemoryStatusResult,
   Message,
   Meta,
   ModelProfile,
@@ -171,4 +177,78 @@ export const api = {
     if (params.limit) q.set('limit', String(params.limit))
     return req<ToolCallRecord[]>(`/api/v1/audit?${q.toString()}`)
   },
+
+  // Server Agent Skills
+  listSkills: () => req<{ skills: AgentSkill[] }>('/api/v1/skills'),
+  createSkill: (body: { name: string; description: string; content: string; enabled?: boolean }) =>
+    req<AgentSkill>('/api/v1/skills', { method: 'POST', body: JSON.stringify(body) }),
+  updateSkill: (
+    id: string,
+    body: { name?: string; description?: string; content?: string; enabled?: boolean }
+  ) => req<AgentSkill>(`/api/v1/skills/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteSkill: (id: string) => req<{ ok: boolean }>(`/api/v1/skills/${id}`, { method: 'DELETE' }),
+
+  // Server MCP Servers
+  listMCPServers: () => req<{ servers: MCPServer[] }>('/api/v1/mcp'),
+  createMCPServer: (body: {
+    name: string
+    transport: string
+    url?: string
+    headers?: Record<string, string>
+    command?: string
+    args?: string[]
+    env?: Record<string, string>
+    enabled?: boolean
+  }) => req<MCPServer>('/api/v1/mcp', { method: 'POST', body: JSON.stringify(body) }),
+  updateMCPServer: (
+    id: string,
+    body: {
+      name?: string
+      transport?: string
+      url?: string
+      headers?: Record<string, string>
+      clear_headers?: boolean
+      command?: string
+      args?: string[]
+      env?: Record<string, string>
+      clear_env?: boolean
+      enabled?: boolean
+    }
+  ) => req<MCPServer>(`/api/v1/mcp/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteMCPServer: (id: string) => req<{ ok: boolean }>(`/api/v1/mcp/${id}`, { method: 'DELETE' }),
+  testMCPServer: (id: string) =>
+    req<{ ok: boolean; latency_ms: number; tool_count?: number; tools?: MCPToolInfo[]; error?: string }>(
+      `/api/v1/mcp/${id}/test`,
+      { method: 'POST' }
+    ),
+
+  // Server OpenViking Memory
+  getMemoryConfig: () => req<MemoryConfig>('/api/v1/memory'),
+  saveMemoryConfig: (body: {
+    provider?: string
+    enabled?: boolean
+    base_url?: string
+    account?: string
+    api_key?: string
+    clear_api_key?: boolean
+    auto_recall?: boolean
+    auto_save?: boolean
+    recall_limit?: number
+    recall_max_tokens?: number
+    sync_skills?: boolean
+  }) => req<MemoryConfig>('/api/v1/memory', { method: 'PUT', body: JSON.stringify(body) }),
+  testMemory: (body?: { base_url?: string; account?: string; api_key?: string }) =>
+    req<MemoryStatusResult>('/api/v1/memory/test', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  searchMemory: (query: string, context_type?: string, limit?: number) =>
+    req<{ hits: MemorySearchHit[] }>('/api/v1/memory/search', {
+      method: 'POST',
+      body: JSON.stringify({ query, ...(context_type ? { context_type } : {}), ...(limit ? { limit } : {}) }),
+    }),
+  syncMemorySkills: () =>
+    req<{ ok: boolean; synced: number; skills: AgentSkill[]; errors?: string[] }>('/api/v1/memory/sync-skills', {
+      method: 'POST',
+    }),
 }

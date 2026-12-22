@@ -59,6 +59,13 @@ const (
 	cmdQuit       = 1004
 
 	idiApplication = 32512
+	imageIcon      = 1
+	lrDefaultColor = 0x00000000
+	smCxIcon       = 11
+	smCyIcon       = 12
+	smCxSmIcon     = 49
+	smCySmIcon     = 50
+	appIconResID   = 1
 )
 
 var (
@@ -66,25 +73,28 @@ var (
 	shell32  = windows.NewLazySystemDLL("shell32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procRegisterClassExW   = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW    = user32.NewProc("CreateWindowExW")
-	procDefWindowProcW     = user32.NewProc("DefWindowProcW")
-	procDestroyWindow      = user32.NewProc("DestroyWindow")
-	procGetMessageW        = user32.NewProc("GetMessageW")
-	procTranslateMessage   = user32.NewProc("TranslateMessage")
-	procDispatchMessageW   = user32.NewProc("DispatchMessageW")
-	procPostMessageW       = user32.NewProc("PostMessageW")
-	procPostQuitMessage    = user32.NewProc("PostQuitMessage")
-	procLoadIconW          = user32.NewProc("LoadIconW")
-	procCreatePopupMenu    = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW        = user32.NewProc("AppendMenuW")
-	procTrackPopupMenu     = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu        = user32.NewProc("DestroyMenu")
-	procGetCursorPos       = user32.NewProc("GetCursorPos")
-	procSetForegroundWin   = user32.NewProc("SetForegroundWindow")
-	procMessageBoxW        = user32.NewProc("MessageBoxW")
-	procShellNotifyIconW   = shell32.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
+	procRegisterClassExW = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW  = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW   = user32.NewProc("DefWindowProcW")
+	procDestroyWindow    = user32.NewProc("DestroyWindow")
+	procGetMessageW      = user32.NewProc("GetMessageW")
+	procTranslateMessage = user32.NewProc("TranslateMessage")
+	procDispatchMessageW = user32.NewProc("DispatchMessageW")
+	procPostMessageW     = user32.NewProc("PostMessageW")
+	procPostQuitMessage  = user32.NewProc("PostQuitMessage")
+	procLoadIconW        = user32.NewProc("LoadIconW")
+	procLoadImageW       = user32.NewProc("LoadImageW")
+	procDestroyIcon      = user32.NewProc("DestroyIcon")
+	procGetSystemMetrics = user32.NewProc("GetSystemMetrics")
+	procCreatePopupMenu  = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW      = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu   = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu      = user32.NewProc("DestroyMenu")
+	procGetCursorPos     = user32.NewProc("GetCursorPos")
+	procSetForegroundWin = user32.NewProc("SetForegroundWindow")
+	procMessageBoxW      = user32.NewProc("MessageBoxW")
+	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 )
 
 type wndClassExW struct {
@@ -225,13 +235,37 @@ func (t *Tray) Run() error {
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className, _ := windows.UTF16PtrFromString("RemoteAgentTrayClass")
-	hIcon, _, _ := procLoadIconW.Call(0, uintptr(idiApplication))
+
+	cxLg, _, _ := procGetSystemMetrics.Call(smCxIcon)
+	cyLg, _, _ := procGetSystemMetrics.Call(smCyIcon)
+	cxSm, _, _ := procGetSystemMetrics.Call(smCxSmIcon)
+	cySm, _, _ := procGetSystemMetrics.Call(smCySmIcon)
+
+	hIconLg, _, _ := procLoadImageW.Call(hInst, uintptr(appIconResID), imageIcon, cxLg, cyLg, lrDefaultColor)
+	hIconSm, _, _ := procLoadImageW.Call(hInst, uintptr(appIconResID), imageIcon, cxSm, cySm, lrDefaultColor)
+	ownsLg := hIconLg != 0
+	ownsSm := hIconSm != 0
+	if hIconLg == 0 {
+		hIconLg, _, _ = procLoadIconW.Call(0, uintptr(idiApplication))
+	}
+	if hIconSm == 0 {
+		hIconSm = hIconLg
+	}
+	defer func() {
+		if ownsLg {
+			_, _, _ = procDestroyIcon.Call(hIconLg)
+		}
+		if ownsSm && hIconSm != hIconLg {
+			_, _, _ = procDestroyIcon.Call(hIconSm)
+		}
+	}()
 
 	wc := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		LpfnWndProc:   syscall.NewCallback(wndProc),
 		HInstance:     windows.Handle(hInst),
-		HIcon:         windows.Handle(hIcon),
+		HIcon:         windows.Handle(hIconLg),
+		HIconSm:       windows.Handle(hIconSm),
 		LpszClassName: className,
 	}
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
@@ -250,7 +284,8 @@ func (t *Tray) Run() error {
 		UID:              1,
 		UFlags:           nifMessage | nifIcon | nifTip,
 		UCallbackMessage: wmTray,
-		HIcon:            windows.Handle(hIcon),
+		HIcon:            windows.Handle(hIconSm),
+		HBalloonIcon:     windows.Handle(hIconLg),
 	}
 	copyUTF16(t.nid.SzTip[:], t.tipTextLocked())
 	nid := t.nid
