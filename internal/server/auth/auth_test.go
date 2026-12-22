@@ -53,3 +53,31 @@ func TestPairingCodeFormat(t *testing.T) {
 		t.Fatalf("unexpected pairing code len=%d hash=%d", len(code), len(hash))
 	}
 }
+
+func TestSecretEncryptionAndPairDownloadSig(t *testing.T) {
+	enc, err := EncryptSecret("master-secret-key", "sk-my-secret-api-key-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enc == "sk-my-secret-api-key-1234" {
+		t.Fatal("secret was not encrypted")
+	}
+	plain, err := DecryptSecret("master-secret-key", enc)
+	if err != nil || plain != "sk-my-secret-api-key-1234" {
+		t.Fatalf("decrypt mismatch: %q err=%v", plain, err)
+	}
+	if MaskSecret(plain) != "sk-****1234" {
+		t.Fatalf("unexpected mask: %q", MaskSecret(plain))
+	}
+
+	sig := SignPairDownload("k", "FLAPC4", "PC", "*", 5000)
+	if !VerifyPairDownload("k", sig, "FLAPC4", "PC", "*", 5000, 1000) {
+		t.Fatal("expected valid pair download sig")
+	}
+	if VerifyPairDownload("k", sig, "FLAPC4", "PC", "C:\\", 5000, 1000) {
+		t.Fatal("expected tampered roots rejected")
+	}
+	if VerifyPairDownload("k", sig, "FLAPC4", "PC", "*", 5000, 6000) {
+		t.Fatal("expected expired sig rejected")
+	}
+}

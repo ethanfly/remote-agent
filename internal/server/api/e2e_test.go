@@ -301,7 +301,52 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 		t.Fatalf("expected >=4 audit entries, got %d", len(audit))
 	}
 
-	// 12. Revoking device immediately drops WSS connection.
+	// 12. Default allowed_roots = ["*"] + signed pre-configured installer download + vLLM model CRUD.
+	code, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/pair-code", aliceAuth.Token, map[string]any{
+		"device_name": "Default-All-Roots",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("default pair-code: %d %s", code, data)
+	}
+	var defPair struct {
+		AllowedRoots []string `json:"allowed_roots"`
+		DownloadURL  string   `json:"download_url"`
+	}
+	_ = json.Unmarshal(data, &defPair)
+	if len(defPair.AllowedRoots) != 1 || defPair.AllowedRoots[0] != "*" {
+		t.Fatalf("expected default allowed_roots=[*], got %+v", defPair.AllowedRoots)
+	}
+	// Tampered download signature must fail with 403.
+	code, _ = doJSON(t, hc, "GET", defPair.DownloadURL+"0", "", nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("expected tampered download signature rejected, got %d", code)
+	}
+
+	// vLLM keyless model profile CRUD.
+	code, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/models", aliceAuth.Token, map[string]any{
+		"name":     "Local vLLM Qwen",
+		"provider": "vllm",
+		"base_url": "http://127.0.0.1:8000/v1",
+		"model":    "Qwen/Qwen2.5-Coder-32B-Instruct",
+		"api_key":  "",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create vllm model: %d %s", code, data)
+	}
+	var createdModel store.ModelProfile
+	_ = json.Unmarshal(data, &createdModel)
+	if !createdModel.IsDefault || createdModel.HasAPIKey {
+		t.Fatalf("unexpected model profile: %+v", createdModel)
+	}
+	// Non-admin Bob cannot create models.
+	code, _ = doJSON(t, hc, "POST", ts.URL+"/api/v1/models", bobAuth.Token, map[string]any{
+		"name": "Hack", "base_url": "http://127.0.0.1:8000/v1", "model": "x",
+	})
+	if code != http.StatusForbidden {
+		t.Fatalf("expected non-admin model create forbidden, got %d", code)
+	}
+
+	// 13. Revoking device immediately drops WSS connection.
 	code, _ = doJSON(t, hc, "DELETE", ts.URL+"/api/v1/devices/"+paired.DeviceID, aliceAuth.Token, nil)
 	if code != http.StatusOK {
 		t.Fatalf("revoke: %d", code)

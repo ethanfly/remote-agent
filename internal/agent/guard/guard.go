@@ -65,11 +65,14 @@ var highRiskCmdPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\bpowershell\b.*-enc(odedcommand)?\b`),
 }
 
+const AllFoldersRoot = "*"
+
 // Guard enforces local allowed_roots and independent risk evaluation.
 type Guard struct {
-	mu     sync.RWMutex
-	roots  []string
-	policy proto.DevicePolicy
+	mu       sync.RWMutex
+	roots    []string
+	allowAll bool
+	policy   proto.DevicePolicy
 }
 
 func New(roots []string, policy proto.DevicePolicy) *Guard {
@@ -80,9 +83,15 @@ func New(roots []string, policy proto.DevicePolicy) *Guard {
 
 func (g *Guard) SetRoots(roots []string) {
 	cleaned := make([]string, 0, len(roots))
+	allowAll := false
 	for _, r := range roots {
 		r = strings.TrimSpace(r)
 		if r == "" {
+			continue
+		}
+		if r == AllFoldersRoot {
+			allowAll = true
+			cleaned = append(cleaned, AllFoldersRoot)
 			continue
 		}
 		abs, err := filepath.Abs(r)
@@ -96,7 +105,14 @@ func (g *Guard) SetRoots(roots []string) {
 	}
 	g.mu.Lock()
 	g.roots = cleaned
+	g.allowAll = allowAll
 	g.mu.Unlock()
+}
+
+func (g *Guard) AllowAll() bool {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.allowAll
 }
 
 func (g *Guard) Roots() []string {
@@ -119,21 +135,29 @@ func (g *Guard) Policy() proto.DevicePolicy {
 	return g.policy
 }
 
-// DefaultRoot returns the first allowed root or the current working directory.
+// DefaultRoot returns the first concrete allowed root, or home/cwd when "*" is enabled.
 func (g *Guard) DefaultRoot() string {
 	g.mu.RLock()
-	defer g.mu.RUnlock()
-	if len(g.roots) > 0 {
-		return g.roots[0]
+	roots := g.roots
+	allowAll := g.allowAll
+	g.mu.RUnlock()
+	for _, r := range roots {
+		if r != AllFoldersRoot {
+			return r
+		}
+	}
+	if allowAll {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return home
+		}
 	}
 	cwd, _ := os.Getwd()
 	return cwd
 }
 
-// ResolvePath verifies target lies inside one of allowed_roots after resolving
-// symlinks/junctions (including walking up to the nearest existing ancestor for
-// files that do not exist yet) and rejecting Windows device names, ADS streams,
-// and unauthorized UNC paths.
+// ResolvePath verifies target lies inside one of allowed_roots (or any non-reserved
+// drive/folder when "*" is configured) after resolving symlinks/junctions and
+// rejecting Windows device names, ADS streams, and unauthorized UNC paths.
 func (g *Guard) ResolvePath(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -150,8 +174,11 @@ func (g *Guard) ResolvePath(raw string) (string, error) {
 		return "", fmt.Errorf("%w: forbidden device name or alternate data stream", ErrPathDenied)
 	}
 
-	roots := g.Roots()
-	if len(roots) == 0 {
+	g.mu.RLock()
+	roots := append([]string(nil), g.roots...)
+	allowAll := g.allowAll
+	g.mu.RUnlock()
+	if len(roots) == 0 && !allowAll {
 		return "", fmt.Errorf("%w: no allowed roots configured", ErrPathDenied)
 	}
 
@@ -162,7 +189,8 @@ func (g *Guard) ResolvePath(raw string) (string, error) {
 
 	candidate := raw
 	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(roots[0], candidate)
+		base := g.DefaultRoot()
+		candidate = filepath.Join(base, candidate)
 	}
 	abs, err := filepath.Abs(candidate)
 	if err != nil {
@@ -174,6 +202,9 @@ func (g *Guard) ResolvePath(raw string) (string, error) {
 	}
 	resolved = filepath.Clean(resolved)
 
+	if allowAll {
+		return resolved, nil
+	}
 	for _, root := range roots {
 		if isWithinRoot(resolved, root) {
 			return resolved, nil

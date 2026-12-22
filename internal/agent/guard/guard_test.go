@@ -97,3 +97,24 @@ func TestClassifyRisk(t *testing.T) {
 		}
 	}
 }
+
+func TestResolvePathWildcardAllFolders(t *testing.T) {
+	tmp1 := t.TempDir()
+	tmp2 := t.TempDir()
+	g := New([]string{"*"}, proto.DefaultDevicePolicy())
+	if !g.AllowAll() {
+		t.Fatalf("expected AllowAll=true")
+	}
+	if _, err := g.ResolvePath(filepath.Join(tmp1, "a.txt")); err != nil {
+		t.Fatalf("expected tmp1 path allowed under '*', got %v", err)
+	}
+	if _, err := g.ResolvePath(filepath.Join(tmp2, "b.txt")); err != nil {
+		t.Fatalf("expected tmp2 path allowed under '*', got %v", err)
+	}
+	// Reserved names, ADS, and null bytes must still be blocked.
+	for _, bad := range []string{"CON", "foo.txt:stream", "bad\x00path"} {
+		if _, err := g.ResolvePath(bad); err == nil {
+			t.Fatalf("expected %q to still be rejected under '*'", bad)
+		}
+	}
+}

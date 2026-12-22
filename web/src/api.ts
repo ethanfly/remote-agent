@@ -7,6 +7,7 @@ import type {
   DeviceRole,
   Message,
   Meta,
+  ModelProfile,
   PairCodeResponse,
   ToolCallRecord,
   User,
@@ -73,6 +74,47 @@ export const api = {
   createUser: (username: string, display_name: string, password: string, role: 'user' | 'admin') =>
     req<User>('/api/v1/users', { method: 'POST', body: JSON.stringify({ username, display_name, password, role }) }),
 
+  listModels: () =>
+    req<{ models: ModelProfile[]; active_source: string; active_model: string }>('/api/v1/models'),
+  createModel: (body: {
+    name: string
+    provider: string
+    base_url: string
+    api_key?: string
+    model: string
+    temperature?: number
+    max_tokens?: number
+    system_prompt?: string
+    is_default?: boolean
+  }) => req<ModelProfile>('/api/v1/models', { method: 'POST', body: JSON.stringify(body) }),
+  updateModel: (
+    id: string,
+    body: {
+      name?: string
+      provider?: string
+      base_url?: string
+      api_key?: string
+      clear_api_key?: boolean
+      model?: string
+      temperature?: number
+      max_tokens?: number
+      system_prompt?: string
+      is_default?: boolean
+    }
+  ) => req<ModelProfile>(`/api/v1/models/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  activateModel: (id: string) => req<{ ok: boolean }>(`/api/v1/models/${id}/activate`, { method: 'POST' }),
+  deleteModel: (id: string) => req<{ ok: boolean }>(`/api/v1/models/${id}`, { method: 'DELETE' }),
+  discoverModels: (body: { model_id?: string; base_url?: string; api_key?: string }) =>
+    req<{ models: Array<{ id: string; owned_by?: string }> }>('/api/v1/models/discover', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  testModel: (body: { model_id?: string; base_url?: string; api_key?: string; model?: string }) =>
+    req<{ ok: boolean; latency_ms: number; model?: string; reply?: string; error?: string }>('/api/v1/models/test', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
   listDevices: () => req<Device[]>('/api/v1/devices'),
   createPairCode: (device_name: string, allowed_roots: string[]) =>
     req<PairCodeResponse>('/api/v1/devices/pair-code', {
@@ -100,10 +142,10 @@ export const api = {
       `/api/v1/sessions/${id}`
     ),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/v1/sessions/${id}`, { method: 'DELETE' }),
-  postMessage: (sessionId: string, content: string) =>
+  postMessage: (sessionId: string, content: string, model_id?: string) =>
     req<{ accepted: boolean }>(`/api/v1/sessions/${sessionId}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify({ content, ...(model_id ? { model_id } : {}) }),
     }),
   runTool: (sessionId: string, tool: string, args: Record<string, unknown>) =>
     req<{ accepted: boolean }>(`/api/v1/sessions/${sessionId}/tool-run`, {

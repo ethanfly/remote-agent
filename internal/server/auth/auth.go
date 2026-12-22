@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -8,7 +10,9 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/url"
 	"strings"
@@ -139,4 +143,82 @@ func hotpCode(key []byte, counter uint64) string {
 		(uint32(sum[offset+2]) << 8) |
 		uint32(sum[offset+3])
 	return fmt.Sprintf("%06d", bin%1_000_000)
+}
+
+// EncryptSecret encrypts a plaintext API key using AES-256-GCM derived from secretKey.
+func EncryptSecret(secretKey, plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	key := sha256.Sum256([]byte(secretKey))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+		return "", err
+	}
+	ct := gcm.Seal(nonce, nonce, []byte(plain), nil)
+	return hex.EncodeToString(ct), nil
+}
+
+// DecryptSecret decrypts an AES-256-GCM hex payload created by EncryptSecret.
+func DecryptSecret(secretKey, enc string) (string, error) {
+	if enc == "" {
+		return "", nil
+	}
+	raw, err := hex.DecodeString(enc)
+	if err != nil {
+		return "", err
+	}
+	key := sha256.Sum256([]byte(secretKey))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	ns := gcm.NonceSize()
+	if len(raw) < ns {
+		return "", errors.New("ciphertext too short")
+	}
+	pt, err := gcm.Open(nil, raw[:ns], raw[ns:], nil)
+	if err != nil {
+		return "", err
+	}
+	return string(pt), nil
+}
+
+// MaskSecret returns a redacted preview suitable for UI display.
+func MaskSecret(plain string) string {
+	if plain == "" {
+		return ""
+	}
+	if len(plain) <= 6 {
+		return "****"
+	}
+	return plain[:3] + "****" + plain[len(plain)-4:]
+}
+
+// SignPairDownload signs a short-lived pre-configured agentd download URL.
+func SignPairDownload(secret, code, deviceName, rootsCSV string, expMS int64) string {
+	msg := fmt.Sprintf("pairdl|%s|%s|%s|%d", strings.ToUpper(code), deviceName, rootsCSV, expMS)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(msg))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func VerifyPairDownload(secret, sig, code, deviceName, rootsCSV string, expMS, nowMS int64) bool {
+	if expMS <= nowMS {
+		return false
+	}
+	expected := SignPairDownload(secret, code, deviceName, rootsCSV, expMS)
+	return hmac.Equal([]byte(sig), []byte(expected))
 }

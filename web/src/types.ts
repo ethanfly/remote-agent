@@ -10,6 +10,7 @@ export interface Meta {
   allow_registration: boolean
   needs_bootstrap: boolean
   db_dialect: string
+  installer_available?: boolean
 }
 
 export interface User {
@@ -19,6 +20,23 @@ export interface User {
   role: 'admin' | 'user'
   totp_enabled: boolean
   created_at: number
+}
+
+export interface ModelProfile {
+  id: string
+  name: string
+  provider: 'vllm' | 'openai' | 'deepseek' | 'ollama' | 'custom' | string
+  base_url: string
+  api_key_masked?: string
+  has_api_key: boolean
+  model: string
+  temperature: number
+  max_tokens: number
+  system_prompt?: string
+  is_default: boolean
+  created_by?: string
+  created_at: number
+  updated_at: number
 }
 
 export interface DevicePolicy {
@@ -126,4 +144,7 @@ export interface PairCodeResponse {
   pair_command: string
   device_name: string
   allowed_roots: string[]
+  download_url: string
+  download_ps1_url: string
+  installer_available: boolean
 }

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/ethanfly/remote-agent/internal/agent/bootstrap"
 	"github.com/ethanfly/remote-agent/internal/server/agent"
 	"github.com/ethanfly/remote-agent/internal/server/auth"
 	"github.com/ethanfly/remote-agent/internal/server/config"
@@ -115,6 +117,7 @@ func (s *Server) buildRouter() chi.Router {
 		api.Post("/auth/register", s.handleRegister)
 		api.Post("/auth/login", s.handleLogin)
 		api.Post("/devices/pair", s.handlePairDevice)
+		api.Get("/devices/pair-download", s.handlePairDownload)
 
 		// Signed agent update endpoints.
 		api.Get("/agent/latest", s.handleAgentLatest)
@@ -131,6 +134,14 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Post("/auth/mfa/disable", s.handleMFADisable)
 			pr.Get("/users", s.handleListUsers)
 			pr.Post("/users", s.handleAdminCreateUser)
+
+			pr.Get("/models", s.handleListModels)
+			pr.Post("/models", s.handleCreateModel)
+			pr.Patch("/models/{id}", s.handleUpdateModel)
+			pr.Delete("/models/{id}", s.handleDeleteModel)
+			pr.Post("/models/{id}/activate", s.handleActivateModel)
+			pr.Post("/models/discover", s.handleDiscoverModels)
+			pr.Post("/models/test", s.handleTestModel)
 
 			pr.Get("/events", s.handleUserSSE)
 
@@ -284,16 +295,28 @@ func (s *Server) publicBaseURL(r *http.Request) string {
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	cnt, _ := s.store.CountUsers(r.Context())
+	llmConfigured := s.cfg.LLMConfigured()
+	llmModel := s.cfg.OpenAIModel
+	if mp, err := s.store.GetDefaultModelProfile(r.Context()); err == nil && mp != nil {
+		llmConfigured = true
+		llmModel = mp.Model
+	}
+	_, exeErr := os.Stat(s.agentExePath())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":            s.version,
-		"protocol_version":   proto.ProtocolVersion,
-		"llm_configured":     s.cfg.LLMConfigured(),
-		"llm_model":          s.cfg.OpenAIModel,
-		"allow_registration": s.cfg.AllowRegistration || cnt == 0,
-		"needs_bootstrap":    cnt == 0,
-		"update_pubkey":      s.cfg.AgentUpdatePubKey,
-		"db_dialect":         s.store.Dialect(),
+		"version":              s.version,
+		"protocol_version":     proto.ProtocolVersion,
+		"llm_configured":       llmConfigured,
+		"llm_model":            llmModel,
+		"allow_registration":   s.cfg.AllowRegistration || cnt == 0,
+		"needs_bootstrap":      cnt == 0,
+		"update_pubkey":        s.cfg.AgentUpdatePubKey,
+		"db_dialect":           s.store.Dialect(),
+		"installer_available":  exeErr == nil,
 	})
+}
+
+func (s *Server) agentExePath() string {
+	return filepath.Join(s.cfg.AgentUpdateDir, "agentd-windows-amd64.exe")
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -552,6 +575,10 @@ func (s *Server) handleCreatePairCode(w http.ResponseWriter, r *http.Request) {
 		req.DeviceName = "Windows PC"
 	}
 	roots := cleanRoots(req.AllowedRoots)
+	// Default to allowing all folders/drives ("*") when adding a device.
+	if len(roots) == 0 {
+		roots = []string{"*"}
+	}
 	code, hash, err := auth.GeneratePairingCode()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -562,29 +589,134 @@ func (s *Server) handleCreatePairCode(w http.ResponseWriter, r *http.Request) {
 		ttl = 5 * time.Minute
 	}
 	exp := time.Now().Add(ttl)
+	expMS := exp.UnixMilli()
 	if err := s.store.CreatePairingCode(r.Context(), &store.PairingCode{
 		CodeHash:     hash,
 		OwnerID:      currentUser(r).ID,
 		DeviceName:   strings.TrimSpace(req.DeviceName),
 		AllowedRoots: roots,
-		ExpiresAt:    exp.UnixMilli(),
+		ExpiresAt:    expMS,
 	}); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	baseURL := s.publicBaseURL(r)
 	cmd := fmt.Sprintf(`.\agentd.exe pair --server %s --code %s`, baseURL, code)
-	if len(roots) > 0 {
-		cmd += fmt.Sprintf(` --root "%s"`, roots[0])
+	if !(len(roots) == 1 && roots[0] == "*") {
+		for _, rt := range roots {
+			cmd += fmt.Sprintf(` --root "%s"`, strings.ReplaceAll(rt, `\`, `/`))
+		}
 	}
+	rootsCSV := strings.Join(roots, ",")
+	sig := auth.SignPairDownload(s.cfg.SecretKey, code, req.DeviceName, rootsCSV, expMS)
+	q := url.Values{}
+	q.Set("code", code)
+	q.Set("name", strings.TrimSpace(req.DeviceName))
+	q.Set("roots", rootsCSV)
+	q.Set("exp", strconv.FormatInt(expMS, 10))
+	q.Set("sig", sig)
+	dlURL := baseURL + "/api/v1/devices/pair-download?" + q.Encode()
+	_, exeErr := os.Stat(s.agentExePath())
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"code":          code,
-		"expires_at":    exp.UnixMilli(),
-		"server_url":    baseURL,
-		"pair_command":  cmd,
-		"device_name":   req.DeviceName,
-		"allowed_roots": roots,
+		"code":                code,
+		"expires_at":          expMS,
+		"server_url":          baseURL,
+		"pair_command":        cmd,
+		"device_name":         req.DeviceName,
+		"allowed_roots":       roots,
+		"download_url":        dlURL,
+		"download_ps1_url":    dlURL + "&format=ps1",
+		"installer_available": exeErr == nil,
 	})
+}
+
+// handlePairDownload streams a pre-configured single Windows installer exe
+// (agentd-windows-amd64.exe + RA_PAIR1 embedded trailer) or a PowerShell script.
+func (s *Server) handlePairDownload(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	code := strings.ToUpper(strings.TrimSpace(q.Get("code")))
+	name := strings.TrimSpace(q.Get("name"))
+	rootsCSV := strings.TrimSpace(q.Get("roots"))
+	expMS, _ := strconv.ParseInt(q.Get("exp"), 10, 64)
+	sig := strings.TrimSpace(q.Get("sig"))
+	if !auth.VerifyPairDownload(s.cfg.SecretKey, sig, code, name, rootsCSV, expMS, time.Now().UnixMilli()) {
+		writeError(w, http.StatusForbidden, "invalid or expired download signature")
+		return
+	}
+	if !s.store.PairingCodeValid(r.Context(), auth.HashToken(code), time.Now().UnixMilli()) {
+		writeError(w, http.StatusGone, "pairing code has already been used or expired")
+		return
+	}
+	var roots []string
+	for _, rt := range strings.Split(rootsCSV, ",") {
+		if rt = strings.TrimSpace(rt); rt != "" {
+			roots = append(roots, rt)
+		}
+	}
+	if len(roots) == 0 {
+		roots = []string{"*"}
+	}
+	baseURL := s.publicBaseURL(r)
+
+	if q.Get("format") == "ps1" {
+		rootArgs := ""
+		if !(len(roots) == 1 && roots[0] == "*") {
+			for _, rt := range roots {
+				rootArgs += fmt.Sprintf(` --root "%s"`, strings.ReplaceAll(rt, `\`, `/`))
+			}
+		}
+		script := fmt.Sprintf(`# Remote Agent one-click Windows installer
+$ErrorActionPreference = 'Stop'
+$dest = Join-Path $env:LOCALAPPDATA 'Programs\remote-agent'
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+$exe = Join-Path $dest 'agentd.exe'
+Invoke-WebRequest -Uri '%s/api/v1/agent/download/agentd-windows-amd64.exe' -OutFile $exe
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if ($userPath -notlike "*$dest*") {
+  [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $dest).TrimStart(';'), 'User')
+}
+& $exe pair --server '%s' --code '%s' --name '%s'%s
+& $exe install-autostart
+Start-Process -FilePath (Join-Path $dest 'launch-silent.vbs')
+Write-Host 'Remote Agent installed, added to PATH, paired, and running silently!' -ForegroundColor Green
+`, baseURL, baseURL, code, strings.ReplaceAll(name, `'`, `''`), rootArgs)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="install-remote-agent-%s.ps1"`, code))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(script))
+		return
+	}
+
+	exePath := s.agentExePath()
+	f, err := os.Open(exePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "agentd-windows-amd64.exe not uploaded to server update dir")
+		return
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	trailer, err := bootstrap.EncodeTrailer(bootstrap.EmbeddedConfig{
+		ServerURL:    baseURL,
+		Code:         code,
+		DeviceName:   name,
+		AllowedRoots: roots,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	totalSize := stat.Size() + int64(len(trailer))
+	w.Header().Set("Content-Type", "application/vnd.microsoft.portable-executable")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="remote-agent-setup-%s.exe"`, code))
+	w.Header().Set("Content-Length", strconv.FormatInt(totalSize, 10))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
+	_, _ = w.Write(trailer)
 }
 
 func (s *Server) handlePairDevice(w http.ResponseWriter, r *http.Request) {
@@ -630,6 +762,9 @@ func (s *Server) handlePairDevice(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if len(d.AllowedRoots) == 0 {
+		d.AllowedRoots = []string{"*"}
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"device_id":     d.ID,
@@ -936,6 +1071,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Content string `json:"content"`
+		ModelID string `json:"model_id"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -946,7 +1082,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := currentUser(r)
-	go s.coord.RunAgentTurn(context.Background(), user, d, cs, content)
+	go s.coord.RunAgentTurn(context.Background(), user, d, cs, content, req.ModelID)
 	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
 }
 

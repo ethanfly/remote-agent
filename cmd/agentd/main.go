@@ -10,18 +10,21 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/ethanfly/remote-agent/internal/agent/autostart"
+	"github.com/ethanfly/remote-agent/internal/agent/bootstrap"
 	"github.com/ethanfly/remote-agent/internal/agent/config"
 	"github.com/ethanfly/remote-agent/internal/agent/cred"
 	"github.com/ethanfly/remote-agent/internal/agent/executor"
 	"github.com/ethanfly/remote-agent/internal/agent/guard"
 	"github.com/ethanfly/remote-agent/internal/agent/tray"
 	"github.com/ethanfly/remote-agent/internal/agent/updater"
+	"github.com/ethanfly/remote-agent/internal/agent/winenv"
 	"github.com/ethanfly/remote-agent/internal/agent/wsclient"
 	"github.com/ethanfly/remote-agent/proto"
 )
@@ -37,6 +40,13 @@ func main() {
 	updater.CleanupOld()
 
 	if len(os.Args) < 2 {
+		// Check whether this executable is a downloaded one-click paired installer.
+		if exePath, err := os.Executable(); err == nil {
+			if embedded, cleanSize, rErr := bootstrap.ReadFromFile(exePath); rErr == nil && embedded != nil {
+				runSelfInstall(exePath, cleanSize, embedded)
+				return
+			}
+		}
 		runCmd(nil)
 		return
 	}
@@ -84,17 +94,15 @@ func pairCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "Error: --server and --code are required")
 		os.Exit(1)
 	}
-	if len(roots) == 0 {
-		if cwd, err := os.Getwd(); err == nil {
-			roots = append(roots, cwd)
-		}
-	}
-
 	hostname, _ := os.Hostname()
 	if *name == "" {
 		*name = hostname
 	}
-	g := guard.New(roots, proto.DefaultDevicePolicy())
+	rootsInput := []string(roots)
+	if len(rootsInput) == 0 {
+		rootsInput = []string{}
+	}
+	g := guard.New(rootsInput, proto.DefaultDevicePolicy())
 	ex := executor.New(g)
 
 	body, _ := json.Marshal(map[string]any{
@@ -142,6 +150,9 @@ func pairCmd(args []string) {
 	finalRoots := g.Roots()
 	if len(out.AllowedRoots) > 0 && len(roots) == 0 {
 		finalRoots = out.AllowedRoots
+	}
+	if len(finalRoots) == 0 {
+		finalRoots = []string{"*"}
 	}
 	cfg := &config.Config{
 		ServerURL:    base,
@@ -334,4 +345,139 @@ func uninstallAutostartCmd() {
 		os.Exit(1)
 	}
 	fmt.Println("Autostart scheduled task removed.")
+}
+
+func defaultInstallDir() string {
+	if runtime.GOOS == "windows" {
+		if la := os.Getenv("LOCALAPPDATA"); la != "" {
+			return filepath.Join(la, "Programs", "remote-agent")
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".local", "bin", "remote-agent")
+	}
+	return "."
+}
+
+// runSelfInstall executes when a user double-clicks a pre-configured paired
+// agentd setup executable downloaded from the web panel:
+//  1. Copies clean agentd.exe (without pairing trailer) to install dir
+//  2. Adds install dir to user PATH (and broadcasts WM_SETTINGCHANGE)
+//  3. Pairs with control-plane server using embedded pairing code & roots
+//  4. Installs silent background logon autostart (wscript.exe //B, no console flash)
+//  5. Starts daemon silently in background immediately and pops confirmation
+func runSelfInstall(selfExe string, cleanSize int64, embedded *bootstrap.EmbeddedConfig) {
+	fail := func(step string, err error) {
+		msg := fmt.Sprintf("%s 失败：\n%v\n\n如果配对码已过期或已使用，请在网页重新生成并下载。", step, err)
+		fmt.Fprintln(os.Stderr, msg)
+		winenv.NotifyPopup("Remote Agent 安装失败", msg, true)
+		os.Exit(1)
+	}
+
+	installDir := defaultInstallDir()
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		fail("创建安装目录", err)
+	}
+	exeName := "agentd"
+	if runtime.GOOS == "windows" {
+		exeName = "agentd.exe"
+	}
+	destExe := filepath.Join(installDir, exeName)
+
+	// If an older agentd.exe is running/locked, rename it out of the way first.
+	if _, err := os.Stat(destExe); err == nil {
+		_ = os.Remove(destExe + ".old")
+		_ = os.Rename(destExe, destExe+".old")
+	}
+	if err := bootstrap.CopyCleanExecutable(selfExe, destExe, cleanSize); err != nil {
+		fail("复制执行程序", err)
+	}
+
+	pathAdded, pathErr := winenv.EnsureUserPath(installDir)
+
+	hostname, _ := os.Hostname()
+	devName := strings.TrimSpace(embedded.DeviceName)
+	if devName == "" {
+		devName = hostname
+	}
+	roots := embedded.AllowedRoots
+	if len(roots) == 0 {
+		roots = []string{"*"}
+	}
+	g := guard.New(roots, proto.DefaultDevicePolicy())
+	ex := executor.New(g)
+
+	body, _ := json.Marshal(map[string]any{
+		"code":          strings.ToUpper(strings.TrimSpace(embedded.Code)),
+		"name":          devName,
+		"hostname":      hostname,
+		"os":            runtime.GOOS,
+		"arch":          runtime.GOARCH,
+		"version":       Version,
+		"shell":         ex.Shell().Name,
+		"allowed_roots": g.Roots(),
+	})
+	base := config.NormalizeHTTPURL(embedded.ServerURL)
+	resp, err := (&http.Client{Timeout: 25 * time.Second}).Post(base+"/api/v1/devices/pair", "application/json", bytes.NewReader(body))
+	if err != nil {
+		fail("连接服务端配对", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		var er struct {
+			Error string `json:"error"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&er)
+		fail("服务端配对校验", fmt.Errorf("HTTP %d: %s", resp.StatusCode, er.Error))
+	}
+	var out struct {
+		DeviceID     string   `json:"device_id"`
+		DeviceName   string   `json:"device_name"`
+		DeviceToken  string   `json:"device_token"`
+		AllowedRoots []string `json:"allowed_roots"`
+		UpdatePubKey string   `json:"update_pubkey"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		fail("解析服务端响应", err)
+	}
+	if err := cred.Save(credName(out.DeviceID), out.DeviceToken); err != nil {
+		fail("保存安全凭据", err)
+	}
+	finalRoots := out.AllowedRoots
+	if len(finalRoots) == 0 {
+		finalRoots = g.Roots()
+	}
+	cfg := &config.Config{
+		ServerURL:    base,
+		DeviceID:     out.DeviceID,
+		DeviceName:   out.DeviceName,
+		AllowedRoots: finalRoots,
+		UpdatePubKey: out.UpdatePubKey,
+	}
+	if err := config.Save("", cfg); err != nil {
+		fail("写入配置", err)
+	}
+
+	autostartMsg := "已开启开机后台静默自启"
+	if err := autostart.InstallForBinary(destExe, ""); err != nil {
+		autostartMsg = "开机自启配置失败：" + err.Error()
+	}
+	if err := autostart.LaunchSilent(destExe, ""); err != nil {
+		fail("后台启动执行端", err)
+	}
+
+	pathMsg := "已在用户 PATH 中"
+	if pathErr != nil {
+		pathMsg = "写入 PATH 失败：" + pathErr.Error()
+	} else if pathAdded {
+		pathMsg = "已写入用户 PATH（新终端可直接使用 agentd）"
+	}
+
+	summary := fmt.Sprintf(
+		"Remote Agent 安装并连接成功！\n\n设备名称：%s\n设备编号：%s\n服务端：%s\n允许目录：%s\n安装路径：%s\n环境变量：%s\n自启状态：%s\n\n程序已在后台静默运行，请在系统托盘查看状态。",
+		cfg.DeviceName, cfg.DeviceID, cfg.ServerURL, strings.Join(cfg.AllowedRoots, ", "),
+		destExe, pathMsg, autostartMsg,
+	)
+	fmt.Println(summary)
+	winenv.NotifyPopup("Remote Agent 部署成功", summary, false)
 }

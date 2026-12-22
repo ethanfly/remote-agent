@@ -136,3 +136,21 @@ type AuditFilter struct {
 	Limit    int
 	Offset   int
 }
+
+type ModelProfile struct {
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	Provider     string  `json:"provider"` // "vllm" | "openai" | "deepseek" | "ollama" | "custom"
+	BaseURL      string  `json:"base_url"`
+	APIKeyEnc    string  `json:"-"`
+	APIKeyMasked string  `json:"api_key_masked,omitempty"`
+	HasAPIKey    bool    `json:"has_api_key"`
+	Model        string  `json:"model"`
+	Temperature  float64 `json:"temperature"`
+	MaxTokens    int     `json:"max_tokens"`
+	SystemPrompt string  `json:"system_prompt,omitempty"`
+	IsDefault    bool    `json:"is_default"`
+	CreatedBy    string  `json:"created_by,omitempty"`
+	CreatedAt    int64   `json:"created_at"`
+	UpdatedAt    int64   `json:"updated_at"`
+}

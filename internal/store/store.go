@@ -955,3 +955,153 @@ func scanApproval(sc scanner) (*Approval, error) {
 	a.State = proto.ApprovalState(state)
 	return &a, nil
 }
+
+// ---------- Model Profiles (vLLM / OpenAI-compatible) ----------
+
+func (s *Store) ListModelProfiles(ctx context.Context) ([]ModelProfile, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(`
+		SELECT id, name, provider, base_url, api_key_enc, model, temperature, max_tokens, system_prompt, is_default, created_by, created_at, updated_at
+		FROM model_profiles
+		ORDER BY is_default DESC, updated_at DESC
+	`))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ModelProfile
+	for rows.Next() {
+		mp, err := scanModelProfile(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *mp)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetModelProfile(ctx context.Context, id string) (*ModelProfile, error) {
+	row := s.db.QueryRowContext(ctx, s.q(`
+		SELECT id, name, provider, base_url, api_key_enc, model, temperature, max_tokens, system_prompt, is_default, created_by, created_at, updated_at
+		FROM model_profiles WHERE id = ?
+	`), id)
+	return scanModelProfile(row)
+}
+
+func (s *Store) GetDefaultModelProfile(ctx context.Context) (*ModelProfile, error) {
+	row := s.db.QueryRowContext(ctx, s.q(`
+		SELECT id, name, provider, base_url, api_key_enc, model, temperature, max_tokens, system_prompt, is_default, created_by, created_at, updated_at
+		FROM model_profiles
+		ORDER BY is_default DESC, updated_at DESC
+		LIMIT 1
+	`))
+	return scanModelProfile(row)
+}
+
+func (s *Store) CreateModelProfile(ctx context.Context, mp *ModelProfile) error {
+	now := time.Now().UnixMilli()
+	if mp.CreatedAt == 0 {
+		mp.CreatedAt = now
+	}
+	mp.UpdatedAt = now
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var cnt int
+	_ = tx.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM model_profiles`)).Scan(&cnt)
+	if cnt == 0 {
+		mp.IsDefault = true
+	}
+	if mp.IsDefault {
+		if _, err := tx.ExecContext(ctx, s.q(`UPDATE model_profiles SET is_default = ?`), false); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, s.q(`
+		INSERT INTO model_profiles (id, name, provider, base_url, api_key_enc, model, temperature, max_tokens, system_prompt, is_default, created_by, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), mp.ID, mp.Name, mp.Provider, mp.BaseURL, mp.APIKeyEnc, mp.Model, mp.Temperature, mp.MaxTokens, mp.SystemPrompt, mp.IsDefault, mp.CreatedBy, mp.CreatedAt, mp.UpdatedAt)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UpdateModelProfile(ctx context.Context, mp *ModelProfile) error {
+	mp.UpdatedAt = time.Now().UnixMilli()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if mp.IsDefault {
+		if _, err := tx.ExecContext(ctx, s.q(`UPDATE model_profiles SET is_default = ?`), false); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, s.q(`
+		UPDATE model_profiles
+		SET name = ?, provider = ?, base_url = ?, api_key_enc = ?, model = ?, temperature = ?, max_tokens = ?, system_prompt = ?, is_default = ?, updated_at = ?
+		WHERE id = ?
+	`), mp.Name, mp.Provider, mp.BaseURL, mp.APIKeyEnc, mp.Model, mp.Temperature, mp.MaxTokens, mp.SystemPrompt, mp.IsDefault, mp.UpdatedAt, mp.ID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SetDefaultModelProfile(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists int
+	if err := tx.QueryRowContext(ctx, s.q(`SELECT COUNT(*) FROM model_profiles WHERE id = ?`), id).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE model_profiles SET is_default = ?`), false); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, s.q(`UPDATE model_profiles SET is_default = ?, updated_at = ? WHERE id = ?`), true, time.Now().UnixMilli(), id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) DeleteModelProfile(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, s.q(`DELETE FROM model_profiles WHERE id = ?`), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) PairingCodeValid(ctx context.Context, codeHash string, nowMS int64) bool {
+	var usedAt, expiresAt int64
+	err := s.db.QueryRowContext(ctx, s.q(`
+		SELECT used_at, expires_at FROM pairing_codes WHERE code_hash = ?
+	`), codeHash).Scan(&usedAt, &expiresAt)
+	return err == nil && usedAt == 0 && expiresAt > nowMS
+}
+
+func scanModelProfile(sc scanner) (*ModelProfile, error) {
+	var mp ModelProfile
+	err := sc.Scan(&mp.ID, &mp.Name, &mp.Provider, &mp.BaseURL, &mp.APIKeyEnc, &mp.Model,
+		&mp.Temperature, &mp.MaxTokens, &mp.SystemPrompt, &mp.IsDefault, &mp.CreatedBy, &mp.CreatedAt, &mp.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	mp.HasAPIKey = mp.APIKeyEnc != ""
+	return &mp, nil
+}

@@ -125,3 +125,19 @@ CREATE TABLE IF NOT EXISTS approvals (
 );
 CREATE INDEX IF NOT EXISTS idx_approvals_state ON approvals(state, expires_at);
 CREATE INDEX IF NOT EXISTS idx_approvals_device ON approvals(device_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS model_profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'vllm',
+    base_url TEXT NOT NULL,
+    api_key_enc TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL,
+    temperature DOUBLE PRECISION NOT NULL DEFAULT 0,
+    max_tokens INTEGER NOT NULL DEFAULT 0,
+    system_prompt TEXT NOT NULL DEFAULT '',
+    is_default BOOLEAN NOT NULL DEFAULT FALSE,
+    created_by TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);

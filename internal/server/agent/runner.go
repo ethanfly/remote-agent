@@ -1,6 +1,6 @@
 // Package agent coordinates the shared tool execution pipeline (risk grading,
 // phone/local-tray approvals, live SSE streaming, cancellation, and audit logging)
-// plus an OpenAI-compatible multi-turn LLM tool-calling loop.
+// plus an OpenAI/vLLM-compatible multi-turn LLM tool-calling loop.
 package agent
 
 import (
@@ -24,6 +24,20 @@ import (
 	"github.com/ethanfly/remote-agent/proto"
 )
 
+// ResolvedLLM represents the active vLLM / OpenAI-compatible model config for a turn.
+type ResolvedLLM struct {
+	ProfileID    string
+	Name         string
+	Provider     string
+	BaseURL      string
+	APIKey       string
+	Model        string
+	Temperature  float64
+	MaxTokens    int
+	SystemPrompt string
+	Source       string // "db" | "env"
+}
+
 type Coordinator struct {
 	cfg    *config.Config
 	store  *store.Store
@@ -31,9 +45,9 @@ type Coordinator struct {
 	broker *sse.Broker
 	httpC  *http.Client
 
-	mu       sync.Mutex
-	waiters  map[string]chan approvalResult
-	cancels  map[string]context.CancelFunc
+	mu      sync.Mutex
+	waiters map[string]chan approvalResult
+	cancels map[string]context.CancelFunc
 }
 
 type approvalResult struct {
@@ -48,9 +62,50 @@ func NewCoordinator(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse
 		store:   st,
 		hub:     h,
 		broker:  broker,
-		httpC:   &http.Client{Timeout: 120 * time.Second},
+		httpC:   &http.Client{Timeout: 180 * time.Second},
 		waiters: make(map[string]chan approvalResult),
 		cancels: make(map[string]context.CancelFunc),
+	}
+}
+
+// ResolveModel selects the requested DB profile, or the default DB profile, or .env fallback.
+func (c *Coordinator) ResolveModel(ctx context.Context, modelID string) (*ResolvedLLM, error) {
+	if strings.TrimSpace(modelID) != "" {
+		mp, err := c.store.GetModelProfile(ctx, strings.TrimSpace(modelID))
+		if err != nil {
+			return nil, err
+		}
+		return c.profileToResolved(mp), nil
+	}
+	if mp, err := c.store.GetDefaultModelProfile(ctx); err == nil && mp != nil {
+		return c.profileToResolved(mp), nil
+	}
+	if c.cfg.LLMConfigured() {
+		return &ResolvedLLM{
+			Name:     c.cfg.OpenAIModel,
+			Provider: "openai",
+			BaseURL:  strings.TrimRight(c.cfg.OpenAIBaseURL, "/"),
+			APIKey:   c.cfg.OpenAIAPIKey,
+			Model:    c.cfg.OpenAIModel,
+			Source:   "env",
+		}, nil
+	}
+	return nil, nil
+}
+
+func (c *Coordinator) profileToResolved(mp *store.ModelProfile) *ResolvedLLM {
+	key, _ := auth.DecryptSecret(c.cfg.SecretKey, mp.APIKeyEnc)
+	return &ResolvedLLM{
+		ProfileID:    mp.ID,
+		Name:         mp.Name,
+		Provider:     mp.Provider,
+		BaseURL:      strings.TrimRight(strings.TrimSpace(mp.BaseURL), "/"),
+		APIKey:       key,
+		Model:        mp.Model,
+		Temperature:  mp.Temperature,
+		MaxTokens:    mp.MaxTokens,
+		SystemPrompt: mp.SystemPrompt,
+		Source:       "db",
 	}
 }
 
@@ -323,7 +378,7 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 	return rec, nil
 }
 
-// ---------- OpenAI-compatible Agent Loop ----------
+// ---------- OpenAI / vLLM-compatible Agent Loop ----------
 
 type chatMsg struct {
 	Role       string     `json:"role"`
@@ -342,9 +397,11 @@ type toolCall struct {
 }
 
 type chatCompletionReq struct {
-	Model    string           `json:"model"`
-	Messages []chatMsg        `json:"messages"`
-	Tools    []map[string]any `json:"tools,omitempty"`
+	Model       string           `json:"model"`
+	Messages    []chatMsg        `json:"messages"`
+	Tools       []map[string]any `json:"tools,omitempty"`
+	Temperature *float64         `json:"temperature,omitempty"`
+	MaxTokens   int              `json:"max_tokens,omitempty"`
 }
 
 type chatCompletionResp struct {
@@ -355,6 +412,7 @@ type chatCompletionResp struct {
 	Error *struct {
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
+	Detail any `json:"detail,omitempty"`
 }
 
 func openAIToolsSchema() []map[string]any {
@@ -417,7 +475,7 @@ func mapLLMToolName(name string) string {
 	return strings.ReplaceAll(name, "_", ".")
 }
 
-func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt string) {
+func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string) {
 	uMsg := &store.Message{
 		ID:        auth.NewID("msg"),
 		SessionID: session.ID,
@@ -428,25 +486,44 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 	_ = c.store.AppendMessage(ctx, uMsg)
 	c.broker.PublishSession(session.ID, "message", uMsg)
 
-	if !c.cfg.LLMConfigured() {
+	llm, err := c.ResolveModel(ctx, modelID)
+	if err != nil || llm == nil {
+		text := "尚未配置大模型。请前往「模型」页面添加你的 vLLM 或 OpenAI 兼容模型地址（支持无 Key 的本地 vLLM），也可以在输入框上方切换到「直连工具」直接执行命令。"
+		if err != nil {
+			text = "加载所选模型失败：" + err.Error()
+		}
 		reply := &store.Message{
 			ID:        auth.NewID("msg"),
 			SessionID: session.ID,
 			Role:      "assistant",
-			Content:   "尚未配置大模型接口（OPENAI_API_KEY）。你可以在上方切换到「直连工具」模式直接执行命令或读写文件，或在服务端 `.env` 中配置 `OPENAI_BASE_URL` / `OPENAI_API_KEY` / `OPENAI_MODEL` 启用 AI 自动对话执行。",
+			Content:   text,
 			CreatedAt: time.Now().UnixMilli(),
 		}
 		_ = c.store.AppendMessage(ctx, reply)
 		c.broker.PublishSession(session.ID, "message", reply)
-		c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": true})
+		c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": false})
 		return
 	}
 
+	c.broker.PublishSession(session.ID, "agent_start", map[string]any{
+		"model_id":   llm.ProfileID,
+		"model_name": llm.Name,
+		"model":      llm.Model,
+		"provider":   llm.Provider,
+	})
+
 	history, _ := c.store.ListMessages(ctx, session.ID)
+	rootsDesc := strings.Join(device.AllowedRoots, ", ")
+	if rootsDesc == "*" {
+		rootsDesc = "all drives/folders (*)"
+	}
 	sysPrompt := fmt.Sprintf(
-		"You are Remote Agent, an engineering assistant operating the user's remote %s/%s device %q (shell: %s, allowed roots: %s). Use the provided tools carefully, stay inside allowed roots, and summarize changes concisely in the user's language.",
-		device.OS, device.Arch, device.Name, device.Shell, strings.Join(device.AllowedRoots, ", "),
+		"You are Remote Agent, an engineering assistant operating the user's remote %s/%s device %q (shell: %s, allowed roots: %s). Use the provided tools carefully and summarize results clearly in concise Markdown using the user's language.",
+		device.OS, device.Arch, device.Name, device.Shell, rootsDesc,
 	)
+	if strings.TrimSpace(llm.SystemPrompt) != "" {
+		sysPrompt += "\n\n" + strings.TrimSpace(llm.SystemPrompt)
+	}
 	msgs := []chatMsg{{Role: "system", Content: sysPrompt}}
 	for _, m := range history {
 		cm := chatMsg{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID}
@@ -463,13 +540,13 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 	tools := openAIToolsSchema()
 
 	for step := 0; step < maxSteps; step++ {
-		respMsg, err := c.callLLM(ctx, msgs, tools)
+		respMsg, err := c.callLLM(ctx, llm, msgs, tools)
 		if err != nil {
 			errMsg := &store.Message{
 				ID:        auth.NewID("msg"),
 				SessionID: session.ID,
 				Role:      "assistant",
-				Content:   "调用大模型失败：" + err.Error(),
+				Content:   fmt.Sprintf("调用模型 **%s** (`%s`) 失败：%s", llm.Name, llm.Model, err.Error()),
 				CreatedAt: time.Now().UnixMilli(),
 			}
 			_ = c.store.AppendMessage(ctx, errMsg)
@@ -530,22 +607,32 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 	c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": true, "max_steps_reached": true})
 }
 
-func (c *Coordinator) callLLM(ctx context.Context, msgs []chatMsg, tools []map[string]any) (*chatMsg, error) {
-	body, err := json.Marshal(chatCompletionReq{
-		Model:    c.cfg.OpenAIModel,
+func (c *Coordinator) callLLM(ctx context.Context, llm *ResolvedLLM, msgs []chatMsg, tools []map[string]any) (*chatMsg, error) {
+	reqBody := chatCompletionReq{
+		Model:    llm.Model,
 		Messages: msgs,
 		Tools:    tools,
-	})
+	}
+	if llm.Temperature > 0 {
+		t := llm.Temperature
+		reqBody.Temperature = &t
+	}
+	if llm.MaxTokens > 0 {
+		reqBody.MaxTokens = llm.MaxTokens
+	}
+	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return nil, err
 	}
-	endpoint := c.cfg.OpenAIBaseURL + "/chat/completions"
+	endpoint := strings.TrimRight(llm.BaseURL, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.cfg.OpenAIAPIKey)
+	if strings.TrimSpace(llm.APIKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(llm.APIKey))
+	}
 	resp, err := c.httpC.Do(req)
 	if err != nil {
 		return nil, err
@@ -563,7 +650,10 @@ func (c *Coordinator) callLLM(ctx context.Context, msgs []chatMsg, tools []map[s
 		return nil, errors.New(parsed.Error.Message)
 	}
 	if resp.StatusCode >= 300 || len(parsed.Choices) == 0 {
-		return nil, fmt.Errorf("LLM HTTP %d: empty choices", resp.StatusCode)
+		if parsed.Detail != nil {
+			return nil, fmt.Errorf("LLM HTTP %d: %v", resp.StatusCode, parsed.Detail)
+		}
+		return nil, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, truncateStr(string(raw), 300))
 	}
 	m := parsed.Choices[0].Message
 	return &m, nil
