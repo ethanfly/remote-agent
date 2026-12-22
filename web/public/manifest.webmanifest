@@ -1,0 +1,17 @@
+{
+  "name": "Remote Agent 控制台",
+  "short_name": "RemoteAgent",
+  "description": "云端控制面 + 本地 Windows 执行端的多人多设备远程 Agent",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

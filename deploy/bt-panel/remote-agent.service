@@ -1,0 +1,18 @@
+[Unit]
+Description=Remote Agent Control Plane Server
+After=network.target
+
+[Service]
+Type=simple
+User=www
+Group=www
+WorkingDirectory=/www/wwwroot/remote-agent
+ExecStart=/www/wwwroot/remote-agent/remote-agent-server -env /www/wwwroot/remote-agent/.env
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+StandardOutput=append:/www/wwwlogs/remote-agent.log
+StandardError=append:/www/wwwlogs/remote-agent.log
+
+[Install]
+WantedBy=multi-user.target

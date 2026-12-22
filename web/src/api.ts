@@ -1,0 +1,132 @@
+import type {
+  Approval,
+  ChatSession,
+  Device,
+  DeviceGrant,
+  DevicePolicy,
+  DeviceRole,
+  Message,
+  Meta,
+  PairCodeResponse,
+  ToolCallRecord,
+  User,
+} from './types'
+
+export class ApiError extends Error {
+  status: number
+  mfaRequired?: boolean
+  constructor(message: string, status: number, mfaRequired?: boolean) {
+    super(message)
+    this.status = status
+    this.mfaRequired = mfaRequired
+  }
+}
+
+async function req<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    credentials: 'include',
+    ...init,
+    headers: {
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers || {}),
+    },
+  })
+  const text = await res.text()
+  let data: Record<string, unknown> = {}
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      // non-json error
+    }
+  }
+  if (!res.ok) {
+    throw new ApiError(
+      String(data.error || text || `HTTP ${res.status}`),
+      res.status,
+      Boolean(data.mfa_required)
+    )
+  }
+  return data as unknown as T
+}
+
+export const api = {
+  meta: () => req<Meta>('/api/v1/meta'),
+  me: () => req<User>('/api/v1/auth/me'),
+  register: (username: string, display_name: string, password: string) =>
+    req<{ user: User; token: string }>('/api/v1/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username, display_name, password }),
+    }),
+  login: (username: string, password: string, totp_code?: string) =>
+    req<{ user: User; token: string }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, totp_code }),
+    }),
+  logout: () => req<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' }),
+  mfaSetup: () => req<{ secret: string; uri: string }>('/api/v1/auth/mfa/setup', { method: 'POST' }),
+  mfaEnable: (code: string) =>
+    req<{ totp_enabled: boolean }>('/api/v1/auth/mfa/enable', { method: 'POST', body: JSON.stringify({ code }) }),
+  mfaDisable: (code: string) =>
+    req<{ totp_enabled: boolean }>('/api/v1/auth/mfa/disable', { method: 'POST', body: JSON.stringify({ code }) }),
+  listUsers: () => req<User[]>('/api/v1/users'),
+  createUser: (username: string, display_name: string, password: string, role: 'user' | 'admin') =>
+    req<User>('/api/v1/users', { method: 'POST', body: JSON.stringify({ username, display_name, password, role }) }),
+
+  listDevices: () => req<Device[]>('/api/v1/devices'),
+  createPairCode: (device_name: string, allowed_roots: string[]) =>
+    req<PairCodeResponse>('/api/v1/devices/pair-code', {
+      method: 'POST',
+      body: JSON.stringify({ device_name, allowed_roots }),
+    }),
+  updateDevice: (id: string, body: { name?: string; allowed_roots?: string[]; policy?: DevicePolicy }) =>
+    req<Device>(`/api/v1/devices/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  revokeDevice: (id: string) => req<{ ok: boolean }>(`/api/v1/devices/${id}`, { method: 'DELETE' }),
+  listGrants: (deviceId: string) => req<DeviceGrant[]>(`/api/v1/devices/${deviceId}/grants`),
+  upsertGrant: (deviceId: string, username: string, role: DeviceRole) =>
+    req<DeviceGrant>(`/api/v1/devices/${deviceId}/grants`, {
+      method: 'POST',
+      body: JSON.stringify({ username, role }),
+    }),
+  deleteGrant: (deviceId: string, userId: string) =>
+    req<{ ok: boolean }>(`/api/v1/devices/${deviceId}/grants/${userId}`, { method: 'DELETE' }),
+
+  listSessions: (deviceId?: string) =>
+    req<ChatSession[]>(`/api/v1/sessions${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`),
+  createSession: (device_id: string, title?: string) =>
+    req<ChatSession>('/api/v1/sessions', { method: 'POST', body: JSON.stringify({ device_id, title }) }),
+  getSession: (id: string) =>
+    req<{ session: ChatSession; device: Device; messages: Message[]; tool_calls: ToolCallRecord[] }>(
+      `/api/v1/sessions/${id}`
+    ),
+  deleteSession: (id: string) => req<{ ok: boolean }>(`/api/v1/sessions/${id}`, { method: 'DELETE' }),
+  postMessage: (sessionId: string, content: string) =>
+    req<{ accepted: boolean }>(`/api/v1/sessions/${sessionId}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({ content }),
+    }),
+  runTool: (sessionId: string, tool: string, args: Record<string, unknown>) =>
+    req<{ accepted: boolean }>(`/api/v1/sessions/${sessionId}/tool-run`, {
+      method: 'POST',
+      body: JSON.stringify({ tool, args }),
+    }),
+  cancelCall: (sessionId: string, callId: string) =>
+    req<{ ok: boolean }>(`/api/v1/sessions/${sessionId}/calls/${callId}/cancel`, { method: 'POST' }),
+
+  listApprovals: (state?: string) =>
+    req<Approval[]>(`/api/v1/approvals${state ? `?state=${encodeURIComponent(state)}` : ''}`),
+  decideApproval: (id: string, decision: 'approved' | 'denied') =>
+    req<Approval>(`/api/v1/approvals/${id}/decide`, {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    }),
+
+  listAudit: (params: { device_id?: string; status?: string; tool?: string; limit?: number }) => {
+    const q = new URLSearchParams()
+    if (params.device_id) q.set('device_id', params.device_id)
+    if (params.status) q.set('status', params.status)
+    if (params.tool) q.set('tool', params.tool)
+    if (params.limit) q.set('limit', String(params.limit))
+    return req<ToolCallRecord[]>(`/api/v1/audit?${q.toString()}`)
+  },
+}

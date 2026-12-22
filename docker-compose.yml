@@ -1,0 +1,40 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: remote_agent
+      POSTGRES_USER: remote_agent
+      POSTGRES_PASSWORD: change_me_strong_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U remote_agent"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  server:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      LISTEN_ADDR: 0.0.0.0:8080
+      PUBLIC_URL: https://agent.example.com
+      DATABASE_URL: postgres://remote_agent:change_me_strong_password@postgres:5432/remote_agent?sslmode=disable
+      BEHIND_HTTPS_PROXY: "true"
+      ALLOW_REGISTRATION: "false"
+      SECRET_KEY: ""
+      OPENAI_BASE_URL: https://api.openai.com/v1
+      OPENAI_API_KEY: ""
+      OPENAI_MODEL: gpt-4o-mini
+    volumes:
+      - appdata:/app/data
+
+volumes:
+  pgdata:
+  appdata:

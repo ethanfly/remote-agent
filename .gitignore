@@ -1,0 +1,41 @@
+# Binaries & build outputs
+bin/
+dist/
+*.exe
+*.exe~
+*.old
+*.dll
+*.so
+*.dylib
+/remote-agent-server
+/agentd
+
+# Local state & secrets
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+data/
+logs/
+*.log
+*.key
+*.pem
+config.local.json
+
+# Frontend
+web/node_modules/
+web/dist/
+.vite/
+
+# Go test artifacts
+*.test
+*.out
+coverage.txt
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

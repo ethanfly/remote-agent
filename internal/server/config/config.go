@@ -1,0 +1,161 @@
+package config
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	ListenAddr        string
+	PublicURL         string
+	DatabaseURL       string
+	SecretKey         string
+	AllowRegistration bool
+	BehindHTTPSProxy  bool
+	CORSOrigins       []string
+	SessionTTL        time.Duration
+	OpenAIBaseURL     string
+	OpenAIAPIKey      string
+	OpenAIModel       string
+	AgentMaxSteps     int
+	AgentUpdateDir    string
+	AgentUpdatePubKey string
+	PairingTTLSec     int
+	LogFile           string
+}
+
+// LoadEnvFile loads KEY=VALUE lines from a .env file without overriding already
+// set process environment variables (convenient for Baota Go Project / Supervisor).
+func LoadEnvFile(path string) error {
+	if path == "" {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "export ") {
+			line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+		}
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(line[:idx])
+		v := strings.TrimSpace(line[idx+1:])
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		if _, exists := os.LookupEnv(k); !exists {
+			_ = os.Setenv(k, v)
+		}
+	}
+	return sc.Err()
+}
+
+func LoadFromEnv() (*Config, error) {
+	sessionTTL := 168 * time.Hour
+	if raw := os.Getenv("SESSION_TTL"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid SESSION_TTL: %w", err)
+		}
+		sessionTTL = d
+	}
+
+	secret := strings.TrimSpace(os.Getenv("SECRET_KEY"))
+	if secret == "" {
+		var err error
+		secret, err = loadOrCreateSecret("./data/.secret.key")
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var cors []string
+	for _, o := range strings.Split(os.Getenv("CORS_ORIGINS"), ",") {
+		if o = strings.TrimSpace(o); o != "" {
+			cors = append(cors, o)
+		}
+	}
+
+	return &Config{
+		ListenAddr:        envOr("LISTEN_ADDR", "127.0.0.1:8080"),
+		PublicURL:         strings.TrimRight(envOr("PUBLIC_URL", "http://127.0.0.1:8080"), "/"),
+		DatabaseURL:       envOr("DATABASE_URL", "sqlite://./data/remote-agent.db"),
+		SecretKey:         secret,
+		AllowRegistration: envBool("ALLOW_REGISTRATION", false),
+		BehindHTTPSProxy:  envBool("BEHIND_HTTPS_PROXY", false),
+		CORSOrigins:       cors,
+		SessionTTL:        sessionTTL,
+		OpenAIBaseURL:     strings.TrimRight(envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
+		OpenAIAPIKey:      strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
+		OpenAIModel:       envOr("OPENAI_MODEL", "gpt-4o-mini"),
+		AgentMaxSteps:     envInt("AGENT_MAX_STEPS", 16),
+		AgentUpdateDir:    envOr("AGENT_UPDATE_DIR", "./data/updates"),
+		AgentUpdatePubKey: strings.TrimSpace(os.Getenv("AGENT_UPDATE_PUBKEY")),
+		PairingTTLSec:     envInt("PAIRING_TTL_SEC", 300),
+		LogFile:           strings.TrimSpace(os.Getenv("LOG_FILE")),
+	}, nil
+}
+
+func (c *Config) LLMConfigured() bool {
+	return c.OpenAIAPIKey != "" && c.OpenAIBaseURL != "" && c.OpenAIModel != ""
+}
+
+func loadOrCreateSecret(path string) (string, error) {
+	if b, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(b))) >= 32 {
+		return strings.TrimSpace(string(b)), nil
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	secret := hex.EncodeToString(raw)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err == nil {
+		_ = os.WriteFile(path, []byte(secret), 0o600)
+	}
+	return secret, nil
+}
+
+func envOr(k, def string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	return def
+}
+
+func envBool(k string, def bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(k)))
+	if v == "" {
+		return def
+	}
+	return v == "1" || v == "true" || v == "yes" || v == "on"
+}
+
+func envInt(k string, def int) int {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return def
+	}
+	return n
+}

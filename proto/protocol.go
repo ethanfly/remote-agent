@@ -1,0 +1,349 @@
+// Package proto defines the shared wire protocol between the Go control-plane
+// server and Windows/Linux execution daemons (agentd).
+package proto
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"time"
+)
+
+const ProtocolVersion = "1.0"
+
+// Frame types sent over the /ws/agent WebSocket connection.
+const (
+	// Agent -> Server
+	FrameRegister         = "register"
+	FrameHeartbeat        = "heartbeat"
+	FrameToolChunk        = "tool_chunk"
+	FrameToolResult       = "tool_result"
+	FrameToolError        = "tool_error"
+	FrameApprovalDecision = "approval_decision"
+	FramePolicyAck        = "policy_ack"
+
+	// Server -> Agent
+	FrameRegistered       = "registered"
+	FrameToolCall         = "tool_call"
+	FrameToolCancel       = "tool_cancel"
+	FrameApprovalNotify   = "approval_notify"
+	FrameApprovalResolved = "approval_resolved"
+	FramePolicyUpdate     = "policy_update"
+	FrameRevoke           = "revoke"
+	FrameReplayReq        = "replay_req"
+	FrameError            = "error"
+)
+
+// Risk levels assigned independently by both server policy and local daemon guard.
+type RiskLevel string
+
+const (
+	RiskLow      RiskLevel = "low"
+	RiskMedium   RiskLevel = "medium"
+	RiskHigh     RiskLevel = "high"
+	RiskCritical RiskLevel = "critical"
+)
+
+func (r RiskLevel) Rank() int {
+	switch r {
+	case RiskLow:
+		return 1
+	case RiskMedium:
+		return 2
+	case RiskHigh:
+		return 3
+	case RiskCritical:
+		return 4
+	default:
+		return 4
+	}
+}
+
+// Approval states for high-risk or policy-gated tool calls.
+type ApprovalState string
+
+const (
+	ApprovalPending  ApprovalState = "pending"
+	ApprovalApproved ApprovalState = "approved"
+	ApprovalDenied   ApprovalState = "denied"
+	ApprovalExpired  ApprovalState = "expired"
+)
+
+// Device RBAC roles.
+type DeviceRole string
+
+const (
+	RoleViewer   DeviceRole = "viewer"
+	RoleOperator DeviceRole = "operator"
+	RoleOwner    DeviceRole = "owner"
+)
+
+func (r DeviceRole) CanRead() bool {
+	return r == RoleViewer || r == RoleOperator || r == RoleOwner
+}
+
+func (r DeviceRole) CanOperate() bool {
+	return r == RoleOperator || r == RoleOwner
+}
+
+func (r DeviceRole) CanManage() bool {
+	return r == RoleOwner
+}
+
+func ParseDeviceRole(s string) (DeviceRole, bool) {
+	switch DeviceRole(s) {
+	case RoleViewer, RoleOperator, RoleOwner:
+		return DeviceRole(s), true
+	default:
+		return "", false
+	}
+}
+
+// Tool call lifecycle states.
+const (
+	CallStatusPendingApproval = "pending_approval"
+	CallStatusQueued          = "queued"
+	CallStatusRunning         = "running"
+	CallStatusSucceeded       = "succeeded"
+	CallStatusFailed          = "failed"
+	CallStatusCancelled       = "cancelled"
+	CallStatusDenied          = "denied"
+	CallStatusTimeout         = "timeout"
+)
+
+// Frame is the JSON envelope exchanged over WSS between server and daemon.
+type Frame struct {
+	Type    string          `json:"type"`
+	ID      string          `json:"id,omitempty"`
+	CallID  string          `json:"call_id,omitempty"`
+	Seq     int64           `json:"seq,omitempty"`
+	TS      int64           `json:"ts"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+}
+
+func NewFrame(frameType, id, callID string, seq int64, payload any) (Frame, error) {
+	var raw json.RawMessage
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return Frame{}, err
+		}
+		raw = b
+	}
+	return Frame{
+		Type:    frameType,
+		ID:      id,
+		CallID:  callID,
+		Seq:     seq,
+		TS:      time.Now().UnixMilli(),
+		Payload: raw,
+	}, nil
+}
+
+// DevicePolicy governs automatic approval and local confirmation rules.
+type DevicePolicy struct {
+	AutoApproveRead       bool `json:"auto_approve_read"`
+	AutoApproveWrite      bool `json:"auto_approve_write"`
+	AutoApproveShell      bool `json:"auto_approve_shell"`
+	RequireLocalHighRisk  bool `json:"require_local_high_risk"`
+	ApprovalTTLSec        int  `json:"approval_ttl_sec"`
+	MaxCommandTimeoutSec  int  `json:"max_command_timeout_sec"`
+}
+
+func DefaultDevicePolicy() DevicePolicy {
+	return DevicePolicy{
+		AutoApproveRead:      true,
+		AutoApproveWrite:     false,
+		AutoApproveShell:     false,
+		RequireLocalHighRisk: false,
+		ApprovalTTLSec:       300,
+		MaxCommandTimeoutSec: 300,
+	}
+}
+
+func (p DevicePolicy) Normalize() DevicePolicy {
+	if p.ApprovalTTLSec <= 0 {
+		p.ApprovalTTLSec = 300
+	}
+	if p.ApprovalTTLSec > 3600 {
+		p.ApprovalTTLSec = 3600
+	}
+	if p.MaxCommandTimeoutSec <= 0 {
+		p.MaxCommandTimeoutSec = 300
+	}
+	if p.MaxCommandTimeoutSec > 3600 {
+		p.MaxCommandTimeoutSec = 3600
+	}
+	return p
+}
+
+// RegisterPayload is sent by agentd immediately after WSS handshake.
+type RegisterPayload struct {
+	ProtocolVersion string   `json:"protocol_version"`
+	AgentVersion    string   `json:"agent_version"`
+	Hostname        string   `json:"hostname"`
+	OS              string   `json:"os"`
+	Arch            string   `json:"arch"`
+	Shell           string   `json:"shell"`
+	AllowedRoots    []string `json:"allowed_roots"`
+	Capabilities    []string `json:"capabilities"`
+	Paused          bool     `json:"paused"`
+}
+
+// RegisteredPayload is sent back by the server after verifying device token.
+type RegisteredPayload struct {
+	DeviceID        string       `json:"device_id"`
+	DeviceName      string       `json:"device_name"`
+	ServerVersion   string       `json:"server_version"`
+	ProtocolVersion string       `json:"protocol_version"`
+	AllowedRoots    []string     `json:"allowed_roots"`
+	Policy          DevicePolicy `json:"policy"`
+}
+
+// HeartbeatPayload carries runtime health telemetry from daemon to server.
+type HeartbeatPayload struct {
+	Paused      bool     `json:"paused"`
+	ActiveCalls []string `json:"active_calls,omitempty"`
+	UptimeSec   int64    `json:"uptime_sec"`
+}
+
+// ToolCallPayload instructs agentd to run one validated tool call.
+type ToolCallPayload struct {
+	CallID        string          `json:"call_id"`
+	Tool          string          `json:"tool"`
+	Args          json.RawMessage `json:"args"`
+	ArgsHash      string          `json:"args_hash"`
+	TimeoutMS     int             `json:"timeout_ms"`
+	RiskLevel     RiskLevel       `json:"risk_level"`
+	ApprovalID    string          `json:"approval_id,omitempty"`
+	ApprovalToken string          `json:"approval_token,omitempty"`
+	RequestedBy   string          `json:"requested_by,omitempty"`
+}
+
+// ToolChunkPayload carries streamed stdout/stderr from shell.exec.
+type ToolChunkPayload struct {
+	CallID string `json:"call_id"`
+	Stream string `json:"stream"` // "stdout" | "stderr"
+	Data   string `json:"data"`
+	Seq    int64  `json:"seq"`
+}
+
+// ToolResultPayload reports successful completion of a tool call.
+type ToolResultPayload struct {
+	CallID     string          `json:"call_id"`
+	Output     json.RawMessage `json:"output"`
+	ExitCode   *int            `json:"exit_code,omitempty"`
+	DurationMS int64           `json:"duration_ms"`
+	Truncated  bool            `json:"truncated,omitempty"`
+}
+
+// ToolErrorPayload reports failure, cancellation, denial, or timeout.
+type ToolErrorPayload struct {
+	CallID     string `json:"call_id"`
+	Code       string `json:"code"` // "denied" | "cancelled" | "timeout" | "invalid_args" | "path_denied" | "exec_error" | "paused"
+	Message    string `json:"message"`
+	ExitCode   *int   `json:"exit_code,omitempty"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
+// ToolCancelPayload requests immediate termination of an in-flight tool call.
+type ToolCancelPayload struct {
+	CallID string `json:"call_id"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ReplayReqPayload asks agentd to resend buffered chunks after seq > LastSeq.
+type ReplayReqPayload struct {
+	CallID  string `json:"call_id"`
+	LastSeq int64  `json:"last_seq"`
+}
+
+// ApprovalNotifyPayload pushes a pending approval to the Windows tray UI.
+type ApprovalNotifyPayload struct {
+	ApprovalID   string          `json:"approval_id"`
+	CallID       string          `json:"call_id"`
+	DeviceID     string          `json:"device_id"`
+	DeviceName   string          `json:"device_name"`
+	RequestedBy  string          `json:"requested_by"`
+	Tool         string          `json:"tool"`
+	Args         json.RawMessage `json:"args"`
+	ArgsHash     string          `json:"args_hash"`
+	RiskLevel    RiskLevel       `json:"risk_level"`
+	Reason       string          `json:"reason"`
+	RequireLocal bool            `json:"require_local"`
+	ExpiresAt    int64           `json:"expires_at"`
+}
+
+// ApprovalDecisionPayload is sent by agentd when the local user decides in the tray.
+type ApprovalDecisionPayload struct {
+	ApprovalID string        `json:"approval_id"`
+	CallID     string        `json:"call_id"`
+	State      ApprovalState `json:"state"` // "approved" | "denied"
+	Note       string        `json:"note,omitempty"`
+}
+
+// ApprovalResolvedPayload informs agentd that an approval is closed (mobile or local).
+type ApprovalResolvedPayload struct {
+	ApprovalID string        `json:"approval_id"`
+	CallID     string        `json:"call_id"`
+	State      ApprovalState `json:"state"`
+	Channel    string        `json:"channel"` // "web" | "local_tray" | "system"
+}
+
+// PolicyUpdatePayload updates device policy and/or allowed roots at runtime.
+type PolicyUpdatePayload struct {
+	AllowedRoots []string     `json:"allowed_roots,omitempty"`
+	Policy       DevicePolicy `json:"policy"`
+}
+
+// RevokePayload notifies agentd that its token has been revoked permanently.
+type RevokePayload struct {
+	Reason string `json:"reason"`
+}
+
+// ErrorPayload carries a protocol-level error frame.
+type ErrorPayload struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// UpdateManifest describes a signed agentd release artifact for self-update.
+type UpdateManifest struct {
+	Version          string `json:"version"`
+	OS               string `json:"os"`
+	Arch             string `json:"arch"`
+	Filename         string `json:"filename"`
+	SHA256           string `json:"sha256"`
+	SignatureEd25519 string `json:"signature_ed25519"` // hex-encoded Ed25519 signature over raw SHA-256 digest bytes
+	DownloadURL      string `json:"download_url"`
+	Notes            string `json:"notes,omitempty"`
+	PublishedAt      string `json:"published_at,omitempty"`
+}
+
+// ComputeArgsHash computes a deterministic SHA-256 hash binding callID, deviceID,
+// tool name, and canonicalized JSON arguments so approvals cannot be replayed
+// with tampered parameters.
+func ComputeArgsHash(callID, deviceID, tool string, args json.RawMessage) (string, error) {
+	canonical := "null"
+	if len(args) > 0 {
+		var v any
+		if err := json.Unmarshal(args, &v); err != nil {
+			return "", fmt.Errorf("invalid args json: %w", err)
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			return "", fmt.Errorf("canonicalize args: %w", err)
+		}
+		canonical = string(b)
+	}
+	h := sha256.New()
+	h.Write([]byte(callID))
+	h.Write([]byte{0})
+	h.Write([]byte(deviceID))
+	h.Write([]byte{0})
+	h.Write([]byte(tool))
+	h.Write([]byte{0})
+	h.Write([]byte(canonical))
+	return hex.EncodeToString(h.Sum(nil)), nil
+}

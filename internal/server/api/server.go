@@ -1,0 +1,1230 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/ethanfly/remote-agent/internal/server/agent"
+	"github.com/ethanfly/remote-agent/internal/server/auth"
+	"github.com/ethanfly/remote-agent/internal/server/config"
+	"github.com/ethanfly/remote-agent/internal/server/hub"
+	"github.com/ethanfly/remote-agent/internal/server/sse"
+	"github.com/ethanfly/remote-agent/internal/store"
+	"github.com/ethanfly/remote-agent/proto"
+)
+
+const sessionCookieName = "ra_session"
+
+type ctxKey string
+
+const (
+	ctxUserKey        ctxKey = "user"
+	ctxSessionHashKey ctxKey = "session_hash"
+)
+
+type Server struct {
+	cfg     *config.Config
+	store   *store.Store
+	hub     *hub.Hub
+	broker  *sse.Broker
+	coord   *agent.Coordinator
+	version string
+	logger  *slog.Logger
+	spaFS   fs.FS
+	router  chi.Router
+}
+
+func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, coord *agent.Coordinator, version string, spaFS fs.FS, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{
+		cfg:     cfg,
+		store:   st,
+		hub:     h,
+		broker:  broker,
+		coord:   coord,
+		version: version,
+		logger:  logger,
+		spaFS:   spaFS,
+	}
+
+	h.SetHandlers(
+		func(device *store.Device, dec proto.ApprovalDecisionPayload) {
+			if _, err := coord.ResolveApproval(context.Background(), dec.ApprovalID, dec.State, "local:"+device.Name, "local_tray"); err != nil {
+				logger.Warn("local tray approval decision failed", "approval_id", dec.ApprovalID, "err", err)
+			}
+		},
+		func(deviceID, status string, paused bool) {
+			broker.BroadcastUsers("device_status", map[string]any{
+				"device_id":    deviceID,
+				"status":       status,
+				"paused":       paused,
+				"last_seen_at": time.Now().UnixMilli(),
+			})
+		},
+	)
+
+	s.router = s.buildRouter()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.router
+}
+
+func (s *Server) buildRouter() chi.Router {
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(s.securityHeaders)
+	r.Use(s.corsMiddleware)
+
+	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"version":       s.version,
+			"online_agents": s.hub.OnlineCount(),
+			"db":            s.store.Dialect(),
+		})
+	})
+
+	// Agent daemon WebSocket endpoint (Bearer device_token auth).
+	r.Get("/ws/agent", s.handleAgentWS)
+
+	r.Route("/api/v1", func(api chi.Router) {
+		api.Get("/meta", s.handleMeta)
+
+		// Public auth & pairing endpoints.
+		api.Post("/auth/register", s.handleRegister)
+		api.Post("/auth/login", s.handleLogin)
+		api.Post("/devices/pair", s.handlePairDevice)
+
+		// Signed agent update endpoints.
+		api.Get("/agent/latest", s.handleAgentLatest)
+		api.Get("/agent/download/{file}", s.handleAgentDownload)
+
+		// Authenticated user endpoints.
+		api.Group(func(pr chi.Router) {
+			pr.Use(s.requireAuth)
+
+			pr.Post("/auth/logout", s.handleLogout)
+			pr.Get("/auth/me", s.handleMe)
+			pr.Post("/auth/mfa/setup", s.handleMFASetup)
+			pr.Post("/auth/mfa/enable", s.handleMFAEnable)
+			pr.Post("/auth/mfa/disable", s.handleMFADisable)
+			pr.Get("/users", s.handleListUsers)
+			pr.Post("/users", s.handleAdminCreateUser)
+
+			pr.Get("/events", s.handleUserSSE)
+
+			pr.Get("/devices", s.handleListDevices)
+			pr.Post("/devices/pair-code", s.handleCreatePairCode)
+			pr.Get("/devices/{id}", s.handleGetDevice)
+			pr.Patch("/devices/{id}", s.handleUpdateDevice)
+			pr.Delete("/devices/{id}", s.handleRevokeDevice)
+			pr.Get("/devices/{id}/grants", s.handleListGrants)
+			pr.Post("/devices/{id}/grants", s.handleUpsertGrant)
+			pr.Delete("/devices/{id}/grants/{userID}", s.handleDeleteGrant)
+
+			pr.Get("/sessions", s.handleListSessions)
+			pr.Post("/sessions", s.handleCreateSession)
+			pr.Get("/sessions/{id}", s.handleGetSession)
+			pr.Delete("/sessions/{id}", s.handleDeleteSession)
+			pr.Post("/sessions/{id}/messages", s.handlePostMessage)
+			pr.Post("/sessions/{id}/tool-run", s.handleToolRun)
+			pr.Post("/sessions/{id}/calls/{callID}/cancel", s.handleCancelCall)
+			pr.Get("/sessions/{id}/events", s.handleSessionSSE)
+
+			pr.Get("/approvals", s.handleListApprovals)
+			pr.Post("/approvals/{id}/decide", s.handleDecideApproval)
+
+			pr.Get("/audit", s.handleListAudit)
+		})
+	})
+
+	// Serve embedded SPA static assets with fallback to index.html.
+	if s.spaFS != nil {
+		fileServer := http.FileServer(http.FS(s.spaFS))
+		r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+			if strings.HasPrefix(req.URL.Path, "/api/") || strings.HasPrefix(req.URL.Path, "/ws/") {
+				writeError(w, http.StatusNotFound, "not found")
+				return
+			}
+			clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(req.URL.Path)), "/")
+			if clean == "" {
+				clean = "index.html"
+			}
+			if _, err := fs.Stat(s.spaFS, clean); err == nil {
+				if strings.HasSuffix(clean, "sw.js") {
+					w.Header().Set("Cache-Control", "no-cache")
+				}
+				fileServer.ServeHTTP(w, req)
+				return
+			}
+			indexBytes, err := fs.ReadFile(s.spaFS, "index.html")
+			if err != nil {
+				writeError(w, http.StatusNotFound, "frontend not built")
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(indexBytes)
+		})
+	}
+
+	return r
+}
+
+func (s *Server) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && s.originAllowed(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) originAllowed(origin string) bool {
+	for _, o := range s.cfg.CORSOrigins {
+		if o == "*" || strings.EqualFold(o, origin) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := extractBearer(r.Header.Get("Authorization"))
+		if token == "" {
+			if ck, err := r.Cookie(sessionCookieName); err == nil {
+				token = ck.Value
+			}
+		}
+		if token == "" {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		hash := auth.HashToken(token)
+		u, _, err := s.store.GetUserBySessionTokenHash(r.Context(), hash, time.Now().UnixMilli())
+		if err != nil {
+			writeError(w, http.StatusUnauthorized, "invalid or expired session")
+			return
+		}
+		ctx := context.WithValue(r.Context(), ctxUserKey, u)
+		ctx = context.WithValue(ctx, ctxSessionHashKey, hash)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func currentUser(r *http.Request) *store.User {
+	u, _ := r.Context().Value(ctxUserKey).(*store.User)
+	return u
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token string, exp time.Time) {
+	secure := s.cfg.BehindHTTPSProxy || r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		Expires:  exp,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   secure,
+	})
+}
+
+func (s *Server) publicBaseURL(r *http.Request) string {
+	if s.cfg.PublicURL != "" && s.cfg.PublicURL != "http://127.0.0.1:8080" {
+		return s.cfg.PublicURL
+	}
+	scheme := "http"
+	if s.cfg.BehindHTTPSProxy || r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+// ---------- Meta & Auth Handlers ----------
+
+func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
+	cnt, _ := s.store.CountUsers(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":            s.version,
+		"protocol_version":   proto.ProtocolVersion,
+		"llm_configured":     s.cfg.LLMConfigured(),
+		"llm_model":          s.cfg.OpenAIModel,
+		"allow_registration": s.cfg.AllowRegistration || cnt == 0,
+		"needs_bootstrap":    cnt == 0,
+		"update_pubkey":      s.cfg.AgentUpdatePubKey,
+		"db_dialect":         s.store.Dialect(),
+	})
+}
+
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	cnt, err := s.store.CountUsers(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cnt > 0 && !s.cfg.AllowRegistration {
+		writeError(w, http.StatusForbidden, "public registration is disabled; ask an admin to create your account")
+		return
+	}
+	var req struct {
+		Username    string `json:"username"`
+		DisplayName string `json:"display_name"`
+		Password    string `json:"password"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req.Username = strings.TrimSpace(strings.ToLower(req.Username))
+	if len(req.Username) < 2 || len(req.Username) > 48 {
+		writeError(w, http.StatusBadRequest, "username must be 2-48 characters")
+		return
+	}
+	if len(req.Password) < 6 {
+		writeError(w, http.StatusBadRequest, "password must be at least 6 characters")
+		return
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		req.DisplayName = req.Username
+	}
+	pwHash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "hash password failed")
+		return
+	}
+	role := "user"
+	if cnt == 0 {
+		role = "admin"
+	}
+	u := &store.User{
+		ID:           auth.NewID("usr"),
+		Username:     req.Username,
+		DisplayName:  strings.TrimSpace(req.DisplayName),
+		PasswordHash: pwHash,
+		Role:         role,
+		CreatedAt:    time.Now().UnixMilli(),
+	}
+	if err := s.store.CreateUser(r.Context(), u); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "username already exists")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.issueSessionResponse(w, r, u, http.StatusCreated)
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		TOTPCode string `json:"totp_code"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	u, err := s.store.GetUserByUsername(r.Context(), req.Username)
+	if err != nil || !auth.CheckPassword(u.PasswordHash, req.Password) {
+		writeError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+	if u.TOTPEnabled {
+		if strings.TrimSpace(req.TOTPCode) == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error":        "totp code required",
+				"mfa_required": true,
+			})
+			return
+		}
+		if !auth.VerifyTOTP(u.TOTPSecret, req.TOTPCode, time.Now()) {
+			writeError(w, http.StatusUnauthorized, "invalid 2FA code")
+			return
+		}
+	}
+	s.issueSessionResponse(w, r, u, http.StatusOK)
+}
+
+func (s *Server) issueSessionResponse(w http.ResponseWriter, r *http.Request, u *store.User, status int) {
+	plain, hash, err := auth.RandomToken("ra_sess_")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	exp := time.Now().Add(s.cfg.SessionTTL)
+	if err := s.store.CreateUserSession(r.Context(), &store.UserSession{
+		ID:        auth.NewID("sess"),
+		UserID:    u.ID,
+		TokenHash: hash,
+		UserAgent: truncate(r.UserAgent(), 200),
+		ExpiresAt: exp.UnixMilli(),
+		CreatedAt: time.Now().UnixMilli(),
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.setSessionCookie(w, r, plain, exp)
+	writeJSON(w, status, map[string]any{
+		"user":       u,
+		"token":      plain,
+		"expires_at": exp.UnixMilli(),
+	})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if hash, ok := r.Context().Value(ctxSessionHashKey).(string); ok && hash != "" {
+		_ = s.store.DeleteUserSession(r.Context(), hash)
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, currentUser(r))
+}
+
+func (s *Server) handleMFASetup(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	secret, err := auth.GenerateTOTPSecret()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.store.UpdateUserTOTP(r.Context(), u.ID, secret, false); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"secret": secret,
+		"uri":    auth.TOTPUri("RemoteAgent", u.Username, secret),
+	})
+}
+
+func (s *Server) handleMFAEnable(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var req struct {
+		Code string `json:"code"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if u.TOTPSecret == "" {
+		writeError(w, http.StatusBadRequest, "call /auth/mfa/setup first")
+		return
+	}
+	if !auth.VerifyTOTP(u.TOTPSecret, req.Code, time.Now()) {
+		writeError(w, http.StatusBadRequest, "invalid TOTP code")
+		return
+	}
+	if err := s.store.UpdateUserTOTP(r.Context(), u.ID, u.TOTPSecret, true); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"totp_enabled": true})
+}
+
+func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var req struct {
+		Code string `json:"code"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if u.TOTPEnabled && !auth.VerifyTOTP(u.TOTPSecret, req.Code, time.Now()) {
+		writeError(w, http.StatusBadRequest, "invalid TOTP code")
+		return
+	}
+	if err := s.store.UpdateUserTOTP(r.Context(), u.ID, "", false); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"totp_enabled": false})
+}
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.store.ListUsers(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, users)
+}
+
+func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
+	if currentUser(r).Role != "admin" {
+		writeError(w, http.StatusForbidden, "admin role required")
+		return
+	}
+	var req struct {
+		Username    string `json:"username"`
+		DisplayName string `json:"display_name"`
+		Password    string `json:"password"`
+		Role        string `json:"role"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req.Username = strings.TrimSpace(strings.ToLower(req.Username))
+	if len(req.Username) < 2 || len(req.Password) < 6 {
+		writeError(w, http.StatusBadRequest, "invalid username or password (<6 chars)")
+		return
+	}
+	if req.Role != "admin" {
+		req.Role = "user"
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		req.DisplayName = req.Username
+	}
+	pwHash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	u := &store.User{
+		ID:           auth.NewID("usr"),
+		Username:     req.Username,
+		DisplayName:  strings.TrimSpace(req.DisplayName),
+		PasswordHash: pwHash,
+		Role:         req.Role,
+	}
+	if err := s.store.CreateUser(r.Context(), u); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "username already exists")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, u)
+}
+
+// ---------- Pairing & Devices ----------
+
+func (s *Server) handleCreatePairCode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DeviceName   string   `json:"device_name"`
+		AllowedRoots []string `json:"allowed_roots"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.DeviceName) == "" {
+		req.DeviceName = "Windows PC"
+	}
+	roots := cleanRoots(req.AllowedRoots)
+	code, hash, err := auth.GeneratePairingCode()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ttl := time.Duration(s.cfg.PairingTTLSec) * time.Second
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	exp := time.Now().Add(ttl)
+	if err := s.store.CreatePairingCode(r.Context(), &store.PairingCode{
+		CodeHash:     hash,
+		OwnerID:      currentUser(r).ID,
+		DeviceName:   strings.TrimSpace(req.DeviceName),
+		AllowedRoots: roots,
+		ExpiresAt:    exp.UnixMilli(),
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	baseURL := s.publicBaseURL(r)
+	cmd := fmt.Sprintf(`.\agentd.exe pair --server %s --code %s`, baseURL, code)
+	if len(roots) > 0 {
+		cmd += fmt.Sprintf(` --root "%s"`, roots[0])
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"code":          code,
+		"expires_at":    exp.UnixMilli(),
+		"server_url":    baseURL,
+		"pair_command":  cmd,
+		"device_name":   req.DeviceName,
+		"allowed_roots": roots,
+	})
+}
+
+func (s *Server) handlePairDevice(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code         string   `json:"code"`
+		Name         string   `json:"name"`
+		Hostname     string   `json:"hostname"`
+		OS           string   `json:"os"`
+		Arch         string   `json:"arch"`
+		Version      string   `json:"version"`
+		Shell        string   `json:"shell"`
+		AllowedRoots []string `json:"allowed_roots"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	code := strings.ToUpper(strings.TrimSpace(req.Code))
+	if len(code) != 6 {
+		writeError(w, http.StatusBadRequest, "pairing code must be 6 characters")
+		return
+	}
+	plainToken, tokenHash, err := auth.RandomToken("ra_dev_")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	d := &store.Device{
+		ID:           auth.NewID("dev"),
+		Name:         strings.TrimSpace(req.Name),
+		Hostname:     req.Hostname,
+		OS:           req.OS,
+		Arch:         req.Arch,
+		Version:      req.Version,
+		Shell:        req.Shell,
+		TokenHash:    tokenHash,
+		AllowedRoots: cleanRoots(req.AllowedRoots),
+		Policy:       proto.DefaultDevicePolicy(),
+	}
+	if err := s.store.ConsumePairingCode(r.Context(), auth.HashToken(code), time.Now().UnixMilli(), d); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusUnauthorized, "invalid, used, or expired pairing code")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"device_id":     d.ID,
+		"device_name":   d.Name,
+		"device_token":  plainToken,
+		"allowed_roots": d.AllowedRoots,
+		"policy":        d.Policy,
+		"update_pubkey": s.cfg.AgentUpdatePubKey,
+	})
+}
+
+func (s *Server) handleAgentWS(w http.ResponseWriter, r *http.Request) {
+	token := extractBearer(r.Header.Get("Authorization"))
+	if token == "" {
+		token = r.URL.Query().Get("token")
+	}
+	if token == "" {
+		writeError(w, http.StatusUnauthorized, "missing device token")
+		return
+	}
+	device, err := s.store.GetDeviceByTokenHash(r.Context(), auth.HashToken(token))
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "invalid or revoked device token")
+		return
+	}
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true, // Authenticated via Bearer device_token, not ambient cookies.
+	})
+	if err != nil {
+		s.logger.Warn("websocket accept failed", "device_id", device.ID, "err", err)
+		return
+	}
+	s.hub.ServeConn(r.Context(), device, conn)
+}
+
+func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListDevicesForUser(r.Context(), currentUser(r))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for i := range list {
+		if s.hub.IsOnline(list[i].ID) {
+			list[i].Status = "online"
+		} else if list[i].RevokedAt == 0 {
+			list[i].Status = "offline"
+		}
+	}
+	if list == nil {
+		list = []store.Device{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleGetDevice(w http.ResponseWriter, r *http.Request) {
+	d, role, ok := s.loadDeviceWithRole(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	d.MyRole = role
+	if s.hub.IsOnline(d.ID) {
+		d.Status = "online"
+	} else if d.RevokedAt == 0 {
+		d.Status = "offline"
+	}
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
+	d, role, ok := s.loadDeviceWithRole(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if !role.CanManage() {
+		writeError(w, http.StatusForbidden, "owner role required to modify device settings")
+		return
+	}
+	var req struct {
+		Name         *string             `json:"name"`
+		AllowedRoots []string            `json:"allowed_roots"`
+		Policy       *proto.DevicePolicy `json:"policy"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	name := d.Name
+	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+		name = strings.TrimSpace(*req.Name)
+	}
+	roots := d.AllowedRoots
+	if req.AllowedRoots != nil {
+		roots = cleanRoots(req.AllowedRoots)
+	}
+	policy := d.Policy
+	if req.Policy != nil {
+		policy = req.Policy.Normalize()
+	}
+	if err := s.store.UpdateDeviceConfig(r.Context(), d.ID, name, roots, policy); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.hub.PushPolicy(r.Context(), d.ID, roots, policy)
+	d.Name = name
+	d.AllowedRoots = roots
+	d.Policy = policy
+	d.MyRole = role
+	writeJSON(w, http.StatusOK, d)
+}
+
+func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
+	d, role, ok := s.loadDeviceWithRole(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if !role.CanManage() {
+		writeError(w, http.StatusForbidden, "owner role required to revoke device")
+		return
+	}
+	if err := s.store.RevokeDevice(r.Context(), d.ID, time.Now().UnixMilli()); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.RevokeDevice(r.Context(), d.ID, "revoked by owner")
+	s.broker.BroadcastUsers("device_status", map[string]any{
+		"device_id": d.ID,
+		"status":    "revoked",
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListGrants(w http.ResponseWriter, r *http.Request) {
+	d, role, ok := s.loadDeviceWithRole(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if !role.CanManage() {
+		writeError(w, http.StatusForbidden, "owner role required")
+		return
+	}
+	grants, err := s.store.ListDeviceGrants(r.Context(), d.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if grants == nil {
+		grants = []store.DeviceGrant{}
+	}
+	writeJSON(w, http.StatusOK, grants)
+}
+
+func (s *Server) handleUpsertGrant(w http.ResponseWriter, r *http.Request) {
+	d, role, ok := s.loadDeviceWithRole(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if !role.CanManage() {
+		writeError(w, http.StatusForbidden, "owner role required")
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		UserID   string `json:"user_id"`
+		Role     string `json:"role"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	grantRole, valid := proto.ParseDeviceRole(req.Role)
+	if !valid {
+		writeError(w, http.StatusBadRequest, "role must be viewer, operator, or owner")
+		return
+	}
+	var target *store.User
+	var err error
+	if req.UserID != "" {
+		target, err = s.store.GetUserByID(r.Context(), req.UserID)
+	} else {
+		target, err = s.store.GetUserByUsername(r.Context(), req.Username)
+	}
+	if err != nil {
+		writeError(w, http.StatusNotFound, "target user not found")
+		return
+	}
+	g := &store.DeviceGrant{
+		DeviceID:    d.ID,
+		UserID:      target.ID,
+		Username:    target.Username,
+		DisplayName: target.DisplayName,
+		Role:        grantRole,
+		GrantedBy:   currentUser(r).ID,
+	}
+	if err := s.store.UpsertDeviceGrant(r.Context(), g); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, g)
+}
+
+func (s *Server) handleDeleteGrant(w http.ResponseWriter, r *http.Request) {
+	d, role, ok := s.loadDeviceWithRole(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if !role.CanManage() {
+		writeError(w, http.StatusForbidden, "owner role required")
+		return
+	}
+	if err := s.store.DeleteDeviceGrant(r.Context(), d.ID, chi.URLParam(r, "userID")); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ---------- Sessions, Messages, Tool Calls & SSE ----------
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListChatSessions(r.Context(), currentUser(r).ID, r.URL.Query().Get("device_id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if list == nil {
+		list = []store.ChatSession{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DeviceID string `json:"device_id"`
+		Title    string `json:"title"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	d, _, ok := s.loadDeviceWithRole(w, r, req.DeviceID)
+	if !ok {
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = "会话 · " + d.Name
+	}
+	cs := &store.ChatSession{
+		ID:       auth.NewID("chat"),
+		UserID:   currentUser(r).ID,
+		DeviceID: d.ID,
+		Title:    title,
+	}
+	if err := s.store.CreateChatSession(r.Context(), cs); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, cs)
+}
+
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	cs, d, _, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	msgs, _ := s.store.ListMessages(r.Context(), cs.ID)
+	calls, _ := s.store.ListToolCallsBySession(r.Context(), cs.ID)
+	if msgs == nil {
+		msgs = []store.Message{}
+	}
+	if calls == nil {
+		calls = []store.ToolCallRecord{}
+	}
+	if s.hub.IsOnline(d.ID) {
+		d.Status = "online"
+	} else if d.RevokedAt == 0 {
+		d.Status = "offline"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session":    cs,
+		"device":     d,
+		"messages":   msgs,
+		"tool_calls": calls,
+	})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	cs, _, _, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if err := s.store.DeleteChatSession(r.Context(), cs.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
+	cs, d, role, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if !role.CanOperate() {
+		writeError(w, http.StatusForbidden, "operator role required to send instructions")
+		return
+	}
+	var req struct {
+		Content string `json:"content"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	content := strings.TrimSpace(req.Content)
+	if content == "" {
+		writeError(w, http.StatusBadRequest, "content cannot be empty")
+		return
+	}
+	user := currentUser(r)
+	go s.coord.RunAgentTurn(context.Background(), user, d, cs, content)
+	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+}
+
+func (s *Server) handleToolRun(w http.ResponseWriter, r *http.Request) {
+	cs, d, role, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if !role.CanOperate() {
+		writeError(w, http.StatusForbidden, "operator role required to execute tools")
+		return
+	}
+	var req struct {
+		Tool string          `json:"tool"`
+		Args json.RawMessage `json:"args"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !proto.IsValidTool(req.Tool) {
+		writeError(w, http.StatusBadRequest, "unsupported tool")
+		return
+	}
+	user := currentUser(r)
+	go func() {
+		_, _ = s.coord.ExecuteTool(context.Background(), user, d, cs.ID, req.Tool, req.Args)
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+}
+
+func (s *Server) handleCancelCall(w http.ResponseWriter, r *http.Request) {
+	_, d, role, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if !role.CanOperate() {
+		writeError(w, http.StatusForbidden, "operator role required")
+		return
+	}
+	callID := chi.URLParam(r, "callID")
+	cancelled := s.coord.CancelCall(callID)
+	_ = s.hub.CancelCall(r.Context(), d.ID, callID, "cancelled by "+currentUser(r).Username)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "local_cancelled": cancelled})
+}
+
+func (s *Server) handleSessionSSE(w http.ResponseWriter, r *http.Request) {
+	cs, _, _, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	ch, unsub := s.broker.SubscribeSession(cs.ID)
+	defer unsub()
+	s.streamSSE(w, r, ch)
+}
+
+func (s *Server) handleUserSSE(w http.ResponseWriter, r *http.Request) {
+	ch, unsub := s.broker.SubscribeUser(currentUser(r).ID)
+	defer unsub()
+	s.streamSSE(w, r, ch)
+}
+
+func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, ch chan sse.Event) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	// Disable proxy buffering in Baota Nginx / Caddy so SSE chunks arrive instantly.
+	w.Header().Set("X-Accel-Buffering", "no")
+	_, _ = w.Write([]byte(": connected\n\n"))
+	flusher.Flush()
+
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev := <-ch:
+			_, _ = w.Write(ev.Encode())
+			flusher.Flush()
+		case <-ping.C:
+			_, _ = w.Write([]byte(": ping\n\n"))
+			flusher.Flush()
+		}
+	}
+}
+
+// ---------- Approvals & Audit ----------
+
+func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListApprovalsForUser(r.Context(), currentUser(r), r.URL.Query().Get("state"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if list == nil {
+		list = []store.Approval{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleDecideApproval(w http.ResponseWriter, r *http.Request) {
+	apID := chi.URLParam(r, "id")
+	ap, err := s.store.GetApproval(r.Context(), apID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "approval not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_, role, ok := s.loadDeviceWithRole(w, r, ap.DeviceID)
+	if !ok {
+		return
+	}
+	if !role.CanOperate() {
+		writeError(w, http.StatusForbidden, "operator role required to decide approvals")
+		return
+	}
+	var req struct {
+		Decision string `json:"decision"` // "approved" | "denied"
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	updated, err := s.coord.ResolveApproval(r.Context(), apID, proto.ApprovalState(req.Decision), currentUser(r).Username, "web")
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "approval already decided or expired")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	list, err := s.store.ListAuditLogs(r.Context(), currentUser(r), store.AuditFilter{
+		DeviceID: r.URL.Query().Get("device_id"),
+		Status:   r.URL.Query().Get("status"),
+		Tool:     r.URL.Query().Get("tool"),
+		Limit:    limit,
+		Offset:   offset,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if list == nil {
+		list = []store.ToolCallRecord{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+// ---------- Signed Agent Self-Update ----------
+
+func (s *Server) handleAgentLatest(w http.ResponseWriter, r *http.Request) {
+	osName := r.URL.Query().Get("os")
+	arch := r.URL.Query().Get("arch")
+	if osName == "" {
+		osName = "windows"
+	}
+	if arch == "" {
+		arch = "amd64"
+	}
+	manifestPath := filepath.Join(s.cfg.AgentUpdateDir, fmt.Sprintf("manifest-%s-%s.json", filepath.Base(osName), filepath.Base(arch)))
+	b, err := os.ReadFile(manifestPath)
+	if err != nil {
+		manifestPath = filepath.Join(s.cfg.AgentUpdateDir, "manifest.json")
+		b, err = os.ReadFile(manifestPath)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "no update manifest published")
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(b)
+}
+
+func (s *Server) handleAgentDownload(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(chi.URLParam(r, "file"))
+	if name == "." || name == "/" || strings.Contains(name, "..") {
+		writeError(w, http.StatusBadRequest, "invalid filename")
+		return
+	}
+	full := filepath.Join(s.cfg.AgentUpdateDir, name)
+	if _, err := os.Stat(full); err != nil {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	http.ServeFile(w, r, full)
+}
+
+// ---------- Helpers ----------
+
+func (s *Server) loadDeviceWithRole(w http.ResponseWriter, r *http.Request, deviceID string) (*store.Device, proto.DeviceRole, bool) {
+	d, err := s.store.GetDeviceByID(r.Context(), deviceID)
+	if err != nil || d.RevokedAt != 0 {
+		writeError(w, http.StatusNotFound, "device not found")
+		return nil, "", false
+	}
+	role, ok := s.store.GetUserDeviceRole(r.Context(), currentUser(r), d)
+	if !ok {
+		writeError(w, http.StatusForbidden, "no access to this device")
+		return nil, "", false
+	}
+	return d, role, true
+}
+
+func (s *Server) loadSessionAccess(w http.ResponseWriter, r *http.Request, sessionID string) (*store.ChatSession, *store.Device, proto.DeviceRole, bool) {
+	cs, err := s.store.GetChatSession(r.Context(), sessionID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return nil, nil, "", false
+	}
+	d, role, ok := s.loadDeviceWithRole(w, r, cs.DeviceID)
+	if !ok {
+		return nil, nil, "", false
+	}
+	if cs.UserID != currentUser(r).ID && !role.CanManage() {
+		writeError(w, http.StatusForbidden, "no access to this session")
+		return nil, nil, "", false
+	}
+	return cs, d, role, true
+}
+
+func cleanRoots(in []string) []string {
+	var out []string
+	for _, r := range in {
+		if r = strings.TrimSpace(r); r != "" {
+			out = append(out, r)
+		}
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func extractBearer(header string) string {
+	if strings.HasPrefix(strings.ToLower(header), "bearer ") {
+		return strings.TrimSpace(header[7:])
+	}
+	return ""
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024))
+	if err := dec.Decode(dst); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max]
+}

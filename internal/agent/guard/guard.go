@@ -1,0 +1,346 @@
+// Package guard implements the Windows-aware local security boundary inside
+// agentd. It independently validates paths, sensitive files, and command risk
+// levels regardless of what the control-plane server sends.
+package guard
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+
+	"github.com/ethanfly/remote-agent/proto"
+)
+
+var (
+	ErrPathDenied = errors.New("path outside allowed roots or forbidden")
+	ErrBadPath    = errors.New("invalid path")
+)
+
+var windowsReservedNames = map[string]bool{
+	"CON": true, "PRN": true, "AUX": true, "NUL": true,
+	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true,
+	"COM6": true, "COM7": true, "COM8": true, "COM9": true,
+	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true,
+	"LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+}
+
+var sensitiveFilePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)(^|[\\/])\.env(\.|$)`),
+	regexp.MustCompile(`(?i)(^|[\\/])\.ssh([\\/]|$)`),
+	regexp.MustCompile(`(?i)(^|[\\/])\.aws([\\/]|$)`),
+	regexp.MustCompile(`(?i)(^|[\\/])\.kube([\\/]|$)`),
+	regexp.MustCompile(`(?i)(^|[\\/])\.git[\\/]config$`),
+	regexp.MustCompile(`(?i)\.(pem|key|pfx|p12|kdbx)$`),
+	regexp.MustCompile(`(?i)(^|[\\/])(id_rsa|id_ed25519|id_ecdsa|credentials\.json|secrets?\.(json|ya?ml|toml))$`),
+}
+
+var criticalCmdPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\b(format|diskpart|bcdedit|cipher\s+/w)\b`),
+	regexp.MustCompile(`(?i)\b(shutdown|restart-computer|stop-computer|reboot|poweroff)\b`),
+	regexp.MustCompile(`(?i)\b(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r)\b`),
+	regexp.MustCompile(`(?i)\b(del|erase)\s+(/[sqf]\s+){2,}`),
+	regexp.MustCompile(`(?i)\b(remove-item|ri|rmdir|rd)\b.*(-recurse|-r|/s)`),
+	regexp.MustCompile(`(?i)\breg\s+(delete|add)\b`),
+	regexp.MustCompile(`(?i)\b(iex|invoke-expression)\b`),
+	regexp.MustCompile(`(?i)(curl|wget|iwr|invoke-webrequest).*\|\s*(sh|bash|pwsh|powershell|iex)`),
+}
+
+var highRiskCmdPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bgit\s+push\b.*(--force|-f\b)`),
+	regexp.MustCompile(`(?i)\bgit\s+reset\s+--hard\b`),
+	regexp.MustCompile(`(?i)\bgit\s+clean\s+-[a-z]*f`),
+	regexp.MustCompile(`(?i)\b(net\s+user|net\s+localgroup|icacls|takeown|sc\s+(delete|stop|create)|schtasks)\b`),
+	regexp.MustCompile(`(?i)\bset-executionpolicy\b`),
+	regexp.MustCompile(`(?i)\b(chmod\s+777|chown\s+-r|sudo\s+)\b`),
+	regexp.MustCompile(`(?i)\b(drop\s+table|drop\s+database|truncate\s+table)\b`),
+	regexp.MustCompile(`(?i)\b(npm|pip|winget|choco|apt|yum)\s+(install|uninstall)\b`),
+	regexp.MustCompile(`(?i)\b(kill|taskkill|stop-process)\b`),
+	regexp.MustCompile(`(?i)\b(curl|wget|iwr|invoke-webrequest)\b`),
+	regexp.MustCompile(`(?i)\bpowershell\b.*-enc(odedcommand)?\b`),
+}
+
+// Guard enforces local allowed_roots and independent risk evaluation.
+type Guard struct {
+	mu     sync.RWMutex
+	roots  []string
+	policy proto.DevicePolicy
+}
+
+func New(roots []string, policy proto.DevicePolicy) *Guard {
+	g := &Guard{policy: policy.Normalize()}
+	g.SetRoots(roots)
+	return g
+}
+
+func (g *Guard) SetRoots(roots []string) {
+	cleaned := make([]string, 0, len(roots))
+	for _, r := range roots {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		abs, err := filepath.Abs(r)
+		if err != nil {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = resolved
+		}
+		cleaned = append(cleaned, filepath.Clean(abs))
+	}
+	g.mu.Lock()
+	g.roots = cleaned
+	g.mu.Unlock()
+}
+
+func (g *Guard) Roots() []string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	out := make([]string, len(g.roots))
+	copy(out, g.roots)
+	return out
+}
+
+func (g *Guard) SetPolicy(p proto.DevicePolicy) {
+	g.mu.Lock()
+	g.policy = p.Normalize()
+	g.mu.Unlock()
+}
+
+func (g *Guard) Policy() proto.DevicePolicy {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.policy
+}
+
+// DefaultRoot returns the first allowed root or the current working directory.
+func (g *Guard) DefaultRoot() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if len(g.roots) > 0 {
+		return g.roots[0]
+	}
+	cwd, _ := os.Getwd()
+	return cwd
+}
+
+// ResolvePath verifies target lies inside one of allowed_roots after resolving
+// symlinks/junctions (including walking up to the nearest existing ancestor for
+// files that do not exist yet) and rejecting Windows device names, ADS streams,
+// and unauthorized UNC paths.
+func (g *Guard) ResolvePath(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		if def := g.DefaultRoot(); def != "" {
+			raw = def
+		} else {
+			return "", ErrBadPath
+		}
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("%w: null byte in path", ErrBadPath)
+	}
+	if hasReservedOrADS(raw) {
+		return "", fmt.Errorf("%w: forbidden device name or alternate data stream", ErrPathDenied)
+	}
+
+	roots := g.Roots()
+	if len(roots) == 0 {
+		return "", fmt.Errorf("%w: no allowed roots configured", ErrPathDenied)
+	}
+
+	isUNC := strings.HasPrefix(raw, `\\`) || strings.HasPrefix(raw, "//")
+	if isUNC && !anyUNCRoot(roots) {
+		return "", fmt.Errorf("%w: UNC paths are disabled", ErrPathDenied)
+	}
+
+	candidate := raw
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(roots[0], candidate)
+	}
+	abs, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrBadPath, err)
+	}
+	resolved, err := resolveWithMissingTail(abs)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrBadPath, err)
+	}
+	resolved = filepath.Clean(resolved)
+
+	for _, root := range roots {
+		if isWithinRoot(resolved, root) {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("%w: %s", ErrPathDenied, raw)
+}
+
+func resolveWithMissingTail(abs string) (string, error) {
+	cur := filepath.Clean(abs)
+	var tail []string
+	for {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			res := r
+			for i := len(tail) - 1; i >= 0; i-- {
+				res = filepath.Join(res, tail[i])
+			}
+			return res, nil
+		} else if !os.IsNotExist(err) {
+			// Permission or IO error on existing path; reject safely only if unreadable root.
+			if _, statErr := os.Lstat(cur); os.IsNotExist(statErr) {
+				// proceed upward
+			} else {
+				return "", err
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isWithinRoot(target, root string) bool {
+	t := normalizeForCompare(target)
+	r := normalizeForCompare(root)
+	if t == r {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if !strings.HasSuffix(r, sep) {
+		r += sep
+	}
+	return strings.HasPrefix(t, r)
+}
+
+func normalizeForCompare(p string) string {
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return p
+}
+
+func anyUNCRoot(roots []string) bool {
+	for _, r := range roots {
+		if strings.HasPrefix(r, `\\`) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReservedOrADS(p string) bool {
+	normalized := strings.ReplaceAll(p, "/", `\`)
+	// Skip drive prefix like "C:\" when scanning for NTFS Alternate Data Streams (':').
+	rest := normalized
+	if len(rest) >= 2 && isASCIIAlpha(rest[0]) && rest[1] == ':' {
+		rest = rest[2:]
+	}
+	if strings.Contains(rest, ":") {
+		return true
+	}
+	for _, seg := range strings.Split(rest, `\`) {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		base := seg
+		if dot := strings.IndexByte(seg, '.'); dot >= 0 {
+			base = seg[:dot]
+		}
+		base = strings.TrimRight(base, " ")
+		if windowsReservedNames[strings.ToUpper(base)] {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// IsSensitivePath reports whether path looks like credentials, keys, or secrets.
+func IsSensitivePath(p string) bool {
+	for _, re := range sensitiveFilePatterns {
+		if re.MatchString(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifyRisk independently assesses the risk level of any tool invocation.
+// Both server policy and local daemon guard share this logic.
+func ClassifyRisk(tool string, args json.RawMessage) (proto.RiskLevel, string) {
+	switch tool {
+	case proto.ToolFSRead, proto.ToolFSList, proto.ToolSearchGlob, proto.ToolSearchGrep:
+		var p struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal(args, &p)
+		if IsSensitivePath(p.Path) {
+			return proto.RiskHigh, "accesses potentially sensitive file/directory"
+		}
+		return proto.RiskLow, "read-only workspace operation"
+
+	case proto.ToolFSWrite, proto.ToolFSEdit:
+		var p struct {
+			Path string `json:"path"`
+		}
+		_ = json.Unmarshal(args, &p)
+		if IsSensitivePath(p.Path) {
+			return proto.RiskHigh, "modifies potentially sensitive file/directory"
+		}
+		return proto.RiskMedium, "modifies file in workspace"
+
+	case proto.ToolShellExec:
+		var p proto.ShellExecArgs
+		_ = json.Unmarshal(args, &p)
+		cmd := strings.TrimSpace(p.Command)
+		for _, re := range criticalCmdPatterns {
+			if re.MatchString(cmd) {
+				return proto.RiskCritical, "command matches critical destructive pattern"
+			}
+		}
+		for _, re := range highRiskCmdPatterns {
+			if re.MatchString(cmd) {
+				return proto.RiskHigh, "command matches high-risk pattern"
+			}
+		}
+		return proto.RiskMedium, "executes shell command"
+
+	default:
+		return proto.RiskCritical, "unknown tool"
+	}
+}
+
+// NeedsApproval determines whether a tool call requires human approval based on
+// risk level and device policy.
+func NeedsApproval(tool string, risk proto.RiskLevel, policy proto.DevicePolicy) (needsApproval bool, requireLocal bool) {
+	if risk == proto.RiskCritical {
+		return true, policy.RequireLocalHighRisk
+	}
+	if risk == proto.RiskHigh {
+		return true, policy.RequireLocalHighRisk
+	}
+	switch tool {
+	case proto.ToolFSRead, proto.ToolFSList, proto.ToolSearchGlob, proto.ToolSearchGrep:
+		return !policy.AutoApproveRead, false
+	case proto.ToolFSWrite, proto.ToolFSEdit:
+		return !policy.AutoApproveWrite, false
+	case proto.ToolShellExec:
+		return !policy.AutoApproveShell, false
+	default:
+		return true, policy.RequireLocalHighRisk
+	}
+}
