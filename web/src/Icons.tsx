@@ -8,7 +8,7 @@ const base = (size = 18, style?: React.CSSProperties, className?: string): React
   viewBox: '0 0 24 24',
   fill: 'none',
   stroke: 'currentColor',
-  strokeWidth: 1.9,
+  strokeWidth: 1.65,
   strokeLinecap: 'round',
   strokeLinejoin: 'round',
   style,
@@ -107,11 +107,6 @@ export const IconDownload = ({ size, style, className }: IconProps) => (<svg {..
     <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
     <polyline points="7 10 12 15 17 10" />
     <line x1="12" y1="15" x2="12" y2="3" />
-  </svg>
-)
-
-export const IconSparkles = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
-    <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z" />
   </svg>
 )
 

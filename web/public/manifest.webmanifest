@@ -4,8 +4,8 @@
   "description": "云端控制面 + 本地 Windows 执行端的多人多设备远程 Agent",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#080b12",
-  "theme_color": "#080b12",
+  "background_color": "#f5f4f0",
+  "theme_color": "#f5f4f0",
   "icons": [
     {
       "src": "/icon.svg",

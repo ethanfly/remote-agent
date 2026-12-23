@@ -40,11 +40,13 @@ export function AgentExtensionsView({
   return (
     <div className="page-container">
       <div className="page-head">
-        <h2 className="page-title">
-          <IconPlug size={20} /> 服务端 Agent 扩展
-        </h2>
-        <div className="muted" style={{ marginTop: 4 }}>
-          配置服务端 Agent 的 Skills 技能、MCP 外部工具与 OpenViking 长期记忆系统（密钥均以 AES-256-GCM 加密存储）
+        <div>
+          <h2 className="page-title">
+            <IconPlug size={20} /> 服务端 Agent 扩展
+          </h2>
+          <div className="page-desc">
+            配置服务端 Agent 的 Skills 技能、MCP 外部工具与 OpenViking 长期记忆系统（密钥均以 AES-256-GCM 加密存储）
+          </div>
         </div>
       </div>
 
@@ -163,7 +165,7 @@ function SkillsPanel({
               </div>
               {isAdmin ? (
                 <label className="row muted" style={{ cursor: 'pointer', gap: 5 }}>
-                  <input type="checkbox" checked={sk.enabled} onChange={() => toggleEnabled(sk)} style={{ accentColor: 'var(--accent)' }} />
+                  <input type="checkbox" checked={sk.enabled} onChange={() => toggleEnabled(sk)} style={{ accentColor: 'var(--ink)' }} />
                   {sk.enabled ? '已启用' : '已停用'}
                 </label>
               ) : (
@@ -171,10 +173,7 @@ function SkillsPanel({
               )}
             </div>
             {sk.description && <div className="muted" style={{ marginBottom: 6 }}>{sk.description}</div>}
-            <div
-              className="code-block"
-              style={{ maxHeight: 110, fontSize: 11.5, color: 'var(--text-soft)', marginTop: 4 }}
-            >
+            <div className="card-inline-preview">
               {sk.content || '（空内容）'}
             </div>
             <div className="row-between" style={{ marginTop: 10 }}>
@@ -391,7 +390,7 @@ function MCPPanel({
                     <input
                       type="checkbox"
                       checked={srv.enabled}
-                      style={{ accentColor: 'var(--accent)' }}
+                      style={{ accentColor: 'var(--ink)' }}
                       onChange={async () => {
                         await api.updateMCPServer(srv.id, { enabled: !srv.enabled })
                         await load()
@@ -874,7 +873,7 @@ function MemoryPanel({
               <div className="muted">未检索到相关记忆</div>
             ) : (
               hits.map((h, i) => (
-                <div key={`${h.uri}-${i}`} className="tool-card" style={{ padding: '9px 12px' }}>
+                <div key={`${h.uri}-${i}`} className="tool-card" style={{ marginLeft: 0, padding: '10px 12px', background: 'var(--surface-subtle)' }}>
                   <div className="row-between">
                     <span className="pill pill-low">{h.context_type || 'memory'}</span>
                     <span className="muted mono">score {h.score.toFixed(3)}</span>

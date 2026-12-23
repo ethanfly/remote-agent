@@ -26,7 +26,6 @@ import {
   IconSend,
   IconSettings,
   IconShield,
-  IconSparkles,
   IconStop,
   IconSun,
   IconTerminal,
@@ -198,14 +197,45 @@ function toolIconFor(name: string) {
   return <IconGrid size={15} />
 }
 
+function BrandMark({ size }: { size?: number }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 128 128"
+      width={size}
+      height={size}
+      aria-hidden="true"
+    >
+      <path
+        d="M34 44 L58 64 L34 84"
+        fill="none"
+        style={{ stroke: 'var(--mark-fg)' }}
+        strokeWidth="10"
+        strokeLinecap="square"
+        strokeLinejoin="miter"
+      />
+      <line
+        x1="66"
+        y1="84"
+        x2="96"
+        y2="84"
+        style={{ stroke: 'var(--mark-fg)' }}
+        strokeWidth="10"
+        strokeLinecap="square"
+      />
+      <circle cx="93" cy="39" r="9" style={{ fill: 'var(--mark-dot)' }} />
+    </svg>
+  )
+}
+
 function readInitialTheme(): Theme {
   try {
-    const saved = localStorage.getItem('ra_theme')
+    const saved = localStorage.getItem('ra_theme_v2')
     if (saved === 'light' || saved === 'dark') return saved
   } catch {
     // ignore
   }
-  return 'dark'
+  return 'light'
 }
 
 export default function App() {
@@ -234,9 +264,9 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme
     const metaEl = document.querySelector('meta[name="theme-color"]')
-    if (metaEl) metaEl.setAttribute('content', theme === 'dark' ? '#080b12' : '#f4f6fb')
+    if (metaEl) metaEl.setAttribute('content', theme === 'dark' ? '#0e0e0d' : '#f5f4f0')
     try {
-      localStorage.setItem('ra_theme', theme)
+      localStorage.setItem('ra_theme_v2', theme)
     } catch {
       // ignore
     }
@@ -513,19 +543,23 @@ export default function App() {
   const renderSidebarContent = () => (
     <>
       <div className="side-brand">
-        <div className="side-logo"><IconTerminal size={19} /></div>
+        <div className="brand-mark side-logo"><BrandMark size={30} /></div>
         <div style={{ minWidth: 0, flex: 1 }}>
           <div className="side-title">Remote Agent</div>
-          <div className="side-subtitle">云端指挥 · 终端执行</div>
+          <div className="side-subtitle">Terminal Control</div>
         </div>
         <button type="button" className="icon-btn mobile-only" onClick={() => setDrawerOpen(false)} title="关闭">
           <IconX size={17} />
         </button>
       </div>
 
-      <div className="side-section-label">工作台</div>
+      <div className="side-section-label">Workspace</div>
       {sideItems.map((n) => (
-        <button key={n.key} className={`side-item ${tab === n.key ? 'active' : ''}`} onClick={() => navigate(n.key)}>
+        <button
+          key={n.key}
+          className={`side-item ${tab === n.key ? 'active' : ''} ${n.badge ? 'has-badge' : ''}`}
+          onClick={() => navigate(n.key)}
+        >
           <span className="side-item-l">{n.icon}{n.label}</span>
           {n.badge ? <span className="side-pill">{n.badge}</span> : null}
         </button>
@@ -534,14 +568,21 @@ export default function App() {
       <div style={{ flex: 1 }} />
 
       {meta && (
-        <div style={{ padding: '8px 10px 10px' }}>
-          <div className="muted" style={{ fontSize: 11, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <span className={`dot ${meta.memory_enabled ? 'dot-online' : 'dot-offline'}`} style={{ width: 6, height: 6 }} />
-            <span>记忆 {meta.memory_enabled ? '已连接' : '未开启'}</span>
-            <span style={{ opacity: 0.4 }}>·</span>
-            <span>技能 {meta.skills_count ?? 0}</span>
-            <span style={{ opacity: 0.4 }}>·</span>
-            <span>MCP {meta.mcp_count ?? 0}</span>
+        <div className="side-meta-ledger">
+          <div className="side-meta-cell">
+            <span className="side-meta-k">记忆</span>
+            <span className="side-meta-v">
+              <span className={`dot ${meta.memory_enabled ? 'dot-online' : 'dot-offline'}`} />
+              {meta.memory_enabled ? 'ON' : 'OFF'}
+            </span>
+          </div>
+          <div className="side-meta-cell">
+            <span className="side-meta-k">技能</span>
+            <span className="side-meta-v">{meta.skills_count ?? 0}</span>
+          </div>
+          <div className="side-meta-cell">
+            <span className="side-meta-k">MCP</span>
+            <span className="side-meta-v">{meta.mcp_count ?? 0}</span>
           </div>
         </div>
       )}
@@ -549,15 +590,15 @@ export default function App() {
       <div className="side-user">
         <div className="user-avatar">{(user.display_name || user.username).slice(0, 1).toUpperCase()}</div>
         <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {user.display_name || user.username}
           </div>
-          <div className="muted" style={{ fontSize: 11 }}>
-            {user.role === 'admin' ? '管理员' : '成员'} · v{meta?.version || '—'}
+          <div className="muted mono" style={{ fontSize: 10.5 }}>
+            {user.role === 'admin' ? 'ADMIN' : 'MEMBER'} · v{meta?.version || '—'}
           </div>
         </div>
         <button type="button" className="icon-btn" onClick={toggleTheme} title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}>
-          {theme === 'dark' ? <IconSun size={16} /> : <IconMoon size={16} />}
+          {theme === 'dark' ? <IconSun size={15} /> : <IconMoon size={15} />}
         </button>
       </div>
     </>
@@ -587,15 +628,21 @@ export default function App() {
             </div>
 
             {activeDevice && (
-              <div className="row hide-mobile" style={{ flexWrap: 'nowrap', gap: 6 }}>
-                <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+              <div className="topbar-meta hide-mobile">
+                <span>
                   {activeDevice.paused ? '已急停' : activeDevice.status === 'online' ? '在线' : '离线'}
                 </span>
-                {activeDevice.policy?.full_control && (
-                  <span className="pill pill-critical" title="该设备已开启完全控制，危险操作无需授权">完全控制</span>
-                )}
                 {activeDevice.version && (
-                  <span className="pill mono" style={{ fontSize: 10.5 }}>v{activeDevice.version}</span>
+                  <>
+                    <span className="topbar-sep" />
+                    <span className="mono" style={{ fontSize: 11.5 }}>v{activeDevice.version}</span>
+                  </>
+                )}
+                {activeDevice.policy?.full_control && (
+                  <>
+                    <span className="topbar-sep" />
+                    <span className="pill pill-critical" title="该设备已开启完全控制，危险操作无需授权">完全控制</span>
+                  </>
                 )}
               </div>
             )}
@@ -828,51 +875,83 @@ function AuthView({
   }
 
   return (
-    <div className="auth-wrap">
-      <button
-        type="button"
-        className="icon-btn"
-        style={{ position: 'fixed', top: 18, right: 18 }}
-        onClick={onToggleTheme}
-        title="切换主题"
-      >
-        {theme === 'dark' ? <IconSun size={18} /> : <IconMoon size={18} />}
-      </button>
+    <div className="auth-wrap auth-wrap-grid">
+      <div className="auth-topbar">
+        <div className="brand">
+          <div className="brand-mark side-logo" style={{ width: 26, height: 26 }}><BrandMark size={26} /></div>
+          <span style={{ fontSize: 13.5, fontWeight: 700 }}>Remote Agent</span>
+        </div>
+        <button
+          type="button"
+          className="icon-btn"
+          style={{ background: 'var(--surface)', borderColor: 'var(--border)' }}
+          onClick={onToggleTheme}
+          title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+        >
+          {theme === 'dark' ? <IconSun size={16} /> : <IconMoon size={16} />}
+        </button>
+      </div>
 
       <div className="auth-grid">
         <div className="auth-hero">
-          <div className="auth-hero-badge"><IconSparkles size={13} /> Remote Agent · {meta?.version ? `v${meta.version}` : ''}</div>
-          <h1>在指尖掌控<br /><span>每一台远程终端。</span></h1>
+          <div className="auth-eyebrow">
+            <span className="auth-eyebrow-dot" />
+            <span>Remote Execution Console · {meta?.version ? `v${meta.version}` : 'LIVE'}</span>
+          </div>
+          <h1>掌控每一台<br /><em>远程工作站。</em></h1>
           <p>
-            连接云端智能体与你的 Windows 工作站。通过自然语言对话、多模态图片与文件输入，安全地完成部署、排障、文件处理与自动化任务。
+            连接云端智能体与本地 Windows 执行端。用自然语言、截图或文件直接下达指令，实时流式回传 PowerShell 与文件操作结果。
           </p>
-          <div className="auth-feature-list">
-            <div className="auth-feature-item">
-              <span className="auth-feature-icon"><IconTerminal size={17} /></span>
-              <span>PowerShell 原生命令与文件工具实时流式回传</span>
+
+          <div className="auth-specimen">
+            <div className="auth-specimen-head">
+              <span className="auth-specimen-dots"><i /><i /><i /></span>
+              <span>WORKSTATION-01 · powershell</span>
+              <span>CONNECTED</span>
             </div>
-            <div className="auth-feature-item">
-              <span className="auth-feature-icon"><IconImage size={17} /></span>
-              <span>支持发送截图与文件，Agent 直接读取处理</span>
+            <div className="auth-specimen-body">
+              <div className="auth-specimen-line">
+                <span className="auth-specimen-k">01</span>
+                <span>$ shell.exec &quot;Get-PSDrive C,D -PSProvider FileSystem&quot;</span>
+              </div>
+              <div className="auth-specimen-line">
+                <span className="auth-specimen-k">02</span>
+                <span className="auth-specimen-ok">ok · 0.34s · exit 0</span>
+              </div>
+              <div className="auth-specimen-line">
+                <span className="auth-specimen-k">03</span>
+                <span className="auth-specimen-dim">C:\ 142.8 GB free · D:\ 418.2 GB free</span>
+              </div>
+              <div className="auth-specimen-line">
+                <span className="auth-specimen-k">04</span>
+                <span>$ fs.write_base64 -&gt; %USERPROFILE%\remote-agent-uploads\</span>
+              </div>
             </div>
-            <div className="auth-feature-item">
-              <span className="auth-feature-icon"><IconBrain size={17} /></span>
-              <span>OpenViking 长期记忆、Skills 与 MCP 工具扩展</span>
+          </div>
+
+          <div className="auth-specs-row">
+            <div className="auth-spec-item">
+              <span className="auth-spec-k">Multimodal</span>
+              <span className="auth-spec-v">截图与文件直传</span>
             </div>
-            <div className="auth-feature-item">
-              <span className="auth-feature-icon"><IconShield size={17} /></span>
-              <span>灵活审批策略与完全控制模式，随时随地高效执行</span>
+            <div className="auth-spec-item">
+              <span className="auth-spec-k">Extensions</span>
+              <span className="auth-spec-v">Skills · MCP · 记忆</span>
+            </div>
+            <div className="auth-spec-item">
+              <span className="auth-spec-k">Governance</span>
+              <span className="auth-spec-v">审批与全量审计</span>
             </div>
           </div>
         </div>
 
         <form className="auth-card" onSubmit={submit}>
           <div className="brand">
-            <div className="side-logo" style={{ width: 40, height: 40, borderRadius: 12 }}><IconTerminal size={21} /></div>
-            <span style={{ fontSize: 20, marginLeft: 4 }}>Remote Agent</span>
+            <div className="brand-mark" style={{ width: 34, height: 34 }}><BrandMark size={34} /></div>
+            <span style={{ fontSize: 18 }}>Remote Agent</span>
           </div>
           <div className="brand-sub">
-            {meta?.needs_bootstrap ? '首次启动：创建你的第一个管理员账号' : '欢迎回来，登录以继续管理你的远程设备。'}
+            {meta?.needs_bootstrap ? '首次启动：创建管理员账号以初始化控制台。' : '登录以访问你的远程设备与会话记录。'}
           </div>
 
           {err && <div className="alert alert-err">{err}</div>}
@@ -907,12 +986,12 @@ function AuthView({
           </div>
           {needMFA && (
             <div className="field">
-              <label>双因素验证码 (6位)</label>
+              <label>双因素验证码 (6 位)</label>
               <input className="input mono" value={totp} onChange={(e) => setTotp(e.target.value)} placeholder="123456" />
             </div>
           )}
 
-          <button className="btn btn-primary btn-block" disabled={busy} style={{ marginTop: 6, height: 42, fontSize: 14 }}>
+          <button className="btn btn-primary btn-block" disabled={busy} style={{ marginTop: 6, height: 40, fontSize: 13.5 }}>
             {busy ? '正在验证...' : mode === 'register' ? '创建账号并进入' : '登录控制台'}
           </button>
 
@@ -927,8 +1006,9 @@ function AuthView({
             </button>
           )}
 
-          <div style={{ textAlign: 'center', marginTop: 18, fontSize: 11, color: 'var(--muted-2)' }}>
-            {meta ? `v${meta.version} · 协议 ${meta.protocol_version} · ${meta.db_dialect}` : '安全连接中'}
+          <div className="auth-footer">
+            <span>{meta ? `v${meta.version} · proto ${meta.protocol_version}` : 'connecting'}</span>
+            <span>{meta ? meta.db_dialect : '—'}</span>
           </div>
         </form>
       </div>
@@ -1141,6 +1221,36 @@ function ConsoleView({
     }
   }
 
+  const createNewSession = useCallback(async () => {
+    if (!device) return
+    try {
+      const cs = await api.createSession(device.id, '新对话')
+      await refreshSessions()
+      setActiveSessionId(cs.id)
+      setPrompt('')
+      setShowMobileSessions(false)
+      flash('已创建新对话', 'info')
+    } catch (err) {
+      flash((err as Error).message, 'err')
+    }
+  }, [device, refreshSessions, setActiveSessionId, flash])
+
+  useEffect(() => {
+    if (!device) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'n' && e.key !== 'N') return
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
+      const target = e.target as HTMLElement | null
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+        return
+      }
+      e.preventDefault()
+      void createNewSession()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [device, createNewSession])
+
   const lastAssistantId = useMemo(() => {
     for (let i = timeline.length - 1; i >= 0; i--) {
       const it = timeline[i]
@@ -1236,19 +1346,6 @@ function ConsoleView({
     }
   }
 
-  const createNewSession = async () => {
-    try {
-      const cs = await api.createSession(device.id, '新对话')
-      await refreshSessions()
-      setActiveSessionId(cs.id)
-      setPrompt('')
-      setShowMobileSessions(false)
-      flash('已创建新对话', 'info')
-    } catch (err) {
-      flash((err as Error).message, 'err')
-    }
-  }
-
   const runDirectTool = async (e: React.FormEvent) => {
     e.preventDefault()
     let args: Record<string, unknown> = {}
@@ -1332,23 +1429,24 @@ function ConsoleView({
       <aside className="session-rail hide-mobile">
         <div className="session-rail-head">
           <button type="button" className="session-new-btn" onClick={createNewSession}>
-            <IconPlus size={15} /> 新建对话
+            <span className="session-new-btn-l"><IconPlus size={14} /> 新建对话</span>
+            <span className="session-new-kbd">N</span>
           </button>
         </div>
-        <div className="side-section-label" style={{ padding: '4px 10px 8px' }}>历史会话 · {sessions.length}</div>
+        <div className="side-section-label" style={{ padding: '4px 8px 6px' }}>历史会话 · {sessions.length}</div>
         <div className="session-list">
           {sessions.length === 0 && (
-            <div className="muted" style={{ textAlign: 'center', padding: '24px 10px', fontSize: 12 }}>
+            <div className="muted" style={{ textAlign: 'center', padding: '28px 10px', fontSize: 12 }}>
               暂无历史会话<br />发送第一条消息开始对话
             </div>
           )}
           {sessions.map((s) => (
-            <div key={s.id} className={`session-item ${activeSessionId === s.id ? 'active' : ''}`} style={{ padding: '2px 4px 2px 0' }}>
+            <div key={s.id} className={`session-item ${activeSessionId === s.id ? 'active' : ''}`}>
               <button
                 type="button"
+                className="session-item-btn"
                 onClick={() => setActiveSessionId(s.id)}
                 title={s.title}
-                style={{ flex: 1, minWidth: 0, border: 'none', background: 'transparent', color: 'inherit', padding: '7px 8px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8, fontSize: 'inherit', fontWeight: 'inherit' }}
               >
                 <IconChat size={14} />
                 <span className="session-item-title">{s.title}</span>
@@ -1401,7 +1499,7 @@ function ConsoleView({
 
           <div className="seg">
             <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>
-              <IconSparkles size={12} /> AI 对话
+              <IconChat size={12} /> AI 对话
             </button>
             <button className={mode === 'tool' ? 'active' : ''} onClick={() => setMode('tool')}>
               <IconTerminal size={12} /> 直连工具
@@ -1414,16 +1512,15 @@ function ConsoleView({
           <div className="timeline">
             {timeline.length === 0 && (
               <div className="hero-empty">
-                <div className="hero-orb"><IconSparkles size={30} /></div>
+                <div className="hero-status">
+                  <span className={`dot ${device.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
+                  <span>{device.name} · {device.status === 'online' ? 'ONLINE · READY' : 'OFFLINE'}</span>
+                </div>
                 <div className="hero-title">让 {device.name} 替你完成任务</div>
                 <div className="hero-desc">
                   直接用自然语言下指令，也可以直接粘贴截图或拖入文件 —— Agent 会自动识别图片内容、读取文件并操作你的电脑。
                 </div>
                 <div className="hero-meta-chips">
-                  <span className={`meta-chip`}>
-                    <span className={`dot ${device.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
-                    {device.status === 'online' ? '设备在线' : '设备离线'}
-                  </span>
                   <span className="meta-chip mono">{device.os || 'windows'}/{device.arch || 'amd64'} · {device.shell || 'powershell'}</span>
                   {device.policy?.full_control ? (
                     <span className="meta-chip" style={{ color: 'var(--danger-text)', borderColor: 'var(--danger-border)' }}>
@@ -1436,14 +1533,21 @@ function ConsoleView({
 
                 {hasLLM ? (
                   <div className="prompt-grid">
-                    {quickCards.map((c) => (
+                    {quickCards.map((c, idx) => (
                       <button
                         key={c.title}
                         type="button"
                         className="prompt-card"
                         onClick={() => { setMode('chat'); void submitChat(c.q) }}
                       >
-                        <div className="prompt-card-top"><span className="prompt-card-icon">{c.icon}</span>{c.title}</div>
+                        <div className="prompt-card-top">
+                          <span className="prompt-card-head-l">
+                            <span className="prompt-card-index">{String(idx + 1).padStart(2, '0')}</span>
+                            <span className="prompt-card-icon">{c.icon}</span>
+                            <span>{c.title}</span>
+                          </span>
+                          <span className="prompt-card-arrow">↗</span>
+                        </div>
                         <div className="prompt-card-sub">{c.sub}</div>
                       </button>
                     ))}
@@ -1490,7 +1594,7 @@ function ConsoleView({
                 }
                 return (
                   <div key={m.id} className="chat-row">
-                    <div className="avatar avatar-ai"><IconSparkles size={16} /></div>
+                    <div className="avatar avatar-ai"><BrandMark size={18} /></div>
                     <div className="msg-assistant-wrap">
                       <div className="msg-meta-bar">
                         <span className="msg-author">Remote Agent</span>
@@ -1540,6 +1644,7 @@ function ConsoleView({
                     onClick={() => setOpenCalls((prev) => ({ ...prev, [c.id]: !expanded }))}
                   >
                     <div className="row" style={{ flexWrap: 'nowrap', minWidth: 0, flex: 1, overflow: 'hidden' }}>
+                      <span className="tool-status-dot" />
                       <span className="tool-icon-box">{toolIconFor(c.tool)}</span>
                       <span className="tool-name" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {c.tool}
@@ -1635,7 +1740,7 @@ function ConsoleView({
 
             {agentBusy.active && (
               <div className="thinking-row">
-                <div className="avatar avatar-ai"><IconSparkles size={16} /></div>
+                <div className="avatar avatar-ai"><BrandMark size={18} /></div>
                 <div className="thinking">
                   <span className="dots"><i /><i /><i /></span>
                   <span>{agentBusy.label} 正在思考与执行...</span>
@@ -1827,21 +1932,24 @@ function ConsoleView({
               </button>
               <div className="session-list">
                 {sessions.map((s) => (
-                  <div key={s.id} className={`session-item ${activeSessionId === s.id ? 'active' : ''}`} style={{ padding: 0 }}>
+                  <div key={s.id} className={`session-item ${activeSessionId === s.id ? 'active' : ''}`}>
                     <button
                       type="button"
+                      className="session-item-btn"
                       onClick={() => { setActiveSessionId(s.id); setShowMobileSessions(false) }}
-                      style={{ flex: 1, minWidth: 0, border: 'none', background: 'transparent', color: 'inherit', padding: '11px 10px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8 }}
+                      style={{ padding: '10px 8px' }}
                     >
                       <IconChat size={14} />
                       <span className="session-item-title">{s.title}</span>
                     </button>
                     <button
                       type="button"
+                      className="session-del"
+                      style={{ display: 'inline-flex', padding: '6px 8px', color: 'var(--danger-text)' }}
+                      title="删除会话"
                       onClick={() => {
                         if (window.confirm(`删除会话「${s.title}」？`)) void onDeleteSession(s.id)
                       }}
-                      style={{ border: 'none', background: 'transparent', color: 'var(--danger-text)', padding: '0 12px' }}
                     >
                       <IconTrash size={14} />
                     </button>
@@ -1957,19 +2065,25 @@ function DevicesView({
               </span>
             </div>
 
-            <div className="stack" style={{ gap: 6 }}>
-              <div className="muted row" style={{ gap: 6 }}>
-                <span className="mono" style={{ fontSize: 11.5 }}>v{d.version || '—'} · {d.shell || 'powershell'}</span>
-                <span>·</span>
-                <span style={{ fontSize: 11.5 }}>心跳 {formatTime(d.last_seen_at)}</span>
+            <div className="device-meta-grid">
+              <div className="device-meta-item">
+                <span className="device-meta-k">Version / Shell</span>
+                <span className="device-meta-v">v{d.version || '—'} · {d.shell || 'powershell'}</span>
               </div>
-              <div className="muted mono" style={{ fontSize: 11.5, wordBreak: 'break-all' }}>
-                目录: {formatRoots(d.allowed_roots)}
+              <div className="device-meta-item">
+                <span className="device-meta-k">Last Heartbeat</span>
+                <span className="device-meta-v">{formatTime(d.last_seen_at)}</span>
               </div>
-              {d.policy?.full_control && (
-                <div><span className="pill pill-critical">完全控制已开启 · 危险操作免授权</span></div>
-              )}
+              <div className="device-meta-item span-2">
+                <span className="device-meta-k">Allowed Roots</span>
+                <span className="device-meta-v wrap">{formatRoots(d.allowed_roots)}</span>
+              </div>
             </div>
+            {d.policy?.full_control && (
+              <div style={{ marginTop: 10 }}>
+                <span className="pill pill-critical">完全控制已开启 · 危险操作免授权</span>
+              </div>
+            )}
 
             <div className="row-between" style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
               <div className="row" style={{ gap: 6 }}>
