@@ -25,11 +25,12 @@ type Config struct {
 	OpenAIAPIKey      string
 	OpenAIModel       string
 	AgentMaxSteps     int
-	AgentUpdateDir    string
-	UploadDir         string
-	AgentUpdatePubKey string
-	PairingTTLSec     int
-	LogFile           string
+	AgentUpdateDir     string
+	UploadDir          string
+	AgentUpdatePubKey  string
+	AgentUpdatePrivKey string // optional; when empty the server signs with data/updates/signing.key
+	PairingTTLSec      int
+	LogFile            string
 }
 
 // LoadEnvFile loads KEY=VALUE lines from a .env file without overriding already
@@ -108,10 +109,11 @@ func LoadFromEnv() (*Config, error) {
 		OpenAIAPIKey:      strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
 		OpenAIModel:       envOr("OPENAI_MODEL", "gpt-4o-mini"),
 		AgentMaxSteps:     envInt("AGENT_MAX_STEPS", 16),
-		AgentUpdateDir:    envOr("AGENT_UPDATE_DIR", "./data/updates"),
-		UploadDir:         strings.TrimSpace(os.Getenv("UPLOAD_DIR")),
-		AgentUpdatePubKey: strings.TrimSpace(os.Getenv("AGENT_UPDATE_PUBKEY")),
-		PairingTTLSec:     envInt("PAIRING_TTL_SEC", 300),
+		AgentUpdateDir:     envOr("AGENT_UPDATE_DIR", "./data/updates"),
+		UploadDir:          strings.TrimSpace(os.Getenv("UPLOAD_DIR")),
+		AgentUpdatePubKey:  strings.TrimSpace(os.Getenv("AGENT_UPDATE_PUBKEY")),
+		AgentUpdatePrivKey: strings.TrimSpace(os.Getenv("AGENT_UPDATE_PRIVKEY")),
+		PairingTTLSec:      envInt("PAIRING_TTL_SEC", 300),
 		LogFile:           strings.TrimSpace(os.Getenv("LOG_FILE")),
 	}, nil
 }

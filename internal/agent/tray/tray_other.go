@@ -31,6 +31,11 @@ func (t *Tray) NotifyApproval(a proto.ApprovalNotifyPayload) {
 
 func (t *Tray) ResolveApproval(approvalID string) {}
 
+// Notify is a no-op without a tray; it logs so headless deployments keep an audit trail.
+func (t *Tray) Notify(title, body string, warning bool) {
+	slog.Info("tray notice", "title", title, "body", body, "warning", warning)
+}
+
 func (t *Tray) PromptSync(title, body string) bool {
 	return false
 }

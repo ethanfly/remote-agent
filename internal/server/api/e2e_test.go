@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -71,6 +72,7 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 		AllowRegistration: true,
 		SessionTTL:        time.Hour,
 		PairingTTLSec:     300,
+		AgentUpdateDir:    t.TempDir(),
 	}
 	broker := sse.NewBroker()
 	h := hub.New(st, "test-1.0", nil)
@@ -167,12 +169,15 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 	// 5. Connect real wsclient daemon over WebSocket.
 	agentGuard := guard.New([]string{workDir}, proto.DefaultDevicePolicy())
 	agentExec := executor.New(agentGuard)
+	notifyCh := make(chan proto.UpdateNotifyPayload, 4)
 	client := wsclient.New(&config.Config{
 		ServerURL:    ts.URL,
 		DeviceID:     paired.DeviceID,
 		DeviceName:   "Alice-Win11",
 		AllowedRoots: []string{workDir},
-	}, paired.DeviceToken, "1.0.0", agentGuard, agentExec, wsclient.Hooks{}, nil)
+	}, paired.DeviceToken, "1.0.0", agentGuard, agentExec, wsclient.Hooks{
+		OnUpdateNotify: func(u proto.UpdateNotifyPayload) { notifyCh <- u },
+	}, nil)
 
 	agentCtx, agentCancel := context.WithCancel(ctx)
 	defer agentCancel()
@@ -184,6 +189,87 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 	}
 	if !h.IsOnline(paired.DeviceID) {
 		t.Fatalf("agent did not come online in time")
+	}
+	// Capabilities arrive with the register frame and gate screen.preview.
+	if !h.SupportsTool(paired.DeviceID, proto.ToolFSRead) {
+		t.Fatalf("hub did not record daemon capabilities")
+	}
+	if runtime.GOOS == "windows" && !h.SupportsTool(paired.DeviceID, proto.ToolScreenCapture) {
+		t.Fatalf("windows daemon must advertise screen.capture")
+	}
+	if runtime.GOOS != "windows" && h.SupportsTool(paired.DeviceID, proto.ToolScreenCapture) {
+		t.Fatalf("non-windows daemon must not advertise screen.capture")
+	}
+	code, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/screen-capture", aliceAuth.Token, map[string]any{"max_width": 320})
+	if runtime.GOOS == "windows" {
+		if code != http.StatusOK {
+			t.Fatalf("screen-capture: %d %s", code, data)
+		}
+		var pv struct {
+			URL      string `json:"url"`
+			Width    int    `json:"width"`
+			OutWidth int    `json:"out_width"`
+			Bytes    int    `json:"bytes"`
+		}
+		_ = json.Unmarshal(data, &pv)
+		if pv.Width <= 0 || pv.OutWidth <= 0 || pv.OutWidth > 320 || pv.Bytes <= 0 || pv.URL == "" {
+			t.Fatalf("unexpected preview payload: %+v", pv)
+		}
+		imgReq, _ := http.NewRequest("GET", ts.URL+pv.URL, nil)
+		imgReq.Header.Set("Authorization", "Bearer "+aliceAuth.Token)
+		imgResp, err := hc.Do(imgReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(imgResp.Body)
+		_ = imgResp.Body.Close()
+		if imgResp.StatusCode != http.StatusOK || !bytes.HasPrefix(body, []byte{0xFF, 0xD8}) {
+			t.Fatalf("preview image is not a JPEG: status=%d", imgResp.StatusCode)
+		}
+		// The audit row keeps a compact summary, never the base64 payload.
+		code, data = doJSON(t, hc, "GET", ts.URL+"/api/v1/audit?device_id="+paired.DeviceID+"&tool="+proto.ToolScreenCapture, aliceAuth.Token, nil)
+		var audit []store.ToolCallRecord
+		_ = json.Unmarshal(data, &audit)
+		if code != http.StatusOK || len(audit) == 0 || audit[0].Status != proto.CallStatusSucceeded || strings.Contains(audit[0].OutputText, "data_base64") {
+			t.Fatalf("unexpected audit trail for screen.capture: code=%d %+v", code, audit)
+		}
+	} else if code != http.StatusBadGateway {
+		t.Fatalf("expected daemon to report screen.capture unsupported (502), got %d %s", code, data)
+	}
+
+	// 5b. Publish a signed release and push it to the online daemon via WS.
+	code, _ = doJSON(t, hc, "POST", ts.URL+"/api/v1/agent/signing-key", aliceAuth.Token, map[string]string{})
+	if code != http.StatusCreated {
+		t.Fatalf("signing-key: %d", code)
+	}
+	payload := fakeAgentBinary("9.9.9")
+	if code, data = publishMultipart(t, hc, ts.URL, aliceAuth.Token, payload, map[string]string{"version": "9.9.9"}); code != http.StatusCreated {
+		t.Fatalf("publish: %d %s", code, data)
+	}
+	code, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/push-update", aliceAuth.Token, nil)
+	if code != http.StatusAccepted {
+		t.Fatalf("push-update: %d %s", code, data)
+	}
+	var pushed struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	_ = json.Unmarshal(data, &pushed)
+	if pushed.From != "1.0.0" || pushed.To != "9.9.9" {
+		t.Fatalf("unexpected push result: %+v", pushed)
+	}
+	select {
+	case u := <-notifyCh:
+		if u.Version != "9.9.9" || u.SHA256 == "" {
+			t.Fatalf("unexpected update_notify payload: %+v", u)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("daemon never received update_notify")
+	}
+	// Non-owner cannot push.
+	code, _ = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/push-update", bobAuth.Token, nil)
+	if code != http.StatusForbidden && code != http.StatusNotFound {
+		t.Fatalf("expected bob forbidden from push-update, got %d", code)
 	}
 
 	// 6. Enable auto_approve_write so write+read works smoothly while shell stays gated!

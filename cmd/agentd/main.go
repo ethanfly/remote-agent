@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -197,6 +199,76 @@ func runCmd(args []string) {
 	var tr *tray.Tray
 	var ws *wsclient.Client
 
+	// Self-update orchestration: pushes from the server, a startup check, and a
+	// slow periodic poll all funnel through checkAndUpdate, which never overlaps.
+	var updating atomic.Bool
+	checkAndUpdate := func(reason string) {
+		if !updating.CompareAndSwap(false, true) {
+			logger.Info("update already in progress; ignoring", "reason", reason)
+			return
+		}
+		defer updating.Store(false)
+		m, err := updater.FetchManifest(context.Background(), cfg.ServerURL, Version)
+		if err != nil {
+			logger.Warn("agent update check failed", "reason", reason, "err", err)
+			return
+		}
+		if m == nil {
+			logger.Info("agent is up to date", "version", Version, "reason", reason)
+			return
+		}
+		if cfg.LastUpdateSHA == m.SHA256 {
+			logger.Warn("published release already applied but binary version still differs; skipping to avoid update loop",
+				"running", Version, "published", m.Version)
+			return
+		}
+		if cfg.UpdatePubKey == "" {
+			logger.Warn("ignoring agent update: no update_pubkey pinned for this device", "published", m.Version)
+			return
+		}
+		logger.Info("applying agent update", "from", Version, "to", m.Version, "reason", reason)
+		if tr != nil {
+			tr.Notify("Remote Agent 正在更新", fmt.Sprintf("正在更新到 v%s（%s）", m.Version, reason), false)
+		}
+		restartArgs := os.Args[1:]
+		if len(restartArgs) == 0 {
+			restartArgs = []string{"run"}
+		}
+		if err := updater.Apply(context.Background(), cfg.ServerURL, m, cfg.UpdatePubKey, restartArgs); err != nil {
+			logger.Error("agent update failed", "err", err)
+			if tr != nil {
+				tr.Notify("Remote Agent 更新失败", err.Error(), true)
+			}
+			return
+		}
+		cfg.LastUpdateSHA = m.SHA256
+		_ = config.Save(*cfgPath, cfg)
+		logger.Info("agent updated; new process launched, exiting", "version", m.Version)
+		stop()
+	}
+
+	go func() {
+		select {
+		case <-time.After(45 * time.Second):
+		case <-ctx.Done():
+			return
+		}
+		checkAndUpdate("startup check")
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				checkAndUpdate("periodic check")
+			}
+		}
+	}()
+
+	var captureNoticeMu sync.Mutex
+	var lastCaptureNotice time.Time
+
 	hooks := wsclient.Hooks{
 		OnStatusChange: func(status string, paused bool) {
 			if tr != nil {
@@ -220,6 +292,40 @@ func runCmd(args []string) {
 				tr.Stop()
 			}
 			stop()
+		},
+		OnRegistered: func(reg proto.RegisteredPayload) {
+			// Devices paired before the server had an update key adopt it once, over
+			// the authenticated WSS channel that already carries every tool call.
+			if cfg.UpdatePubKey == "" && reg.UpdatePubKey != "" {
+				cfg.UpdatePubKey = reg.UpdatePubKey
+				if err := config.Save(*cfgPath, cfg); err != nil {
+					logger.Warn("failed to persist update_pubkey", "err", err)
+				} else {
+					logger.Info("pinned update public key from server")
+				}
+			}
+		},
+		OnUpdateNotify: func(u proto.UpdateNotifyPayload) {
+			checkAndUpdate("pushed by " + u.By)
+		},
+		OnScreenCapture: func(call proto.ToolCallPayload) {
+			if tr == nil {
+				return
+			}
+			captureNoticeMu.Lock()
+			quiet := time.Since(lastCaptureNotice) < 2*time.Minute
+			if !quiet {
+				lastCaptureNotice = time.Now()
+			}
+			captureNoticeMu.Unlock()
+			if quiet {
+				return
+			}
+			by := call.RequestedBy
+			if by == "" {
+				by = "remote operator"
+			}
+			tr.Notify("Remote Agent 屏幕预览", fmt.Sprintf("%s 正在查看此设备的屏幕画面。", by), false)
 		},
 		ConfirmLocal: func(call proto.ToolCallPayload, risk proto.RiskLevel, reason string) bool {
 			if tr == nil || *noTray {

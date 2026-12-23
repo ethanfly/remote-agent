@@ -53,6 +53,12 @@ type Coordinator struct {
 	broker *sse.Broker
 	httpC  *http.Client
 
+	// OutputSink lets the API layer take ownership of bulky binary tool outputs
+	// (e.g. screen.capture JPEG payloads) and replace what gets persisted in the
+	// audit row and broadcast over SSE with a compact summary. Returning an
+	// empty summary keeps the original output untouched.
+	OutputSink func(user *store.User, device *store.Device, sessionID, tool string, output json.RawMessage) (summary string, err error)
+
 	mu       sync.Mutex
 	waiters  map[string]chan approvalResult
 	cancels  map[string]context.CancelFunc
@@ -398,6 +404,13 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 	}
 
 	outputStr := string(outcome.Result.Output)
+	if c.OutputSink != nil {
+		if summary, sinkErr := c.OutputSink(user, device, sessionID, tool, outcome.Result.Output); sinkErr == nil && summary != "" {
+			outputStr = summary
+		} else if sinkErr != nil {
+			c.broker.PublishSession(sessionID, "notice", map[string]string{"level": "warn", "text": "output sink failed: " + sinkErr.Error()})
+		}
+	}
 	rec.Status = proto.CallStatusSucceeded
 	rec.OutputText = outputStr
 	rec.ExitCode = outcome.Result.ExitCode

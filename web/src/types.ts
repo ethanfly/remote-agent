@@ -68,6 +68,54 @@ export interface Device {
   last_seen_at: number
   created_at: number
   my_role?: DeviceRole
+  /** Tools advertised by the connected daemon (empty while offline). */
+  capabilities?: string[]
+}
+
+export interface ScreenPreview {
+  device_id: string
+  device_name: string
+  width: number
+  height: number
+  out_width: number
+  out_height: number
+  monitors: number
+  bytes: number
+  captured_at: number
+  captured_by: string
+  duration_ms?: number
+  call_id?: string
+  url: string
+  thumb_url?: string
+}
+
+export interface AgentRelease {
+  version: string
+  os: string
+  arch: string
+  filename: string
+  sha256: string
+  download_url: string
+  notes?: string
+  published_at?: string
+  size?: number
+  published_by?: string
+  available: boolean
+}
+
+export interface AgentReleases {
+  server_version: string
+  signing_key_configured: boolean
+  public_key: string
+  releases: AgentRelease[]
+}
+
+export interface PushUpdateResult {
+  ok: boolean
+  from?: string
+  to?: string
+  already_current?: boolean | string[]
+  reached?: string[]
 }
 
 export interface DeviceGrant {

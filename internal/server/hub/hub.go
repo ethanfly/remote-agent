@@ -38,20 +38,22 @@ type inflight struct {
 }
 
 type agentConn struct {
-	device  *store.Device
-	conn    *websocket.Conn
-	writeMu sync.Mutex
-	connID  string
+	device       *store.Device
+	conn         *websocket.Conn
+	writeMu      sync.Mutex
+	connID       string
+	capabilities []string // guarded by Hub.mu
 }
 
 // Hub maintains active WSS connections from remote execution daemons and routes
 // tool calls, cancellations, approvals, and policy updates by device_id.
 type Hub struct {
-	store      *store.Store
-	version    string
-	logger     *slog.Logger
-	onDecision ApprovalDecisionHandler
-	onStatus   DeviceEventHandler
+	store        *store.Store
+	version      string
+	logger       *slog.Logger
+	onDecision   ApprovalDecisionHandler
+	onStatus     DeviceEventHandler
+	updatePubKey string // Ed25519 hex handed to daemons at registration
 
 	mu       sync.RWMutex
 	conns    map[string]*agentConn
@@ -77,6 +79,14 @@ func (h *Hub) SetHandlers(onDecision ApprovalDecisionHandler, onStatus DeviceEve
 	h.onStatus = onStatus
 }
 
+// SetUpdatePubKey sets the Ed25519 public key daemons receive in the registered
+// frame so they can verify self-updates. Safe to call at runtime.
+func (h *Hub) SetUpdatePubKey(pubKeyHex string) {
+	h.mu.Lock()
+	h.updatePubKey = pubKeyHex
+	h.mu.Unlock()
+}
+
 func (h *Hub) IsOnline(deviceID string) bool {
 	h.mu.RLock()
 	_, ok := h.conns[deviceID]
@@ -88,6 +98,77 @@ func (h *Hub) OnlineCount() int {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return len(h.conns)
+}
+
+// Capabilities returns the tools advertised by the connected daemon, or nil
+// when the device is offline or has not (re)registered since the server started.
+func (h *Hub) Capabilities(deviceID string) []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ac := h.conns[deviceID]
+	if ac == nil || len(ac.capabilities) == 0 {
+		return nil
+	}
+	out := make([]string, len(ac.capabilities))
+	copy(out, ac.capabilities)
+	return out
+}
+
+// SupportsTool reports whether the online daemon advertised the given tool.
+func (h *Hub) SupportsTool(deviceID, tool string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ac := h.conns[deviceID]
+	if ac == nil {
+		return false
+	}
+	for _, c := range ac.capabilities {
+		if c == tool {
+			return true
+		}
+	}
+	return false
+}
+
+// NotifyUpdate pushes a signed-release notification to one online daemon.
+func (h *Hub) NotifyUpdate(ctx context.Context, deviceID string, payload proto.UpdateNotifyPayload) error {
+	h.mu.RLock()
+	ac := h.conns[deviceID]
+	h.mu.RUnlock()
+	if ac == nil {
+		return ErrDeviceOffline
+	}
+	f, err := proto.NewFrame(proto.FrameUpdateNotify, "", "", 0, payload)
+	if err != nil {
+		return err
+	}
+	return h.writeFrame(ctx, ac, f)
+}
+
+// BroadcastUpdate pushes the notification to every online daemon passing filter
+// and returns the device IDs that were reached.
+func (h *Hub) BroadcastUpdate(ctx context.Context, payload proto.UpdateNotifyPayload, filter func(device *store.Device) bool) []string {
+	h.mu.RLock()
+	targets := make([]*agentConn, 0, len(h.conns))
+	for _, ac := range h.conns {
+		if filter == nil || filter(ac.device) {
+			targets = append(targets, ac)
+		}
+	}
+	h.mu.RUnlock()
+	var reached []string
+	for _, ac := range targets {
+		f, err := proto.NewFrame(proto.FrameUpdateNotify, "", "", 0, payload)
+		if err != nil {
+			continue
+		}
+		if err := h.writeFrame(ctx, ac, f); err == nil {
+			reached = append(reached, ac.device.ID)
+		} else {
+			h.logger.Warn("push update failed", "device_id", ac.device.ID, "err", err)
+		}
+	}
+	return reached
 }
 
 // ServeConn owns a single authenticated /ws/agent WebSocket connection.
@@ -166,10 +247,16 @@ func (h *Hub) handleFrame(ctx context.Context, ac *agentConn, f proto.Frame) {
 		ac.device.Version = reg.AgentVersion
 		ac.device.Shell = reg.Shell
 		ac.device.Paused = reg.Paused
+		h.mu.Lock()
+		ac.capabilities = append([]string(nil), reg.Capabilities...)
+		h.mu.Unlock()
 		if h.onStatus != nil {
 			h.onStatus(ac.device.ID, "online", reg.Paused)
 		}
 
+		h.mu.RLock()
+		pubKey := h.updatePubKey
+		h.mu.RUnlock()
 		resp, _ := proto.NewFrame(proto.FrameRegistered, "", "", 0, proto.RegisteredPayload{
 			DeviceID:        ac.device.ID,
 			DeviceName:      ac.device.Name,
@@ -177,6 +264,7 @@ func (h *Hub) handleFrame(ctx context.Context, ac *agentConn, f proto.Frame) {
 			ProtocolVersion: proto.ProtocolVersion,
 			AllowedRoots:    roots,
 			Policy:          ac.device.Policy,
+			UpdatePubKey:    pubKey,
 		})
 		_ = h.writeFrame(ctx, ac, resp)
 

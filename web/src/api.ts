@@ -1,5 +1,7 @@
 import type {
   AgentSkill,
+  AgentReleases,
+  AgentRelease,
   Approval,
   ChatSession,
   Device,
@@ -15,6 +17,8 @@ import type {
   Meta,
   ModelProfile,
   PairCodeResponse,
+  PushUpdateResult,
+  ScreenPreview,
   ToolCallRecord,
   User,
 } from './types'
@@ -138,6 +142,61 @@ export const api = {
     }),
   deleteGrant: (deviceId: string, userId: string) =>
     req<{ ok: boolean }>(`/api/v1/devices/${deviceId}/grants/${userId}`, { method: 'DELETE' }),
+  getDevice: (id: string) => req<Device>(`/api/v1/devices/${id}`),
+
+  // Screen preview (device management)
+  captureScreen: (id: string, opts?: { max_width?: number; quality?: number; all_monitors?: boolean }) =>
+    req<ScreenPreview>(`/api/v1/devices/${id}/screen-capture`, {
+      method: 'POST',
+      body: JSON.stringify(opts || {}),
+    }),
+  getScreenPreview: (id: string) => req<ScreenPreview>(`/api/v1/devices/${id}/screen-preview`),
+
+  // Signed agent releases & fleet push
+  listReleases: () => req<AgentReleases>('/api/v1/agent/releases'),
+  createSigningKey: () =>
+    req<{ public_key: string; configured: boolean }>('/api/v1/agent/signing-key', { method: 'POST' }),
+  publishAgent: (
+    file: File,
+    version: string,
+    notes: string,
+    osName: string,
+    arch: string,
+    onProgress?: (pct: number) => void
+  ) =>
+    new Promise<AgentRelease>((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      const fd = new FormData()
+      fd.append('file', file, file.name)
+      fd.append('version', version)
+      fd.append('notes', notes)
+      fd.append('os', osName)
+      fd.append('arch', arch)
+      xhr.open('POST', '/api/v1/agent/publish')
+      xhr.withCredentials = true
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100))
+      }
+      xhr.onload = () => {
+        let data: Record<string, unknown> = {}
+        try {
+          data = JSON.parse(xhr.responseText)
+        } catch {
+          // ignore
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress?.(100)
+          resolve(data as unknown as AgentRelease)
+        } else {
+          reject(new ApiError(String(data.error || xhr.responseText || `HTTP ${xhr.status}`), xhr.status))
+        }
+      }
+      xhr.onerror = () => reject(new ApiError('网络错误，上传失败', 0))
+      xhr.send(fd)
+    }),
+  pushDeviceUpdate: (id: string) =>
+    req<PushUpdateResult>(`/api/v1/devices/${id}/push-update`, { method: 'POST' }),
+  pushUpdateAll: () => req<PushUpdateResult>('/api/v1/agent/push-update', { method: 'POST' }),
 
   listSessions: (deviceId?: string) =>
     req<ChatSession[]>(`/api/v1/sessions${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`),

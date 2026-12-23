@@ -30,6 +30,7 @@ const (
 	FrameApprovalNotify   = "approval_notify"
 	FrameApprovalResolved = "approval_resolved"
 	FramePolicyUpdate     = "policy_update"
+	FrameUpdateNotify     = "update_notify"
 	FrameRevoke           = "revoke"
 	FrameReplayReq        = "replay_req"
 	FrameError            = "error"
@@ -201,6 +202,7 @@ type RegisteredPayload struct {
 	ProtocolVersion string       `json:"protocol_version"`
 	AllowedRoots    []string     `json:"allowed_roots"`
 	Policy          DevicePolicy `json:"policy"`
+	UpdatePubKey    string       `json:"update_pubkey,omitempty"` // Ed25519 key pinned at pairing time; adopted only when the daemon has none
 }
 
 // HeartbeatPayload carries runtime health telemetry from daemon to server.
@@ -304,6 +306,15 @@ type RevokePayload struct {
 	Reason string `json:"reason"`
 }
 
+// UpdateNotifyPayload tells an online daemon that a newer signed release is
+// published and it should fetch /api/v1/agent/latest and self-update now.
+type UpdateNotifyPayload struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256,omitempty"`
+	Notes   string `json:"notes,omitempty"`
+	By      string `json:"by,omitempty"` // operator who triggered the push
+}
+
 // ErrorPayload carries a protocol-level error frame.
 type ErrorPayload struct {
 	Code    string `json:"code"`
@@ -321,6 +332,23 @@ type UpdateManifest struct {
 	DownloadURL      string `json:"download_url"`
 	Notes            string `json:"notes,omitempty"`
 	PublishedAt      string `json:"published_at,omitempty"`
+	Size             int64  `json:"size,omitempty"`
+	PublishedBy      string `json:"published_by,omitempty"`
+}
+
+// AgentBinaryName returns the canonical artifact filename for a platform,
+// e.g. agentd-windows-amd64.exe. The one-click installer depends on this name.
+func AgentBinaryName(osName, arch string) string {
+	name := "agentd-" + osName + "-" + arch
+	if osName == "windows" {
+		name += ".exe"
+	}
+	return name
+}
+
+// AgentManifestName returns the canonical manifest filename for a platform.
+func AgentManifestName(osName, arch string) string {
+	return "manifest-" + osName + "-" + arch + ".json"
 }
 
 // ComputeArgsHash computes a deterministic SHA-256 hash binding callID, deviceID,

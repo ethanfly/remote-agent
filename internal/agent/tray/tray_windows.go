@@ -23,6 +23,7 @@ const (
 	wmShowApprove = wmApp + 2
 	wmUpdateTip   = wmApp + 3
 	wmQuitApp     = wmApp + 4
+	wmNotify      = wmApp + 5
 
 	wmDestroy     = 0x0002
 	wmCommand     = 0x0111
@@ -158,6 +159,13 @@ type Tray struct {
 	status  string
 	paused  bool
 	pending []proto.ApprovalNotifyPayload
+	notice  balloonNotice
+}
+
+type balloonNotice struct {
+	title   string
+	body    string
+	warning bool
 }
 
 var (
@@ -200,6 +208,18 @@ func (t *Tray) ResolveApproval(approvalID string) {
 		}
 	}
 	t.pending = filtered
+}
+
+// Notify shows a transient tray balloon (informational or warning) from any
+// goroutine; the balloon itself is displayed on the tray window thread.
+func (t *Tray) Notify(title, body string, warning bool) {
+	t.mu.Lock()
+	t.notice = balloonNotice{title: title, body: body, warning: warning}
+	hwnd := t.hwnd
+	t.mu.Unlock()
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmNotify, 0, 0)
+	}
 }
 
 func (t *Tray) PromptSync(title, body string) bool {
@@ -437,6 +457,16 @@ func wndProc(hwnd windows.Handle, uMsg uint32, wParam, lParam uintptr) uintptr {
 	case wmUpdateTip:
 		if t != nil {
 			t.updateTip()
+		}
+		return 0
+	case wmNotify:
+		if t != nil {
+			t.mu.Lock()
+			n := t.notice
+			t.mu.Unlock()
+			if n.title != "" {
+				t.showBalloon(n.title, n.body, n.warning)
+			}
 		}
 		return 0
 	case wmShowApprove:

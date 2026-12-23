@@ -183,6 +183,21 @@ func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk 
 		b, _ := json.Marshal(res)
 		return b, &exit, res.Truncated, nil
 
+	case proto.ToolScreenCapture:
+		var a proto.ScreenCaptureArgs
+		if err := json.Unmarshal(call.Args, &a); err != nil {
+			return nil, nil, false, &ToolError{Code: "invalid_args", Message: err.Error()}
+		}
+		res, err := e.screenCapture(a)
+		if err != nil {
+			if errors.Is(err, errScreenUnsupported) {
+				return nil, nil, false, &ToolError{Code: "unsupported", Message: err.Error()}
+			}
+			return nil, nil, false, &ToolError{Code: "exec_error", Message: err.Error()}
+		}
+		b, _ := json.Marshal(res)
+		return b, nil, false, nil
+
 	default:
 		return nil, nil, false, &ToolError{Code: "invalid_args", Message: "unknown tool: " + call.Tool}
 	}

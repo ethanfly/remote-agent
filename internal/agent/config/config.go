@@ -9,11 +9,12 @@ import (
 )
 
 type Config struct {
-	ServerURL    string   `json:"server_url"`
-	DeviceID     string   `json:"device_id"`
-	DeviceName   string   `json:"device_name"`
-	AllowedRoots []string `json:"allowed_roots"`
-	UpdatePubKey string   `json:"update_pubkey,omitempty"`
+	ServerURL     string   `json:"server_url"`
+	DeviceID      string   `json:"device_id"`
+	DeviceName    string   `json:"device_name"`
+	AllowedRoots  []string `json:"allowed_roots"`
+	UpdatePubKey  string   `json:"update_pubkey,omitempty"`
+	LastUpdateSHA string   `json:"last_update_sha256,omitempty"` // digest of the last self-update applied; breaks mislabeled-release loops
 }
 
 func DefaultPath() (string, error) {

@@ -81,6 +81,8 @@ func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, co
 			})
 		},
 	)
+	coord.OutputSink = s.persistToolOutput
+	h.SetUpdatePubKey(s.updatePublicKey())
 
 	s.router = s.buildRouter()
 	return s
@@ -170,6 +172,16 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Get("/devices/{id}/grants", s.handleListGrants)
 			pr.Post("/devices/{id}/grants", s.handleUpsertGrant)
 			pr.Delete("/devices/{id}/grants/{userID}", s.handleDeleteGrant)
+		pr.Post("/devices/{id}/screen-capture", s.handleScreenCapture)
+		pr.Get("/devices/{id}/screen-preview", s.handleGetScreenPreview)
+		pr.Get("/devices/{id}/screen-preview/image", s.handleScreenPreviewImage)
+		pr.Post("/devices/{id}/push-update", s.handlePushDeviceUpdate)
+
+		// Signed agent release management (admin) and fleet-wide push.
+		pr.Get("/agent/releases", s.handleListReleases)
+		pr.Post("/agent/publish", s.handlePublishAgent)
+		pr.Post("/agent/signing-key", s.handleCreateSigningKey)
+		pr.Post("/agent/push-update", s.handlePushUpdateAll)
 
 			pr.Get("/sessions", s.handleListSessions)
 			pr.Post("/sessions", s.handleCreateSession)
@@ -335,7 +347,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"llm_model":           llmModel,
 		"allow_registration":  s.cfg.AllowRegistration || cnt == 0,
 		"needs_bootstrap":     cnt == 0,
-		"update_pubkey":       s.cfg.AgentUpdatePubKey,
+		"update_pubkey":       s.updatePublicKey(),
 		"db_dialect":          s.store.Dialect(),
 		"installer_available": exeErr == nil,
 		"skills_count":        len(skills),
@@ -801,7 +813,7 @@ func (s *Server) handlePairDevice(w http.ResponseWriter, r *http.Request) {
 		"device_token":  plainToken,
 		"allowed_roots": d.AllowedRoots,
 		"policy":        d.Policy,
-		"update_pubkey": s.cfg.AgentUpdatePubKey,
+		"update_pubkey": s.updatePublicKey(),
 	})
 }
 
@@ -838,6 +850,7 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 	for i := range list {
 		if s.hub.IsOnline(list[i].ID) {
 			list[i].Status = "online"
+			list[i].Capabilities = s.hub.Capabilities(list[i].ID)
 		} else if list[i].RevokedAt == 0 {
 			list[i].Status = "offline"
 		}
@@ -856,6 +869,7 @@ func (s *Server) handleGetDevice(w http.ResponseWriter, r *http.Request) {
 	d.MyRole = role
 	if s.hub.IsOnline(d.ID) {
 		d.Status = "online"
+		d.Capabilities = s.hub.Capabilities(d.ID)
 	} else if d.RevokedAt == 0 {
 		d.Status = "offline"
 	}

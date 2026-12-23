@@ -4,15 +4,19 @@ import {
   IconAlert,
   IconArrowUp,
   IconBrain,
+  IconCamera,
   IconChat,
   IconCheck,
   IconChevron,
   IconCopy,
   IconCpu,
   IconDownload,
+  IconExternal,
+  IconEye,
   IconFile,
   IconGrid,
   IconImage,
+  IconKey,
   IconList,
   IconLogout,
   IconMenu,
@@ -30,6 +34,7 @@ import {
   IconSun,
   IconTerminal,
   IconTrash,
+  IconUpload,
   IconX,
 } from './Icons'
 import { AgentExtensionsView } from './AgentExtensionsView'
@@ -43,6 +48,8 @@ import {
 import { Markdown } from './Markdown'
 import { ModelsView } from './ModelsView'
 import type {
+  AgentRelease,
+  AgentReleases,
   Approval,
   Attachment,
   ChatSession,
@@ -54,6 +61,7 @@ import type {
   Meta,
   ModelProfile,
   PairCodeResponse,
+  ScreenPreview,
   ToolCallRecord,
   User,
 } from './types'
@@ -186,6 +194,25 @@ function renderOutputPretty(tool: string, text: string) {
       // live raw chunk stream
     }
   }
+  if (tool === 'screen.capture') {
+    try {
+      const obj = JSON.parse(text) as ScreenPreview
+      if (obj.width) {
+        return (
+          <div className="tool-screen-summary">
+            <a href={obj.url} target="_blank" rel="noreferrer" className="tool-screen-thumb">
+              <img src={obj.thumb_url || obj.url} alt={`${obj.device_name} 屏幕截图`} />
+            </a>
+            <div className="mono muted">
+              {obj.width}×{obj.height} · {formatBytes(obj.bytes)} · {formatTime(obj.captured_at)}
+            </div>
+          </div>
+        )
+      }
+    } catch {
+      // fall through
+    }
+  }
   return <pre className="code-block">{redactLongBase64(text)}</pre>
 }
 
@@ -193,6 +220,7 @@ function toolIconFor(name: string) {
   if (name.startsWith('shell')) return <IconTerminal size={15} />
   if (name.startsWith('search')) return <IconSearch size={15} />
   if (name.startsWith('mcp')) return <IconPlug size={15} />
+  if (name.startsWith('screen')) return <IconCamera size={15} />
   if (name.startsWith('fs.')) return <IconFile size={15} />
   return <IconGrid size={15} />
 }
@@ -699,6 +727,8 @@ export default function App() {
                 refreshDevices={refreshDevices}
                 onSelectDevice={(id) => { handleSwitchDevice(id); setTab('console') }}
                 flash={flash}
+                userRole={user.role}
+                serverVersion={meta?.version || ''}
               />
             )}
             {tab === 'models' && (
@@ -1971,11 +2001,15 @@ function DevicesView({
   refreshDevices,
   onSelectDevice,
   flash,
+  userRole,
+  serverVersion,
 }: {
   devices: Device[]
   refreshDevices: () => Promise<void>
   onSelectDevice: (id: string) => void
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
+  userRole: string
+  serverVersion: string
 }) {
   const [showPair, setShowPair] = useState(false)
   const [pairName, setPairName] = useState('我的 Windows 电脑')
@@ -1984,6 +2018,38 @@ function DevicesView({
   const [pairRes, setPairRes] = useState<PairCodeResponse | null>(null)
   const [editing, setEditing] = useState<Device | null>(null)
   const [togglingFC, setTogglingFC] = useState<string>('')
+  const [preview, setPreview] = useState<Device | null>(null)
+  const [releases, setReleases] = useState<AgentReleases | null>(null)
+  const [showPublish, setShowPublish] = useState(false)
+  const [pushing, setPushing] = useState<string>('')
+  const [pushingAll, setPushingAll] = useState(false)
+  const [generatingKey, setGeneratingKey] = useState(false)
+
+  const isAdmin = userRole === 'admin'
+
+  const loadReleases = useCallback(async () => {
+    try {
+      setReleases(await api.listReleases())
+    } catch {
+      // non-fatal: version strip just stays empty
+    }
+  }, [])
+
+  useEffect(() => {
+    loadReleases()
+  }, [loadReleases, devices.length])
+
+  const releaseFor = (osName: string, arch: string) =>
+    releases?.releases.find((r) => r.os === osName && r.arch === arch && r.available)
+
+  const latestWin = releaseFor('windows', 'amd64')
+  const outdated = devices.filter((d) => {
+    const rel = releaseFor(d.os || 'windows', d.arch || 'amd64')
+    return rel && rel.version !== d.version
+  })
+  const outdatedOnline = outdated.filter((d) => d.status === 'online' && d.my_role === 'owner')
+  const canCapture = (d: Device) =>
+    d.status === 'online' && !d.paused && Boolean(d.capabilities?.includes('screen.capture'))
 
   const onlineCount = devices.filter((d) => d.status === 'online').length
   const fullControlCount = devices.filter((d) => d.policy?.full_control).length
@@ -2015,6 +2081,77 @@ function DevicesView({
     }
   }
 
+  // Poll the device until it re-registers with the target version (daemon
+  // self-updates, relaunches, reconnects — typically 10-40s).
+  const waitForVersion = async (d: Device, target: string) => {
+    const deadline = Date.now() + 90_000
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 3000))
+      try {
+        const now = await api.getDevice(d.id)
+        if (now.version === target) {
+          flash(`${d.name} 已更新到 v${target}`, 'ok')
+          await refreshDevices()
+          return
+        }
+      } catch {
+        // device may be mid-restart
+      }
+    }
+    flash(`${d.name} 尚未回报 v${target}，稍后刷新列表查看`, 'info')
+    await refreshDevices()
+  }
+
+  const pushUpdate = async (d: Device) => {
+    setPushing(d.id)
+    try {
+      const res = await api.pushDeviceUpdate(d.id)
+      if (res.already_current) {
+        flash(`${d.name} 已是最新版本 v${res.to}`, 'info')
+        return
+      }
+      flash(`已向 ${d.name} 下发 v${res.to}，执行端将自动更新并重连…`, 'info')
+      await waitForVersion(d, String(res.to))
+    } catch (err) {
+      flash((err as Error).message, 'err')
+    } finally {
+      setPushing('')
+    }
+  }
+
+  const pushAll = async () => {
+    if (!latestWin) return
+    setPushingAll(true)
+    try {
+      const res = await api.pushUpdateAll()
+      const reached = res.reached || []
+      if (reached.length) {
+        flash(`已向 ${reached.length} 台在线设备下发 v${res.to}（${reached.join('、')}）`, 'info')
+        await new Promise((r) => setTimeout(r, 8000))
+        await refreshDevices()
+      } else {
+        flash('没有需要更新的在线设备', 'info')
+      }
+    } catch (err) {
+      flash((err as Error).message, 'err')
+    } finally {
+      setPushingAll(false)
+    }
+  }
+
+  const generateKey = async () => {
+    setGeneratingKey(true)
+    try {
+      await api.createSigningKey()
+      flash('已生成执行端签名密钥，现在可以发布新版客户端', 'ok')
+      await loadReleases()
+    } catch (err) {
+      flash((err as Error).message, 'err')
+    } finally {
+      setGeneratingKey(false)
+    }
+  }
+
   return (
     <div className="page-container">
       <div className="page-head">
@@ -2030,7 +2167,7 @@ function DevicesView({
         </button>
       </div>
 
-      <div className="stat-grid">
+      <div className="stat-grid stat-grid-4">
         <div className="stat-card">
           <div className="stat-label"><IconMonitor size={14} /> 设备总数</div>
           <div className="stat-value">{devices.length}</div>
@@ -2043,88 +2180,172 @@ function DevicesView({
           <div className="stat-label"><IconShield size={14} /> 完全控制</div>
           <div className="stat-value" style={{ color: fullControlCount ? 'var(--danger-text)' : undefined }}>{fullControlCount}</div>
         </div>
+        <div className="stat-card">
+          <div className="stat-label"><IconUpload size={14} /> 待更新客户端</div>
+          <div className="stat-value" style={{ color: outdated.length ? 'var(--accent-text)' : undefined }}>{outdated.length}</div>
+        </div>
       </div>
 
+      <section className="release-bar">
+        <div className="release-bar-main">
+          <span className="release-k">Client Release</span>
+          <span className="release-v mono">v{latestWin?.version || '—'}</span>
+          <span className="muted">
+            {latestWin
+              ? `发布于 ${formatTime(Date.parse(latestWin.published_at || '') || 0)} · ${formatBytes(latestWin.size || 0)} · 服务端 v${serverVersion}`
+              : '尚未发布执行端；上传后可一键推送到在线设备，新配对安装包也会使用该版本'}
+          </span>
+          {outdated.length > 0 && <span className="pill pill-high">{outdated.length} 台待更新</span>}
+        </div>
+        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+          {isAdmin && !releases?.signing_key_configured && releases && (
+            <button className="btn btn-sm btn-ghost" onClick={generateKey} disabled={generatingKey} title="生成用于签署执行端更新包的 Ed25519 密钥">
+              <IconKey size={14} /> {generatingKey ? '生成中…' : '生成签名密钥'}
+            </button>
+          )}
+          {isAdmin && (
+            <button className="btn btn-sm" onClick={() => setShowPublish(true)} disabled={!releases?.signing_key_configured}
+              title={releases?.signing_key_configured ? '上传并签名发布新版执行端' : '请先生成签名密钥'}>
+              <IconArrowUp size={14} /> 上传新版
+            </button>
+          )}
+          {outdatedOnline.length > 0 && (
+            <button className="btn btn-sm btn-primary" onClick={pushAll} disabled={pushingAll}>
+              <IconUpload size={14} /> {pushingAll ? '下发中…' : `推送到 ${outdatedOnline.length} 台在线设备`}
+            </button>
+          )}
+        </div>
+      </section>
+
       <div className="grid-2">
-        {devices.map((d) => (
-          <div key={d.id} className="card device-card">
-            <div className="row-between" style={{ marginBottom: 12 }}>
-              <div className="row" style={{ flexWrap: 'nowrap', gap: 12 }}>
-                <div className="device-card-head-icon"><IconMonitor size={20} /></div>
-                <div>
-                  <div className="row" style={{ gap: 8 }}>
-                    <strong style={{ fontSize: 15.5 }}>{d.name}</strong>
-                    {d.my_role && <span className="pill" style={{ fontSize: 10, padding: '1px 7px' }}>{d.my_role}</span>}
+        {devices.map((d) => {
+          const rel = releaseFor(d.os || 'windows', d.arch || 'amd64')
+          const needsUpdate = Boolean(rel && rel.version !== d.version)
+          const captureOk = canCapture(d)
+          return (
+            <div key={d.id} className="card device-card">
+              <div className="row-between" style={{ marginBottom: 12 }}>
+                <div className="row" style={{ flexWrap: 'nowrap', gap: 12 }}>
+                  <div className="device-card-head-icon"><IconMonitor size={20} /></div>
+                  <div>
+                    <div className="row" style={{ gap: 8 }}>
+                      <strong style={{ fontSize: 15.5 }}>{d.name}</strong>
+                      {d.my_role && <span className="pill" style={{ fontSize: 10, padding: '1px 7px' }}>{d.my_role}</span>}
+                      {needsUpdate && d.status === 'online' && (
+                        <button
+                          type="button"
+                          className="pill pill-high ver-pill"
+                          title={`点击推送 v${rel?.version}`}
+                          onClick={() => pushUpdate(d)}
+                        >
+                          v{d.version} → v{rel?.version}
+                        </button>
+                      )}
+                    </div>
+                    <div className="muted mono" style={{ fontSize: 11.5 }}>{d.hostname || '—'} · {d.os}/{d.arch}</div>
                   </div>
-                  <div className="muted mono" style={{ fontSize: 11.5 }}>{d.hostname || '—'} · {d.os}/{d.arch}</div>
+                </div>
+                <span className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+                  <span className={`dot ${d.paused ? 'dot-paused' : d.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
+                  <span style={{ fontSize: 12, color: 'var(--text-soft)' }}>{d.paused ? '已急停' : d.status === 'online' ? '在线' : '离线'}</span>
+                </span>
+              </div>
+
+              <div className="device-meta-grid">
+                <div className="device-meta-item">
+                  <span className="device-meta-k">Version / Shell</span>
+                  <span className="device-meta-v">
+                    v{d.version || '—'} · {d.shell || 'powershell'}
+                    {needsUpdate && d.status !== 'online' && (
+                      <span className="ver-next"> → v{rel?.version}（上线后自动更新）</span>
+                    )}
+                  </span>
+                </div>
+                <div className="device-meta-item">
+                  <span className="device-meta-k">Last Heartbeat</span>
+                  <span className="device-meta-v">{formatTime(d.last_seen_at)}</span>
+                </div>
+                <div className="device-meta-item span-2">
+                  <span className="device-meta-k">Allowed Roots</span>
+                  <span className="device-meta-v wrap">{formatRoots(d.allowed_roots)}</span>
                 </div>
               </div>
-              <span className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
-                <span className={`dot ${d.paused ? 'dot-paused' : d.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
-                <span style={{ fontSize: 12, color: 'var(--text-soft)' }}>{d.paused ? '已急停' : d.status === 'online' ? '在线' : '离线'}</span>
-              </span>
-            </div>
+              {d.policy?.full_control && (
+                <div style={{ marginTop: 10 }}>
+                  <span className="pill pill-critical">完全控制已开启 · 危险操作免授权</span>
+                </div>
+              )}
 
-            <div className="device-meta-grid">
-              <div className="device-meta-item">
-                <span className="device-meta-k">Version / Shell</span>
-                <span className="device-meta-v">v{d.version || '—'} · {d.shell || 'powershell'}</span>
-              </div>
-              <div className="device-meta-item">
-                <span className="device-meta-k">Last Heartbeat</span>
-                <span className="device-meta-v">{formatTime(d.last_seen_at)}</span>
-              </div>
-              <div className="device-meta-item span-2">
-                <span className="device-meta-k">Allowed Roots</span>
-                <span className="device-meta-v wrap">{formatRoots(d.allowed_roots)}</span>
+              <div className="row-between" style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <button className="btn btn-primary btn-sm" onClick={() => onSelectDevice(d.id)}>
+                    <IconChat size={13} /> 进入对话
+                  </button>
+                  {d.my_role !== 'viewer' && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => setPreview(d)}
+                      disabled={!captureOk}
+                      title={
+                        d.status !== 'online'
+                          ? '设备离线'
+                          : d.paused
+                            ? '设备已急停'
+                            : !captureOk
+                              ? `执行端 v${d.version || '—'} 不支持屏幕预览，请先更新到 v${rel?.version || '1.3.2'}`
+                              : '截取设备当前屏幕'
+                      }
+                    >
+                      <IconEye size={13} /> 屏幕预览
+                    </button>
+                  )}
+                  {d.my_role === 'owner' && (
+                    <button className="btn btn-sm" onClick={() => setEditing(d)}>策略与共享</button>
+                  )}
+                </div>
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                  {d.my_role === 'owner' && (
+                    <>
+                      {needsUpdate && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-accent"
+                          disabled={pushing === d.id || d.status !== 'online'}
+                          title={d.status !== 'online' ? '设备离线；上线后 45 秒内会自动检查更新' : `推送 v${rel?.version} 到设备`}
+                          onClick={() => pushUpdate(d)}
+                        >
+                          <IconUpload size={13} /> {pushing === d.id ? '下发中…' : '推送更新'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${d.policy?.full_control ? 'btn-danger' : 'btn-ghost'}`}
+                        disabled={togglingFC === d.id}
+                        title="切换完全控制模式"
+                        onClick={() => toggleFullControl(d)}
+                      >
+                        {d.policy?.full_control ? '关闭完全控制' : '完全控制'}
+                      </button>
+                      <button
+                        className="icon-btn"
+                        title="吊销设备"
+                        style={{ color: 'var(--danger-text)' }}
+                        onClick={async () => {
+                          if (!confirm(`确定永久吊销设备 "${d.name}"？吊销后本机 Token 立即失效。`)) return
+                          await api.revokeDevice(d.id)
+                          flash('设备已吊销')
+                          await refreshDevices()
+                        }}
+                      >
+                        <IconTrash size={15} />
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
-            {d.policy?.full_control && (
-              <div style={{ marginTop: 10 }}>
-                <span className="pill pill-critical">完全控制已开启 · 危险操作免授权</span>
-              </div>
-            )}
-
-            <div className="row-between" style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-              <div className="row" style={{ gap: 6 }}>
-                <button className="btn btn-primary btn-sm" onClick={() => onSelectDevice(d.id)}>
-                  <IconChat size={13} /> 进入对话
-                </button>
-                {d.my_role === 'owner' && (
-                  <button className="btn btn-sm" onClick={() => setEditing(d)}>策略与共享</button>
-                )}
-              </div>
-              <div className="row" style={{ gap: 6 }}>
-                {d.my_role === 'owner' && (
-                  <>
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${d.policy?.full_control ? 'btn-danger' : 'btn-ghost'}`}
-                      disabled={togglingFC === d.id}
-                      title="切换完全控制模式"
-                      onClick={() => toggleFullControl(d)}
-                    >
-                      {d.policy?.full_control ? '关闭完全控制' : '完全控制'}
-                    </button>
-                    <button
-                      className="icon-btn"
-                      title="吊销设备"
-                      style={{ color: 'var(--danger-text)' }}
-                      onClick={async () => {
-                        if (!confirm(`确定永久吊销设备 "${d.name}"？吊销后本机 Token 立即失效。`)) return
-                        await api.revokeDevice(d.id)
-                        flash('设备已吊销')
-                        await refreshDevices()
-                      }}
-                    >
-                      <IconTrash size={15} />
-                    </button>
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
-        ))}
+          )
+        })}
       </div>
 
       {showPair && (
@@ -2207,6 +2428,277 @@ function DevicesView({
           flash={flash}
         />
       )}
+
+      {preview && (
+        <ScreenPreviewModal
+          device={preview}
+          onClose={() => setPreview(null)}
+        />
+      )}
+
+      {showPublish && (
+        <PublishAgentModal
+          serverVersion={serverVersion}
+          current={latestWin}
+          onClose={() => setShowPublish(false)}
+          onPublished={async (rel) => {
+            setShowPublish(false)
+            flash(`已发布执行端 v${rel.version}（${rel.os}/${rel.arch}）`, 'ok')
+            await loadReleases()
+          }}
+          flash={flash}
+        />
+      )}
+    </div>
+  )
+}
+
+function ScreenPreviewModal({ device, onClose }: { device: Device; onClose: () => void }) {
+  const [preview, setPreview] = useState<ScreenPreview | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [imageLoading, setImageLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [auto, setAuto] = useState(false)
+  const [allMonitors, setAllMonitors] = useState(false)
+  const inFlight = useRef(false)
+
+  const capture = useCallback(async () => {
+    if (inFlight.current) return
+    inFlight.current = true
+    setLoading(true)
+    setError('')
+    try {
+      const res = await api.captureScreen(device.id, { all_monitors: allMonitors, max_width: 1920 })
+      setPreview(res)
+      setImageLoading(true)
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setLoading(false)
+      inFlight.current = false
+    }
+  }, [device.id, allMonitors])
+
+  useEffect(() => {
+    api.getScreenPreview(device.id).then(setPreview).catch(() => {})
+    capture()
+  }, [capture])
+
+  useEffect(() => {
+    if (!auto) return
+    const timer = setInterval(capture, 5000)
+    return () => clearInterval(timer)
+  }, [auto, capture])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  const busy = loading || imageLoading
+
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="modal preview-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="preview-head">
+          <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+            <span className={`dot ${loading ? 'dot-paused' : 'dot-online'}`} />
+            <strong style={{ fontSize: 15 }}>屏幕预览</strong>
+            <span className="muted">{device.name}</span>
+            {preview && (
+              <span className="mono muted" style={{ fontSize: 11.5 }}>
+                {preview.width}×{preview.height}{preview.monitors > 1 ? ` · ${preview.monitors} 屏` : ''}
+              </span>
+            )}
+          </div>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <label className="toggle-inline" title="每 5 秒重新截屏">
+              <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> 自动刷新
+            </label>
+            <label className="toggle-inline" title="截取整个虚拟桌面（多显示器）">
+              <input type="checkbox" checked={allMonitors} onChange={(e) => setAllMonitors(e.target.checked)} /> 全部显示器
+            </label>
+            <button className="btn btn-sm" onClick={capture} disabled={loading}>
+              <IconRefresh size={13} className={loading ? 'spin' : undefined} /> 刷新
+            </button>
+            {preview && (
+              <a className="btn btn-sm" href={preview.url} target="_blank" rel="noreferrer" title="在新窗口查看原图">
+                <IconExternal size={13} /> 新窗口
+              </a>
+            )}
+            <button className="icon-btn" onClick={onClose} title="关闭 (Esc)"><IconX size={16} /></button>
+          </div>
+        </div>
+
+        <div className="preview-stage">
+          {preview && (
+            <img
+              key={preview.captured_at}
+              src={preview.url}
+              alt={`${device.name} 屏幕 ${formatTime(preview.captured_at)}`}
+              onLoad={() => setImageLoading(false)}
+              onError={() => setImageLoading(false)}
+            />
+          )}
+          {busy && (
+            <div className="preview-overlay">
+              <IconRefresh size={16} className="spin" /> {loading ? '正在向设备请求截屏…' : '载入图像…'}
+            </div>
+          )}
+          {!preview && error && <div className="preview-empty">{error}</div>}
+        </div>
+
+        <div className="preview-foot">
+          <span className="mono muted">
+            {preview
+              ? `更新于 ${formatTime(preview.captured_at)} · ${preview.captured_by} · ${formatBytes(preview.bytes)}${preview.duration_ms ? ` · ${preview.duration_ms} ms` : ''}`
+              : '尚无截图'}
+          </span>
+          <span className="muted">截屏走设备审批策略并记入操作审计；被控端托盘会收到提示。</span>
+        </div>
+        {preview && error && (
+          <div className="preview-error">{error}</div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function PublishAgentModal({
+  serverVersion,
+  current,
+  onClose,
+  onPublished,
+  flash,
+}: {
+  serverVersion: string
+  current?: AgentRelease
+  onClose: () => void
+  onPublished: (rel: AgentRelease) => void
+  flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
+}) {
+  const [file, setFile] = useState<File | null>(null)
+  const [version, setVersion] = useState(serverVersion.replace(/^v/, ''))
+  const [notes, setNotes] = useState('')
+  const [osName, setOs] = useState('windows')
+  const [arch, setArch] = useState('amd64')
+  const [progress, setProgress] = useState<number | null>(null)
+  const [error, setError] = useState('')
+  const [dragOver, setDragOver] = useState(false)
+  const fileInput = useRef<HTMLInputElement>(null)
+
+  const pick = (f: File | null | undefined) => {
+    setError('')
+    if (!f) return
+    if (f.size > 96 * 1024 * 1024) {
+      setError('文件超过 96MB 上限')
+      return
+    }
+    setFile(f)
+    const m = f.name.match(/agentd-(\w+)-(\w+)/)
+    if (m) {
+      if (['windows', 'linux', 'darwin'].includes(m[1])) setOs(m[1])
+      if (['amd64', 'arm64', '386'].includes(m[2])) setArch(m[2])
+    }
+  }
+
+  const submit = async () => {
+    if (!file) {
+      setError('请先选择 agentd 二进制文件')
+      return
+    }
+    setError('')
+    setProgress(0)
+    try {
+      const rel = await api.publishAgent(file, version.trim(), notes.trim(), osName, arch, setProgress)
+      onPublished(rel)
+    } catch (err) {
+      setError((err as Error).message)
+      setProgress(null)
+      flash((err as Error).message, 'err')
+    }
+  }
+
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="row-between" style={{ marginBottom: 16 }}>
+          <strong style={{ fontSize: 17 }}>上传并发布新版执行端</strong>
+          <button className="icon-btn" onClick={onClose}><IconX size={16} /></button>
+        </div>
+
+        <div className="dl-card" style={{ marginBottom: 14 }}>
+          <div className="muted" style={{ lineHeight: 1.6 }}>
+            使用 <code>scripts/build.ps1 -Version 1.3.2</code> 构建后，上传 <code>bin/agentd.exe</code>（或 <code>bin/agentd-windows-amd64.exe</code>）。
+            服务端会用 Ed25519 私钥签名并写入 manifest；发布后可一键推送到在线设备，新配对的一键安装包也会使用该版本。
+            {current && <> 当前已发布：<strong>v{current.version}</strong>（{current.os}/{current.arch}，{formatTime(Date.parse(current.published_at || '') || 0)}）。</>}
+          </div>
+        </div>
+
+        <div
+          className={`dropzone ${dragOver ? 'over' : ''}`}
+          onClick={() => fileInput.current?.click()}
+          onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => { e.preventDefault(); setDragOver(false); pick(e.dataTransfer.files?.[0]) }}
+        >
+          <IconUpload size={22} style={{ color: 'var(--muted)' }} />
+          <div style={{ marginTop: 8, fontWeight: 600, fontSize: 13.5 }}>
+            {file ? file.name : '拖拽 agentd 二进制到此处，或点击选择文件'}
+          </div>
+          <div className="muted mono" style={{ marginTop: 4, fontSize: 11 }}>
+            {file ? `${formatBytes(file.size)} · SHA-256 将由服务端计算并签名` : '支持 agentd-windows-amd64.exe / agentd-linux-amd64 · 最大 96MB'}
+          </div>
+          <input
+            ref={fileInput}
+            type="file"
+            accept=".exe,.bin,.linux,.amd64,application/octet-stream,application/vnd.microsoft.portable-executable"
+            style={{ display: 'none' }}
+            onChange={(e) => pick(e.target.files?.[0])}
+          />
+        </div>
+
+        <div className="row" style={{ gap: 10, marginTop: 14 }}>
+          <div className="field" style={{ flex: 1, marginBottom: 0 }}>
+            <label>版本号</label>
+            <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder="1.3.2" />
+          </div>
+          <div className="field" style={{ width: 120, marginBottom: 0 }}>
+            <label>平台</label>
+            <select className="select" value={osName} onChange={(e) => setOs(e.target.value)}>
+              <option value="windows">windows</option>
+              <option value="linux">linux</option>
+              <option value="darwin">darwin</option>
+            </select>
+          </div>
+          <div className="field" style={{ width: 110, marginBottom: 0 }}>
+            <label>架构</label>
+            <select className="select" value={arch} onChange={(e) => setArch(e.target.value)}>
+              <option value="amd64">amd64</option>
+              <option value="arm64">arm64</option>
+              <option value="386">386</option>
+            </select>
+          </div>
+        </div>
+        <div className="field" style={{ marginTop: 12 }}>
+          <label>更新说明（可选，设备端托盘与版本条可见）</label>
+          <textarea className="textarea" rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="新增屏幕预览；修复……" />
+        </div>
+
+        {progress !== null && (
+          <div className="progress" style={{ marginBottom: 12 }} title={`上传 ${progress}%`}>
+            <i style={{ width: `${progress}%` }} />
+          </div>
+        )}
+        {error && <div className="alert alert-err" style={{ marginBottom: 12 }}>{error}</div>}
+
+        <button className="btn btn-primary btn-block" onClick={submit} disabled={!file || progress !== null}>
+          <IconKey size={15} /> {progress !== null ? `签名发布中 ${progress}%` : '签名并发布'}
+        </button>
+      </div>
     </div>
   )
 }
@@ -2296,7 +2788,7 @@ function DeviceSettingsModal({
 
         <div className={`card ${policy.full_control ? 'dimmed' : ''}`} style={{ padding: '6px 14px' }}>
           <label className="toggle">
-            <span>自动放行只读操作（read / list / grep / glob）</span>
+            <span>自动放行只读操作（read / list / grep / glob / 截屏）</span>
             <input type="checkbox" checked={policy.auto_approve_read} onChange={(e) => setPolicy({ ...policy, auto_approve_read: e.target.checked })} />
           </label>
           <label className="toggle">

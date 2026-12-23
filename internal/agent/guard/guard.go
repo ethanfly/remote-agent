@@ -384,6 +384,9 @@ func ClassifyRisk(tool string, args json.RawMessage) (proto.RiskLevel, string) {
 		}
 		return proto.RiskMedium, "executes shell command"
 
+	case proto.ToolScreenCapture:
+		return proto.RiskMedium, "captures the device screen contents"
+
 	default:
 		return proto.RiskCritical, "unknown tool"
 	}
@@ -408,6 +411,9 @@ func NeedsApproval(tool string, risk proto.RiskLevel, policy proto.DevicePolicy)
 		return !policy.AutoApproveWrite, false
 	case proto.ToolShellExec:
 		return !policy.AutoApproveShell, false
+	case proto.ToolScreenCapture:
+		// Privacy-sensitive but read-only: governed by the read-only auto-approve switch.
+		return !policy.AutoApproveRead, false
 	default:
 		return true, policy.RequireLocalHighRisk
 	}

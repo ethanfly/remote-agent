@@ -36,6 +36,15 @@ type Hooks struct {
 	OnApprovalNotify   func(a proto.ApprovalNotifyPayload)
 	OnApprovalResolved func(a proto.ApprovalResolvedPayload)
 	OnRevoked          func(reason string)
+	// OnRegistered fires after the server accepts the register frame so the
+	// daemon can pin the server-provided update public key when it has none.
+	OnRegistered func(reg proto.RegisteredPayload)
+	// OnUpdateNotify fires when the server pushes a signed release; the daemon
+	// should fetch /api/v1/agent/latest and self-update immediately.
+	OnUpdateNotify func(u proto.UpdateNotifyPayload)
+	// OnScreenCapture lets the local desktop surface that someone is viewing
+	// this screen (privacy transparency).
+	OnScreenCapture func(call proto.ToolCallPayload)
 	// ConfirmLocal optionally prompts the local desktop user when an unapproved
 	// high-risk tool call arrives directly (defense-in-depth).
 	ConfirmLocal func(call proto.ToolCallPayload, risk proto.RiskLevel, reason string) bool
@@ -224,7 +233,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		Arch:            runtime.GOARCH,
 		Shell:           c.exec.Shell().Name,
 		AllowedRoots:    c.guard.Roots(),
-		Capabilities:    proto.AllTools(),
+		Capabilities:    c.exec.Capabilities(),
 		Paused:          c.paused.Load(),
 	})
 	if err != nil {
@@ -234,7 +243,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		return fmt.Errorf("send register: %w", err)
 	}
 
-	c.logger.Info("connected to control plane", "url", wsURL, "shell", c.exec.Shell().Name)
+	c.logger.Info("connected to control plane", "url", wsURL, "shell", c.exec.Shell().Name, "capabilities", c.exec.Capabilities())
 	if c.hooks.OnStatusChange != nil {
 		c.hooks.OnStatusChange("online", c.paused.Load())
 	}
@@ -328,6 +337,19 @@ func (c *Client) handleFrame(ctx context.Context, f proto.Frame) {
 				c.guard.SetRoots(reg.AllowedRoots)
 			}
 			c.logger.Info("registered device", "device_id", reg.DeviceID, "server", reg.ServerVersion)
+			if c.hooks.OnRegistered != nil {
+				c.hooks.OnRegistered(reg)
+			}
+		}
+
+	case proto.FrameUpdateNotify:
+		var u proto.UpdateNotifyPayload
+		if err := json.Unmarshal(f.Payload, &u); err != nil {
+			return
+		}
+		c.logger.Info("server pushed agent update", "version", u.Version, "by", u.By)
+		if c.hooks.OnUpdateNotify != nil {
+			go c.hooks.OnUpdateNotify(u)
 		}
 
 	case proto.FramePolicyUpdate:
@@ -500,6 +522,10 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 		buf.Push(payload)
 		f, _ := proto.NewFrame(proto.FrameToolChunk, "", call.CallID, seq, payload)
 		_ = c.writeFrame(parentCtx, f)
+	}
+
+	if call.Tool == proto.ToolScreenCapture && c.hooks.OnScreenCapture != nil {
+		c.hooks.OnScreenCapture(call)
 	}
 
 	out, exit, truncated, runErr := c.exec.Run(callCtx, call, onChunk)

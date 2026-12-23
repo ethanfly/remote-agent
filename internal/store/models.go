@@ -44,6 +44,9 @@ type Device struct {
 	CreatedAt    int64              `json:"created_at"`
 	RevokedAt    int64              `json:"revoked_at"`
 	MyRole       proto.DeviceRole   `json:"my_role,omitempty"`
+	// Capabilities is transient: tools advertised by the currently connected
+	// daemon (not persisted). Empty when the device is offline.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 type PairingCode struct {
