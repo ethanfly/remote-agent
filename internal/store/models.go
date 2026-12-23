@@ -77,13 +77,34 @@ type ChatSession struct {
 }
 
 type Message struct {
-	ID         string          `json:"id"`
-	SessionID  string          `json:"session_id"`
-	Role       string          `json:"role"` // "user" | "assistant" | "tool" | "system"
-	Content    string          `json:"content"`
-	ToolCalls  json.RawMessage `json:"tool_calls,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
-	CreatedAt  int64           `json:"created_at"`
+	ID          string          `json:"id"`
+	SessionID   string          `json:"session_id"`
+	Role        string          `json:"role"` // "user" | "assistant" | "tool" | "system"
+	Content     string          `json:"content"`
+	ToolCalls   json.RawMessage `json:"tool_calls,omitempty"`
+	ToolCallID  string          `json:"tool_call_id,omitempty"`
+	Attachments []Attachment    `json:"attachments,omitempty"`
+	CreatedAt   int64           `json:"created_at"`
+}
+
+// Attachment is an uploaded image or file referenced by chat messages.
+type Attachment struct {
+	ID          string `json:"id"`
+	UserID      string `json:"-"`
+	SessionID   string `json:"-"`
+	Kind        string `json:"kind"` // "image" | "file"
+	Name        string `json:"name"`
+	MIME        string `json:"mime"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"-"`
+	StoragePath string `json:"-"`
+	ThumbPath   string `json:"-"`
+	TextPreview string `json:"text_preview,omitempty"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
+	URL         string `json:"url"`
+	ThumbURL    string `json:"thumb_url,omitempty"`
 }
 
 type ToolCallRecord struct {

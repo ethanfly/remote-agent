@@ -155,11 +155,44 @@ func (g *Guard) DefaultRoot() string {
 	return cwd
 }
 
+// ExpandEnv expands Windows %VAR% and Unix $VAR environment variables in a path.
+func ExpandEnv(raw string) string {
+	var b strings.Builder
+	rest := raw
+	for {
+		i := strings.IndexByte(rest, '%')
+		if i < 0 {
+			b.WriteString(rest)
+			break
+		}
+		j := strings.IndexByte(rest[i+1:], '%')
+		if j < 0 {
+			b.WriteString(rest)
+			break
+		}
+		j += i + 1
+		b.WriteString(rest[:i])
+		name := rest[i+1 : j]
+		if name == "" || strings.ContainsAny(name, `\/ `) {
+			b.WriteByte('%')
+			rest = rest[i+1:]
+			continue
+		}
+		if v, ok := os.LookupEnv(name); ok {
+			b.WriteString(v)
+		} else {
+			b.WriteString(rest[i : j+1])
+		}
+		rest = rest[j+1:]
+	}
+	return os.ExpandEnv(b.String())
+}
+
 // ResolvePath verifies target lies inside one of allowed_roots (or any non-reserved
 // drive/folder when "*" is configured) after resolving symlinks/junctions and
 // rejecting Windows device names, ADS streams, and unauthorized UNC paths.
 func (g *Guard) ResolvePath(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
+	raw = ExpandEnv(strings.TrimSpace(raw))
 	if raw == "" {
 		if def := g.DefaultRoot(); def != "" {
 			raw = def
@@ -302,6 +335,7 @@ func isASCIIAlpha(b byte) bool {
 
 // IsSensitivePath reports whether path looks like credentials, keys, or secrets.
 func IsSensitivePath(p string) bool {
+	p = ExpandEnv(p)
 	for _, re := range sensitiveFilePatterns {
 		if re.MatchString(p) {
 			return true
@@ -324,7 +358,7 @@ func ClassifyRisk(tool string, args json.RawMessage) (proto.RiskLevel, string) {
 		}
 		return proto.RiskLow, "read-only workspace operation"
 
-	case proto.ToolFSWrite, proto.ToolFSEdit:
+	case proto.ToolFSWrite, proto.ToolFSEdit, proto.ToolFSWriteBase64:
 		var p struct {
 			Path string `json:"path"`
 		}
@@ -370,7 +404,7 @@ func NeedsApproval(tool string, risk proto.RiskLevel, policy proto.DevicePolicy)
 	switch tool {
 	case proto.ToolFSRead, proto.ToolFSList, proto.ToolSearchGlob, proto.ToolSearchGrep:
 		return !policy.AutoApproveRead, false
-	case proto.ToolFSWrite, proto.ToolFSEdit:
+	case proto.ToolFSWrite, proto.ToolFSEdit, proto.ToolFSWriteBase64:
 		return !policy.AutoApproveWrite, false
 	case proto.ToolShellExec:
 		return !policy.AutoApproveShell, false

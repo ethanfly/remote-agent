@@ -38,9 +38,9 @@ export function AgentExtensionsView({
   const isAdmin = user.role === 'admin'
 
   return (
-    <div style={{ maxWidth: 980, margin: '0 auto' }}>
-      <div style={{ marginBottom: 14 }}>
-        <h2 style={{ margin: 0, fontSize: 19, display: 'flex', alignItems: 'center', gap: 8 }}>
+    <div className="page-container">
+      <div className="page-head">
+        <h2 className="page-title">
           <IconPlug size={20} /> 服务端 Agent 扩展
         </h2>
         <div className="muted" style={{ marginTop: 4 }}>
@@ -173,7 +173,7 @@ function SkillsPanel({
             {sk.description && <div className="muted" style={{ marginBottom: 6 }}>{sk.description}</div>}
             <div
               className="code-block"
-              style={{ maxHeight: 110, fontSize: 11.5, color: '#cbd5e1', marginTop: 4 }}
+              style={{ maxHeight: 110, fontSize: 11.5, color: 'var(--text-soft)', marginTop: 4 }}
             >
               {sk.content || '（空内容）'}
             </div>
@@ -804,7 +804,7 @@ function MemoryPanel({
           </div>
         </div>
 
-        <div className="card" style={{ padding: '4px 12px', marginBottom: 12, background: 'rgba(9, 16, 31, 0.7)' }}>
+        <div className="card" style={{ padding: '4px 14px', marginBottom: 12, background: 'var(--input-bg)' }}>
           <label className="toggle">
             <span>启用 OpenViking 记忆系统</span>
             <input type="checkbox" disabled={!isAdmin} checked={cfg.enabled} onChange={(e) => setCfg({ ...cfg, enabled: e.target.checked })} />

@@ -1,0 +1,263 @@
+package api_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"image"
+	"image/png"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ethanfly/remote-agent/internal/server/agent"
+	"github.com/ethanfly/remote-agent/internal/server/api"
+	srvcfg "github.com/ethanfly/remote-agent/internal/server/config"
+	"github.com/ethanfly/remote-agent/internal/server/hub"
+	"github.com/ethanfly/remote-agent/internal/server/sse"
+	"github.com/ethanfly/remote-agent/internal/store"
+)
+
+func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var mu sync.Mutex
+	var llmSawImageURL, llmSawFileText bool
+
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		for _, m := range body.Messages {
+			var s string
+			if err := json.Unmarshal(m.Content, &s); err == nil {
+				if containsAll(s, "你好文件内容-HelloAttachment") {
+					llmSawFileText = true
+				}
+				continue
+			}
+			var parts []map[string]any
+			if err := json.Unmarshal(m.Content, &parts); err == nil {
+				for _, p := range parts {
+					if p["type"] == "image_url" {
+						iu, _ := p["image_url"].(map[string]any)
+						u, _ := iu["url"].(string)
+						if len(u) > 30 && u[:22] == "data:image/jpeg;base64" {
+							llmSawImageURL = true
+						}
+					}
+					if txt, ok := p["text"].(string); ok && containsAll(txt, "你好文件内容-HelloAttachment") {
+						llmSawFileText = true
+					}
+				}
+			}
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": "已收到图片与文件。"}},
+			},
+		})
+	}))
+	defer mockLLM.Close()
+
+	st, err := store.Open(ctx, "sqlite://:memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &srvcfg.Config{
+		ListenAddr:        "127.0.0.1:0",
+		DatabaseURL:       "sqlite://:memory:",
+		SecretKey:         "test-secret-key-at-least-32-bytes-long-0123456789",
+		AllowRegistration: true,
+		SessionTTL:        time.Hour,
+		PairingTTLSec:     300,
+		UploadDir:         t.TempDir(),
+		AgentUpdateDir:    t.TempDir(),
+	}
+	broker := sse.NewBroker()
+	h := hub.New(st, "test-1.3", nil)
+	coord := agent.NewCoordinator(cfg, st, h, broker)
+	srv := api.New(cfg, st, h, broker, coord, "test-1.3", nil, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	hc := ts.Client()
+
+	code, body := doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/auth/register", "", map[string]string{
+		"username": "admin", "display_name": "Admin", "password": "password123",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("register: %d %s", code, body)
+	}
+	var reg struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(body, &reg)
+	tok := reg.Token
+
+	code, _ = doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/auth/register", tok, map[string]string{
+		"username": "bob", "display_name": "Bob", "password": "password123",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("register bob: %d", code)
+	}
+	code, body = doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/auth/login", "", map[string]string{
+		"username": "bob", "password": "password123",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("login bob: %d %s", code, body)
+	}
+	var bobLogin struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(body, &bobLogin)
+	bobTok := bobLogin.Token
+
+	// Create model profile.
+	code, body = doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/models", tok, map[string]any{
+		"name": "mock-vision", "provider": "openai", "base_url": mockLLM.URL, "model": "vision-1", "is_default": true,
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create model: %d %s", code, body)
+	}
+
+	// Build a 1000x600 PNG in memory and upload via multipart.
+	img := image.NewRGBA(image.Rect(0, 0, 1000, 600))
+	for y := 0; y < 600; y++ {
+		for x := 0; x < 1000; x++ {
+			img.Set(x, y, image.White)
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	var mBody bytes.Buffer
+	mw := multipart.NewWriter(&mBody)
+	fw, err := mw.CreateFormFile("file", "截图测试.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write(pngBuf.Bytes())
+	_ = mw.Close()
+	upReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/attachments", &mBody)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upReq.Header.Set("Authorization", "Bearer "+tok)
+	upResp, err := hc.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upData, _ := io.ReadAll(upResp.Body)
+	_ = upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload image failed: %d %s", upResp.StatusCode, string(upData))
+	}
+	var imgAtt store.Attachment
+	_ = json.Unmarshal(upData, &imgAtt)
+	if imgAtt.Kind != "image" || imgAtt.Width != 1000 || imgAtt.Height != 600 || imgAtt.ThumbURL == "" {
+		t.Fatalf("unexpected image attachment metadata: %+v", imgAtt)
+	}
+
+	// Bob (different user, not granted) cannot fetch Alice's attachment.
+	bobReq, _ := http.NewRequest(http.MethodGet, ts.URL+imgAtt.URL, nil)
+	bobReq.Header.Set("Authorization", "Bearer "+bobTok)
+	bobResp, err := hc.Do(bobReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bobResp.Body.Close()
+	if bobResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected bob 403 on alice attachment, got %d", bobResp.StatusCode)
+	}
+
+	// Upload text file via JSON base64.
+	textContent := "你好文件内容-HelloAttachment\n第二行内容"
+	code, body = doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/attachments", tok, map[string]any{
+		"name": "需求说明.md", "mime": "text/markdown",
+		"data_base64": base64.StdEncoding.EncodeToString([]byte(textContent)),
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("upload text file: %d %s", code, body)
+	}
+	var txtAtt store.Attachment
+	_ = json.Unmarshal(body, &txtAtt)
+	if txtAtt.Kind != "file" || !containsAll(txtAtt.TextPreview, "HelloAttachment") {
+		t.Fatalf("unexpected text attachment: %+v", txtAtt)
+	}
+
+	// Pair device & create session.
+	code, body = doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/devices/pair-code", tok, map[string]any{
+		"device_name": "PC", "allowed_roots": []string{"*"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("pair code: %d %s", code, body)
+	}
+	var pc struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(body, &pc)
+	code, body = doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/devices/pair", "", map[string]any{
+		"code": pc.Code, "name": "PC", "os": "windows", "arch": "amd64", "shell": "powershell", "allowed_roots": []string{"*"},
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("pair: %d %s", code, body)
+	}
+	var pr struct {
+		DeviceID string `json:"device_id"`
+	}
+	_ = json.Unmarshal(body, &pr)
+
+	code, body = doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/sessions", tok, map[string]any{
+		"device_id": pr.DeviceID, "title": "附件会话",
+	})
+	if code != http.StatusCreated {
+		t.Fatalf("create session: %d %s", code, body)
+	}
+	var cs store.ChatSession
+	_ = json.Unmarshal(body, &cs)
+
+	code, body = doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/sessions/"+cs.ID+"/messages", tok, map[string]any{
+		"content": "请看图和文件", "attachment_ids": []string{imgAtt.ID, txtAtt.ID},
+	})
+	if code != http.StatusAccepted {
+		t.Fatalf("post message with attachments: %d %s", code, body)
+	}
+
+	// Poll session until assistant reply arrives.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, detail := doJSON(t, hc, http.MethodGet, ts.URL+"/api/v1/sessions/"+cs.ID, tok, nil)
+		if containsAll(string(detail), "已收到图片与文件。") {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	_, detail := doJSON(t, hc, http.MethodGet, ts.URL+"/api/v1/sessions/"+cs.ID, tok, nil)
+	if !containsAll(string(detail), imgAtt.URL) || !containsAll(string(detail), "需求说明.md") {
+		t.Fatalf("session detail missing attachment URLs/metadata: %s", detail)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !llmSawImageURL || !llmSawFileText {
+		t.Fatalf("LLM did not receive multimodal content: sawImage=%v sawFileText=%v", llmSawImageURL, llmSawFileText)
+	}
+}
+
+func containsAll(s, sub string) bool {
+	return bytes.Contains([]byte(s), []byte(sub))
+}

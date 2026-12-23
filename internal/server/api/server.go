@@ -175,6 +175,8 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Post("/sessions", s.handleCreateSession)
 			pr.Get("/sessions/{id}", s.handleGetSession)
 			pr.Delete("/sessions/{id}", s.handleDeleteSession)
+			pr.Post("/attachments", s.handleUploadAttachment)
+			pr.Get("/attachments/{id}", s.handleDownloadAttachment)
 			pr.Post("/sessions/{id}/messages", s.handlePostMessage)
 			pr.Post("/sessions/{id}/tool-run", s.handleToolRun)
 			pr.Post("/sessions/{id}/calls/{callID}/cancel", s.handleCancelCall)
@@ -200,8 +202,10 @@ func (s *Server) buildRouter() chi.Router {
 				clean = "index.html"
 			}
 			if _, err := fs.Stat(s.spaFS, clean); err == nil {
-				if strings.HasSuffix(clean, "sw.js") {
+				if strings.HasSuffix(clean, "sw.js") || strings.HasSuffix(clean, "index.html") || strings.HasSuffix(clean, "manifest.webmanifest") {
 					w.Header().Set("Cache-Control", "no-cache")
+				} else if strings.HasPrefix(clean, "assets/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 				}
 				fileServer.ServeHTTP(w, req)
 				return
@@ -211,6 +215,7 @@ func (s *Server) buildRouter() chi.Router {
 				writeError(w, http.StatusNotFound, "frontend not built")
 				return
 			}
+			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(indexBytes)
@@ -324,18 +329,18 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 	memCfg, _ := s.store.GetMemoryConfig(r.Context())
 	memEnabled := memCfg != nil && memCfg.Enabled && memCfg.BaseURL != ""
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":              s.version,
-		"protocol_version":     proto.ProtocolVersion,
-		"llm_configured":       llmConfigured,
-		"llm_model":            llmModel,
-		"allow_registration":   s.cfg.AllowRegistration || cnt == 0,
-		"needs_bootstrap":      cnt == 0,
-		"update_pubkey":        s.cfg.AgentUpdatePubKey,
-		"db_dialect":           s.store.Dialect(),
-		"installer_available":  exeErr == nil,
-		"skills_count":         len(skills),
-		"mcp_count":            len(mcpSrvs),
-		"memory_enabled":       memEnabled,
+		"version":             s.version,
+		"protocol_version":    proto.ProtocolVersion,
+		"llm_configured":      llmConfigured,
+		"llm_model":           llmModel,
+		"allow_registration":  s.cfg.AllowRegistration || cnt == 0,
+		"needs_bootstrap":     cnt == 0,
+		"update_pubkey":       s.cfg.AgentUpdatePubKey,
+		"db_dialect":          s.store.Dialect(),
+		"installer_available": exeErr == nil,
+		"skills_count":        len(skills),
+		"mcp_count":           len(mcpSrvs),
+		"memory_enabled":      memEnabled,
 	})
 }
 
@@ -1094,19 +1099,65 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Content string `json:"content"`
-		ModelID string `json:"model_id"`
+		Content       string   `json:"content"`
+		ModelID       string   `json:"model_id"`
+		AttachmentIDs []string `json:"attachment_ids"`
 	}
-	if !decodeJSON(w, r, &req) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024*1024)
+	defer r.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
 	content := strings.TrimSpace(req.Content)
-	if content == "" {
-		writeError(w, http.StatusBadRequest, "content cannot be empty")
+	if len(req.AttachmentIDs) > maxMessageFiles {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("一次最多发送 %d 个附件", maxMessageFiles))
+		return
+	}
+	if content == "" && len(req.AttachmentIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "content or attachments cannot be empty")
 		return
 	}
 	user := currentUser(r)
-	go s.coord.RunAgentTurn(context.Background(), user, d, cs, content, req.ModelID)
+	var atts []store.Attachment
+	if len(req.AttachmentIDs) > 0 {
+		found, err := s.store.GetAttachmentsByIDs(r.Context(), req.AttachmentIDs)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		byID := make(map[string]store.Attachment, len(found))
+		for _, a := range found {
+			byID[a.ID] = a
+		}
+		// Preserve the exact order sent by the client.
+		for _, id := range req.AttachmentIDs {
+			a, ok := byID[strings.TrimSpace(id)]
+			if !ok {
+				writeError(w, http.StatusBadRequest, "存在无效的附件 ID")
+				return
+			}
+			if a.UserID != user.ID {
+				writeError(w, http.StatusForbidden, "只能发送自己上传的附件")
+				return
+			}
+			atts = append(atts, a)
+		}
+	}
+
+	// Pre-extract text on the server in-memory for this turn's LLM context (keep DB UI preview short).
+	for i := range atts {
+		if atts[i].Kind == "file" {
+			if raw, err := os.ReadFile(atts[i].StoragePath); err == nil {
+				if isLikelyText(atts[i].Name, atts[i].MIME, raw) {
+					atts[i].TextPreview = buildTextPreview(raw, 120*1024)
+				}
+			}
+		}
+	}
+	_ = s.store.BindAttachmentsToMessage(r.Context(), user.ID, req.AttachmentIDs, cs.ID)
+
+	go s.coord.RunAgentTurnWithAttachments(context.Background(), user, d, cs, content, req.ModelID, atts)
 	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
 }
 

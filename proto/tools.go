@@ -2,19 +2,21 @@ package proto
 
 // Supported local execution tools.
 const (
-	ToolFSRead     = "fs.read"
-	ToolFSWrite    = "fs.write"
-	ToolFSEdit     = "fs.edit"
-	ToolFSList     = "fs.list"
-	ToolSearchGlob = "search.glob"
-	ToolSearchGrep = "search.grep"
-	ToolShellExec  = "shell.exec"
+	ToolFSRead        = "fs.read"
+	ToolFSWrite       = "fs.write"
+	ToolFSWriteBase64 = "fs.write_base64"
+	ToolFSEdit        = "fs.edit"
+	ToolFSList        = "fs.list"
+	ToolSearchGlob    = "search.glob"
+	ToolSearchGrep    = "search.grep"
+	ToolShellExec     = "shell.exec"
 )
 
 func AllTools() []string {
 	return []string{
 		ToolFSRead,
 		ToolFSWrite,
+		ToolFSWriteBase64,
 		ToolFSEdit,
 		ToolFSList,
 		ToolSearchGlob,
@@ -59,6 +61,13 @@ type FSWriteResult struct {
 	BytesWritten int    `json:"bytes_written"`
 	Created      bool   `json:"created"`
 	Diff         string `json:"diff,omitempty"`
+}
+
+// FSWriteBase64Args writes arbitrary (including binary) bytes decoded from base64.
+type FSWriteBase64Args struct {
+	Path          string `json:"path"`
+	ContentBase64 string `json:"content_base64"`
+	Overwrite     bool   `json:"overwrite"`
 }
 
 // FSEditArgs performs exact text replacement while preserving line endings.

@@ -2,29 +2,50 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import {
   IconAlert,
+  IconArrowUp,
   IconBrain,
+  IconChat,
   IconCheck,
   IconChevron,
   IconCopy,
   IconCpu,
   IconDownload,
+  IconFile,
+  IconGrid,
+  IconImage,
   IconList,
+  IconLogout,
+  IconMenu,
   IconMonitor,
+  IconMoon,
+  IconPaperclip,
   IconPlug,
   IconPlus,
+  IconRefresh,
+  IconSearch,
   IconSend,
   IconSettings,
   IconShield,
   IconSparkles,
   IconStop,
+  IconSun,
   IconTerminal,
+  IconTrash,
   IconX,
 } from './Icons'
 import { AgentExtensionsView } from './AgentExtensionsView'
+import {
+  AttachmentGallery,
+  AttachmentTray,
+  ImageLightbox,
+  formatBytes,
+  type PendingAttachment,
+} from './Attachments'
 import { Markdown } from './Markdown'
 import { ModelsView } from './ModelsView'
 import type {
   Approval,
+  Attachment,
   ChatSession,
   Device,
   DeviceGrant,
@@ -39,8 +60,11 @@ import type {
 } from './types'
 
 type Tab = 'console' | 'devices' | 'models' | 'agent' | 'approvals' | 'audit' | 'settings'
+type Theme = 'dark' | 'light'
 
 const formatTime = (ms: number) => (ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '—')
+const formatClock = (ms: number) =>
+  ms ? new Date(ms).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' }) : ''
 
 const riskLabel: Record<string, string> = {
   low: '低风险',
@@ -60,9 +84,15 @@ const statusLabel: Record<string, string> = {
   timeout: '超时',
 }
 
+const B64_RUN_RE = /[A-Za-z0-9+/]{400,}={0,2}/g
+
+function redactLongBase64(s: string): string {
+  return s.replace(B64_RUN_RE, (m) => `<base64 数据已折叠，共 ${m.length} 字符>`)
+}
+
 function formatRoots(roots?: string[]) {
   if (!roots || roots.length === 0 || (roots.length === 1 && roots[0] === '*')) {
-    return '全部文件夹 / 盘符 (*)'
+    return '全部盘符与目录 (*)'
   }
   return roots.join(', ')
 }
@@ -70,11 +100,12 @@ function formatRoots(roots?: string[]) {
 function formatToolSummary(tool: string, args: Record<string, unknown> | undefined): string {
   if (!args || typeof args !== 'object') return ''
   if (tool === 'shell.exec') {
-    const cmd = typeof args.command === 'string' ? args.command.replace(/\s+/g, ' ').trim() : ''
+    const raw = typeof args.command === 'string' ? args.command : ''
+    const cmd = redactLongBase64(raw).replace(/\s+/g, ' ').trim()
     const cwd = typeof args.cwd === 'string' && args.cwd ? `  @ ${args.cwd}` : ''
     return cmd ? `$ ${cmd}${cwd}` : ''
   }
-  if (tool === 'fs.read' || tool === 'fs.write' || tool === 'fs.edit' || tool === 'fs.list') {
+  if (tool === 'fs.read' || tool === 'fs.write' || tool === 'fs.write_base64' || tool === 'fs.edit' || tool === 'fs.list') {
     const p = typeof args.path === 'string' ? args.path : ''
     const extra =
       tool === 'fs.read' && (args.offset || args.limit)
@@ -87,7 +118,11 @@ function formatToolSummary(tool: string, args: Record<string, unknown> | undefin
     const p = typeof args.path === 'string' && args.path ? `  in ${args.path}` : ''
     return `${pat}${p}`
   }
-  const entries = Object.entries(args)
+  const cleanArgs: Record<string, unknown> = { ...args }
+  if (typeof cleanArgs.content_base64 === 'string') {
+    cleanArgs.content_base64 = `<base64 · ${cleanArgs.content_base64.length} 字符>`
+  }
+  const entries = Object.entries(cleanArgs)
   if (entries.length === 0) return '(无参数)'
   return entries
     .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
@@ -99,14 +134,18 @@ function formatToolArgsDetail(tool: string, args: Record<string, unknown> | unde
   if (!args || typeof args !== 'object') return ''
   if (tool === 'shell.exec' && typeof args.command === 'string') {
     const header = typeof args.cwd === 'string' && args.cwd ? `# cwd: ${args.cwd}\n` : ''
-    return `${header}${args.command}`
+    return redactLongBase64(`${header}${args.command}`)
   }
-  return JSON.stringify(args, null, 2)
+  const cleanArgs: Record<string, unknown> = { ...args }
+  if (typeof cleanArgs.content_base64 === 'string') {
+    cleanArgs.content_base64 = `<base64 已省略，共 ${cleanArgs.content_base64.length} 字符>`
+  }
+  return redactLongBase64(JSON.stringify(cleanArgs, null, 2))
 }
 
 function renderOutputPretty(tool: string, text: string) {
   if (!text) return null
-  if (tool === 'fs.write' || tool === 'fs.edit') {
+  if (tool === 'fs.write' || tool === 'fs.edit' || tool === 'fs.write_base64') {
     try {
       const obj = JSON.parse(text) as { diff?: string }
       if (obj.diff) {
@@ -148,7 +187,25 @@ function renderOutputPretty(tool: string, text: string) {
       // live raw chunk stream
     }
   }
-  return <pre className="code-block">{text}</pre>
+  return <pre className="code-block">{redactLongBase64(text)}</pre>
+}
+
+function toolIconFor(name: string) {
+  if (name.startsWith('shell')) return <IconTerminal size={15} />
+  if (name.startsWith('search')) return <IconSearch size={15} />
+  if (name.startsWith('mcp')) return <IconPlug size={15} />
+  if (name.startsWith('fs.')) return <IconFile size={15} />
+  return <IconGrid size={15} />
+}
+
+function readInitialTheme(): Theme {
+  try {
+    const saved = localStorage.getItem('ra_theme')
+    if (saved === 'light' || saved === 'dark') return saved
+  } catch {
+    // ignore
+  }
+  return 'dark'
 }
 
 export default function App() {
@@ -156,6 +213,9 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null)
   const [booting, setBooting] = useState(true)
   const [tab, setTab] = useState<Tab>('console')
+  const [theme, setTheme] = useState<Theme>(readInitialTheme)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
 
   const [devices, setDevices] = useState<Device[]>([])
   const [models, setModels] = useState<ModelProfile[]>([])
@@ -171,9 +231,22 @@ export default function App() {
   const [audit, setAudit] = useState<ToolCallRecord[]>([])
   const [toast, setToast] = useState<{ kind: 'ok' | 'err' | 'info'; text: string } | null>(null)
 
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    const metaEl = document.querySelector('meta[name="theme-color"]')
+    if (metaEl) metaEl.setAttribute('content', theme === 'dark' ? '#080b12' : '#f4f6fb')
+    try {
+      localStorage.setItem('ra_theme', theme)
+    } catch {
+      // ignore
+    }
+  }, [theme])
+
+  const toggleTheme = useCallback(() => setTheme((t) => (t === 'dark' ? 'light' : 'dark')), [])
+
   const flash = useCallback((text: string, kind: 'ok' | 'err' | 'info' = 'ok') => {
     setToast({ text, kind })
-    window.setTimeout(() => setToast((cur) => (cur?.text === text ? null : cur)), 3200)
+    window.setTimeout(() => setToast((cur) => (cur?.text === text ? null : cur)), 3400)
   }, [])
 
   const refreshDevices = useCallback(async () => {
@@ -206,6 +279,32 @@ export default function App() {
     setActiveSessionId((cur) => (cur && list.some((s) => s.id === cur) ? cur : list[0]?.id || ''))
   }, [])
 
+  const handleSwitchDevice = useCallback((id: string) => {
+    setActiveDeviceId(id)
+    setActiveSessionId('')
+    setMessages([])
+    setCalls([])
+    setSessions([])
+  }, [])
+
+  const handleDeleteSession = useCallback(
+    async (sid: string) => {
+      try {
+        await api.deleteSession(sid)
+        if (activeSessionId === sid) {
+          setActiveSessionId('')
+          setMessages([])
+          setCalls([])
+        }
+        await refreshSessions(activeDeviceId)
+        flash('会话已删除', 'info')
+      } catch (err) {
+        flash((err as Error).message, 'err')
+      }
+    },
+    [activeSessionId, activeDeviceId, refreshSessions, flash]
+  )
+
   const loadSessionDetail = useCallback(async (sid: string) => {
     if (!sid) {
       setMessages([])
@@ -213,8 +312,23 @@ export default function App() {
       return
     }
     const detail = await api.getSession(sid)
-    setMessages(detail.messages)
+    setMessages((prev) => {
+      const pendingOpt = prev.filter(
+        (m) => m.id.startsWith('opt-') && !detail.messages.some((dm) => dm.role === 'user' && dm.content === m.content)
+      )
+      return pendingOpt.length ? [...detail.messages, ...pendingOpt] : detail.messages
+    })
     setCalls(detail.tool_calls)
+  }, [])
+
+  const autoCreatedSessionRef = useRef<string>('')
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const id = (e as CustomEvent<string>).detail
+      if (id) autoCreatedSessionRef.current = id
+    }
+    window.addEventListener('ra:auto-session', handler)
+    return () => window.removeEventListener('ra:auto-session', handler)
   }, [])
 
   useEffect(() => {
@@ -261,15 +375,24 @@ export default function App() {
   }, [user, refreshDevices, refreshModels, refreshApprovals])
 
   useEffect(() => {
-    if (!user || !activeDeviceId) return
+    if (!user || !activeDeviceId) {
+      setSessions([])
+      setActiveSessionId('')
+      return
+    }
     refreshSessions(activeDeviceId).catch(() => {})
   }, [user, activeDeviceId, refreshSessions])
 
   useEffect(() => {
     if (!user || !activeSessionId) return
-    setAgentBusy({ active: false, label: '' })
-    setMemoryHint('')
-    loadSessionDetail(activeSessionId).catch(() => {})
+    const isAutoCreated = autoCreatedSessionRef.current === activeSessionId
+    if (isAutoCreated) {
+      autoCreatedSessionRef.current = ''
+    } else {
+      setAgentBusy({ active: false, label: '' })
+      setMemoryHint('')
+      loadSessionDetail(activeSessionId).catch(() => {})
+    }
     const es = new EventSource(`/api/v1/sessions/${activeSessionId}/events`, { withCredentials: true })
     es.addEventListener('agent_start', (e) => {
       const d = JSON.parse((e as MessageEvent).data) as { model_name?: string; model?: string }
@@ -282,10 +405,25 @@ export default function App() {
     })
     es.addEventListener('agent_done', () => {
       setAgentBusy({ active: false, label: '' })
+      refreshSessions(activeDeviceId).catch(() => {})
+    })
+    es.addEventListener('session_updated', () => {
+      refreshSessions(activeDeviceId).catch(() => {})
     })
     es.addEventListener('message', (e) => {
       const msg = JSON.parse((e as MessageEvent).data) as Message
-      setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]))
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === msg.id)) return prev
+        if (msg.role === 'user') {
+          const optIdx = prev.findIndex((m) => m.id.startsWith('opt-') && m.content === msg.content)
+          if (optIdx >= 0) {
+            const next = prev.slice()
+            next[optIdx] = msg
+            return next
+          }
+        }
+        return [...prev, msg]
+      })
     })
     es.addEventListener('tool_created', (e) => {
       const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
@@ -306,7 +444,7 @@ export default function App() {
       setCalls((prev) => prev.map((c) => (c.id === tc.id ? tc : c)))
     })
     return () => es.close()
-  }, [user, activeSessionId, loadSessionDetail])
+  }, [user, activeSessionId, activeDeviceId, loadSessionDetail, refreshSessions])
 
   const pendingApprovals = useMemo(() => approvals.filter((a) => a.state === 'pending'), [approvals])
   const activeDevice = useMemo(() => devices.find((d) => d.id === activeDeviceId) || null, [devices, activeDeviceId])
@@ -321,10 +459,19 @@ export default function App() {
     }
   }
 
+  const navigate = (nextTab: Tab) => {
+    setTab(nextTab)
+    setDrawerOpen(false)
+    setMobileMoreOpen(false)
+  }
+
   if (booting) {
     return (
       <div className="auth-wrap">
-        <div className="muted">加载中...</div>
+        <div className="thinking">
+          <span className="dots"><i /><i /><i /></span>
+          <span>正在加载 Remote Agent...</span>
+        </div>
       </div>
     )
   }
@@ -333,6 +480,8 @@ export default function App() {
     return (
       <AuthView
         meta={meta}
+        theme={theme}
+        onToggleTheme={toggleTheme}
         onAuthed={(u) => {
           setUser(u)
           api.meta().then(setMeta).catch(() => {})
@@ -341,68 +490,134 @@ export default function App() {
     )
   }
 
-  const navItems: Array<{ key: Tab; label: string; icon: React.ReactNode; badge?: number }> = [
-    { key: 'console', label: '对话', icon: <IconTerminal size={18} /> },
-    { key: 'devices', label: '设备', icon: <IconMonitor size={18} /> },
-    { key: 'models', label: '模型', icon: <IconCpu size={18} /> },
-    { key: 'agent', label: '扩展', icon: <IconPlug size={18} /> },
-    { key: 'approvals', label: '审批', icon: <IconShield size={18} />, badge: pendingApprovals.length },
-    { key: 'audit', label: '审计', icon: <IconList size={18} /> },
-    { key: 'settings', label: '设置', icon: <IconSettings size={18} /> },
+  const sideItems: Array<{ key: Tab; label: string; icon: React.ReactNode; badge?: number }> = [
+    { key: 'console', label: 'AI 对话', icon: <IconChat size={17} /> },
+    { key: 'devices', label: '设备管理', icon: <IconMonitor size={17} /> },
+    { key: 'models', label: '模型中心', icon: <IconCpu size={17} /> },
+    { key: 'agent', label: 'Agent 扩展', icon: <IconPlug size={17} /> },
+    { key: 'approvals', label: '审批中心', icon: <IconShield size={17} />, badge: pendingApprovals.length },
+    { key: 'audit', label: '操作审计', icon: <IconList size={17} /> },
+    { key: 'settings', label: '系统设置', icon: <IconSettings size={17} /> },
   ]
+
+  const mobileNav: Array<{ key: Tab | 'more'; label: string; icon: React.ReactNode; badge?: number }> = [
+    { key: 'console', label: '对话', icon: <IconChat size={20} /> },
+    { key: 'devices', label: '设备', icon: <IconMonitor size={20} /> },
+    { key: 'approvals', label: '审批', icon: <IconShield size={20} />, badge: pendingApprovals.length },
+    { key: 'audit', label: '审计', icon: <IconList size={20} /> },
+    { key: 'more', label: '更多', icon: <IconGrid size={20} /> },
+  ]
+
+  const isMoreTab = tab === 'models' || tab === 'agent' || tab === 'settings'
+
+  const renderSidebarContent = () => (
+    <>
+      <div className="side-brand">
+        <div className="side-logo"><IconTerminal size={19} /></div>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="side-title">Remote Agent</div>
+          <div className="side-subtitle">云端指挥 · 终端执行</div>
+        </div>
+        <button type="button" className="icon-btn mobile-only" onClick={() => setDrawerOpen(false)} title="关闭">
+          <IconX size={17} />
+        </button>
+      </div>
+
+      <div className="side-section-label">工作台</div>
+      {sideItems.map((n) => (
+        <button key={n.key} className={`side-item ${tab === n.key ? 'active' : ''}`} onClick={() => navigate(n.key)}>
+          <span className="side-item-l">{n.icon}{n.label}</span>
+          {n.badge ? <span className="side-pill">{n.badge}</span> : null}
+        </button>
+      ))}
+
+      <div style={{ flex: 1 }} />
+
+      {meta && (
+        <div style={{ padding: '8px 10px 10px' }}>
+          <div className="muted" style={{ fontSize: 11, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span className={`dot ${meta.memory_enabled ? 'dot-online' : 'dot-offline'}`} style={{ width: 6, height: 6 }} />
+            <span>记忆 {meta.memory_enabled ? '已连接' : '未开启'}</span>
+            <span style={{ opacity: 0.4 }}>·</span>
+            <span>技能 {meta.skills_count ?? 0}</span>
+            <span style={{ opacity: 0.4 }}>·</span>
+            <span>MCP {meta.mcp_count ?? 0}</span>
+          </div>
+        </div>
+      )}
+
+      <div className="side-user">
+        <div className="user-avatar">{(user.display_name || user.username).slice(0, 1).toUpperCase()}</div>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontSize: 13, fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {user.display_name || user.username}
+          </div>
+          <div className="muted" style={{ fontSize: 11 }}>
+            {user.role === 'admin' ? '管理员' : '成员'} · v{meta?.version || '—'}
+          </div>
+        </div>
+        <button type="button" className="icon-btn" onClick={toggleTheme} title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}>
+          {theme === 'dark' ? <IconSun size={16} /> : <IconMoon size={16} />}
+        </button>
+      </div>
+    </>
+  )
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand" style={{ marginBottom: 16, padding: '2px 6px' }}>
-          <img src="/icon.svg" alt="" width={28} height={28} />
-          <span>Remote Agent</span>
-        </div>
-        {navItems.map((n) => (
-          <button key={n.key} className={`side-item ${tab === n.key ? 'active' : ''}`} onClick={() => setTab(n.key)}>
-            <span className="side-item-l">{n.icon}{n.label}</span>
-            {n.badge ? <span className="side-pill">{n.badge}</span> : null}
-          </button>
-        ))}
-        <div style={{ flex: 1 }} />
-        <div className="card" style={{ marginBottom: 0, padding: 11 }}>
-          <div style={{ fontSize: 13, fontWeight: 600 }}>{user.display_name}</div>
-          <div className="muted">@{user.username} · {user.role === 'admin' ? '管理员' : '成员'}</div>
-          {meta && <div className="muted" style={{ marginTop: 4 }}>v{meta.version} · {meta.db_dialect}</div>}
-        </div>
-      </aside>
+      <aside className={`sidebar ${drawerOpen ? 'drawer-open' : ''}`}>{renderSidebarContent()}</aside>
+      {drawerOpen && <div className="drawer-mask" onClick={() => setDrawerOpen(false)} />}
 
       <div className="main-area">
         <header className="topbar">
-          <div className="row" style={{ flexWrap: 'nowrap', minWidth: 0 }}>
-            <span className="mobile-only brand" style={{ fontSize: 15 }}>
-              <img src="/icon.svg" alt="" width={22} height={22} />
-            </span>
-            <select
-              className="select"
-              style={{ width: 'auto', minWidth: 140, maxWidth: 230, padding: '6px 10px', fontSize: 13 }}
-              value={activeDeviceId}
-              onChange={(e) => setActiveDeviceId(e.target.value)}
-            >
-              {devices.length === 0 && <option value="">暂无设备</option>}
-              {devices.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.status === 'online' ? '● ' : '○ '}{d.name}
-                </option>
-              ))}
-            </select>
+          <div className="row" style={{ flexWrap: 'nowrap', minWidth: 0, gap: 8 }}>
+            <button type="button" className="icon-btn mobile-only" onClick={() => setDrawerOpen(true)} title="菜单">
+              <IconMenu size={20} />
+            </button>
+
+            <div className="device-select-wrap">
+              <span className={`dot ${activeDevice?.paused ? 'dot-paused' : activeDevice?.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
+              <select value={activeDeviceId} onChange={(e) => handleSwitchDevice(e.target.value)} title="切换目标设备">
+                {devices.length === 0 && <option value="">未连接设备</option>}
+                {devices.map((d) => (
+                  <option key={d.id} value={d.id}>{d.name}</option>
+                ))}
+              </select>
+              <IconChevron size={13} />
+            </div>
+
             {activeDevice && (
-              <span className="muted row" style={{ gap: 6, whiteSpace: 'nowrap' }}>
-                <span className={`dot ${activeDevice.paused ? 'dot-paused' : activeDevice.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
-                {activeDevice.paused ? '已急停' : activeDevice.status === 'online' ? '在线' : '离线'}
+              <div className="row hide-mobile" style={{ flexWrap: 'nowrap', gap: 6 }}>
+                <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
+                  {activeDevice.paused ? '已急停' : activeDevice.status === 'online' ? '在线' : '离线'}
+                </span>
                 {activeDevice.policy?.full_control && (
-                  <span className="pill pill-critical" style={{ padding: '1px 7px', fontSize: 10.5 }}>完全控制</span>
+                  <span className="pill pill-critical" title="该设备已开启完全控制，危险操作无需授权">完全控制</span>
                 )}
-              </span>
+                {activeDevice.version && (
+                  <span className="pill mono" style={{ fontSize: 10.5 }}>v{activeDevice.version}</span>
+                )}
+              </div>
             )}
           </div>
-          <div className="row" style={{ flexWrap: 'nowrap' }}>
-            {toast && <span className={`pill ${toast.kind === 'err' ? 'pill-critical' : 'pill-ok'}`}>{toast.text}</span>}
+
+          <div className="row" style={{ flexWrap: 'nowrap', gap: 6 }}>
+            {activeDevice?.policy?.full_control && (
+              <span className="pill pill-critical mobile-only" style={{ fontSize: 10 }}>完全控制</span>
+            )}
+            <button type="button" className="icon-btn" onClick={toggleTheme} title={theme === 'dark' ? '浅色模式' : '深色模式'}>
+              {theme === 'dark' ? <IconSun size={17} /> : <IconMoon size={17} />}
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title="刷新设备状态"
+              onClick={() => {
+                refreshDevices().then(() => flash('设备状态已刷新', 'info')).catch(() => {})
+              }}
+            >
+              <IconRefresh size={16} />
+            </button>
           </div>
         </header>
 
@@ -419,10 +634,14 @@ export default function App() {
             messages={messages}
             calls={calls}
             agentBusy={agentBusy}
+            setAgentBusy={setAgentBusy}
+            setMessages={setMessages}
             memoryHint={memoryHint}
             refreshSessions={() => refreshSessions(activeDeviceId)}
-            onJumpDevices={() => setTab('devices')}
-            onJumpModels={() => setTab('models')}
+            onAutoCreatedSession={(id) => { autoCreatedSessionRef.current = id }}
+            onDeleteSession={handleDeleteSession}
+            onJumpDevices={() => navigate('devices')}
+            onJumpModels={() => navigate('models')}
             flash={flash}
           />
         ) : (
@@ -431,7 +650,7 @@ export default function App() {
               <DevicesView
                 devices={devices}
                 refreshDevices={refreshDevices}
-                onSelectDevice={(id) => { setActiveDeviceId(id); setTab('console') }}
+                onSelectDevice={(id) => { handleSwitchDevice(id); setTab('console') }}
                 flash={flash}
               />
             )}
@@ -450,21 +669,41 @@ export default function App() {
               />
             )}
             {tab === 'agent' && (
-              <AgentExtensionsView
-                user={user}
-                flash={flash}
-                onMetaChanged={refreshMeta}
-              />
+              <AgentExtensionsView user={user} flash={flash} onMetaChanged={refreshMeta} />
             )}
-            {tab === 'approvals' && <ApprovalsView approvals={approvals} onDecide={handleDecide} />}
-            {tab === 'audit' && <AuditView devices={devices} audit={audit} setAudit={setAudit} />}
+            {tab === 'approvals' && (
+              <div className="page-container">
+                <div className="page-head">
+                  <div>
+                    <h2 className="page-title"><IconShield size={21} /> 审批中心</h2>
+                    <div className="page-desc">审查并批准需要授权的高风险远程操作</div>
+                  </div>
+                </div>
+                <ApprovalsView approvals={approvals} onDecide={handleDecide} />
+              </div>
+            )}
+            {tab === 'audit' && (
+              <div className="page-container">
+                <AuditView devices={devices} audit={audit} setAudit={setAudit} />
+              </div>
+            )}
             {tab === 'settings' && (
-              <SettingsView
-                user={user}
-                onUserChange={setUser}
-                onLogout={async () => { await api.logout(); setUser(null) }}
-                flash={flash}
-              />
+              <div className="page-container-narrow">
+                <div className="page-head">
+                  <div>
+                    <h2 className="page-title"><IconSettings size={21} /> 账户与系统设置</h2>
+                    <div className="page-desc">个人安全、外观偏好与团队成员管理</div>
+                  </div>
+                </div>
+                <SettingsView
+                  user={user}
+                  theme={theme}
+                  onToggleTheme={toggleTheme}
+                  onUserChange={setUser}
+                  onLogout={async () => { await api.logout(); setUser(null) }}
+                  flash={flash}
+                />
+              </div>
             )}
           </main>
         )}
@@ -475,24 +714,84 @@ export default function App() {
           approval={pendingApprovals[0]}
           count={pendingApprovals.length}
           onDecide={handleDecide}
-          onViewAll={() => setTab('approvals')}
+          onViewAll={() => navigate('approvals')}
         />
       )}
 
       <nav className="bottom-nav">
-        {navItems.map((n) => (
-          <button key={n.key} className={`nav-item ${tab === n.key ? 'active' : ''}`} onClick={() => setTab(n.key)}>
+        {mobileNav.map((n) => (
+          <button
+            key={n.key}
+            className={`nav-item ${n.key === 'more' ? (isMoreTab || mobileMoreOpen ? 'active' : '') : tab === n.key ? 'active' : ''}`}
+            onClick={() => {
+              if (n.key === 'more') setMobileMoreOpen(true)
+              else navigate(n.key as Tab)
+            }}
+          >
             {n.icon}
             <span>{n.label}</span>
             {n.badge ? <span className="nav-badge">{n.badge}</span> : null}
           </button>
         ))}
       </nav>
+
+      {mobileMoreOpen && (
+        <div className="modal-mask" style={{ alignItems: 'flex-end', padding: 0 }} onClick={() => setMobileMoreOpen(false)}>
+          <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="sheet-handle" />
+            <div className="row" style={{ padding: '0 12px 10px', gap: 10 }}>
+              <div className="user-avatar">{(user.display_name || user.username).slice(0, 1).toUpperCase()}</div>
+              <div>
+                <div style={{ fontWeight: 600 }}>{user.display_name || user.username}</div>
+                <div className="muted">@{user.username} · v{meta?.version}</div>
+              </div>
+            </div>
+            <button className={`sheet-item ${tab === 'models' ? 'active' : ''}`} onClick={() => navigate('models')}>
+              <IconCpu size={18} /> 模型中心
+            </button>
+            <button className={`sheet-item ${tab === 'agent' ? 'active' : ''}`} onClick={() => navigate('agent')}>
+              <IconPlug size={18} /> Agent 扩展（Skills / MCP / 记忆）
+            </button>
+            <button className={`sheet-item ${tab === 'settings' ? 'active' : ''}`} onClick={() => navigate('settings')}>
+              <IconSettings size={18} /> 系统设置
+            </button>
+            <button className="sheet-item" onClick={() => { toggleTheme(); setMobileMoreOpen(false) }}>
+              {theme === 'dark' ? <IconSun size={18} /> : <IconMoon size={18} />} 切换{theme === 'dark' ? '浅色' : '深色'}外观
+            </button>
+            <button
+              className="sheet-item"
+              style={{ color: 'var(--danger-text)' }}
+              onClick={async () => { setMobileMoreOpen(false); await api.logout(); setUser(null) }}
+            >
+              <IconLogout size={18} /> 退出登录
+            </button>
+          </div>
+        </div>
+      )}
+
+      {toast && (
+        <div className="toast-host" onClick={() => setToast(null)}>
+          <div className={`toast-item toast-${toast.kind}`} title={toast.text}>
+            <span className="toast-dot" />
+            <span className="toast-text">{toast.text}</span>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
 
-function AuthView({ meta, onAuthed }: { meta: Meta | null; onAuthed: (u: User) => void }) {
+function AuthView({
+  meta,
+  theme,
+  onToggleTheme,
+  onAuthed,
+}: {
+  meta: Meta | null
+  theme: Theme
+  onToggleTheme: () => void
+  onAuthed: (u: User) => void
+}) {
   const [mode, setMode] = useState<'login' | 'register'>(meta?.needs_bootstrap ? 'register' : 'login')
   const [username, setUsername] = useState('')
   const [displayName, setDisplayName] = useState('')
@@ -530,49 +829,109 @@ function AuthView({ meta, onAuthed }: { meta: Meta | null; onAuthed: (u: User) =
 
   return (
     <div className="auth-wrap">
-      <form className="auth-card" onSubmit={submit}>
-        <div className="brand">
-          <img src="/icon.svg" alt="" width={34} height={34} />
-          <span>Remote Agent</span>
-        </div>
-        <div className="brand-sub">
-          {meta?.needs_bootstrap ? '首次启动：注册第一个管理员账号' : '云端控制面 · Windows 本地执行端'}
-        </div>
-        {err && <div className="alert alert-err">{err}</div>}
-        <div className="field">
-          <label>用户名</label>
-          <input className="input" value={username} onChange={(e) => setUsername(e.target.value)} required autoFocus />
-        </div>
-        {mode === 'register' && (
-          <div className="field">
-            <label>显示名称</label>
-            <input className="input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="可选" />
+      <button
+        type="button"
+        className="icon-btn"
+        style={{ position: 'fixed', top: 18, right: 18 }}
+        onClick={onToggleTheme}
+        title="切换主题"
+      >
+        {theme === 'dark' ? <IconSun size={18} /> : <IconMoon size={18} />}
+      </button>
+
+      <div className="auth-grid">
+        <div className="auth-hero">
+          <div className="auth-hero-badge"><IconSparkles size={13} /> Remote Agent · {meta?.version ? `v${meta.version}` : ''}</div>
+          <h1>在指尖掌控<br /><span>每一台远程终端。</span></h1>
+          <p>
+            连接云端智能体与你的 Windows 工作站。通过自然语言对话、多模态图片与文件输入，安全地完成部署、排障、文件处理与自动化任务。
+          </p>
+          <div className="auth-feature-list">
+            <div className="auth-feature-item">
+              <span className="auth-feature-icon"><IconTerminal size={17} /></span>
+              <span>PowerShell 原生命令与文件工具实时流式回传</span>
+            </div>
+            <div className="auth-feature-item">
+              <span className="auth-feature-icon"><IconImage size={17} /></span>
+              <span>支持发送截图与文件，Agent 直接读取处理</span>
+            </div>
+            <div className="auth-feature-item">
+              <span className="auth-feature-icon"><IconBrain size={17} /></span>
+              <span>OpenViking 长期记忆、Skills 与 MCP 工具扩展</span>
+            </div>
+            <div className="auth-feature-item">
+              <span className="auth-feature-icon"><IconShield size={17} /></span>
+              <span>灵活审批策略与完全控制模式，随时随地高效执行</span>
+            </div>
           </div>
-        )}
-        <div className="field">
-          <label>密码</label>
-          <input className="input" type="password" value={password} onChange={(e) => setPassword(e.target.value)} required />
         </div>
-        {needMFA && (
-          <div className="field">
-            <label>双因素验证码 (6位)</label>
-            <input className="input mono" value={totp} onChange={(e) => setTotp(e.target.value)} placeholder="123456" />
+
+        <form className="auth-card" onSubmit={submit}>
+          <div className="brand">
+            <div className="side-logo" style={{ width: 40, height: 40, borderRadius: 12 }}><IconTerminal size={21} /></div>
+            <span style={{ fontSize: 20, marginLeft: 4 }}>Remote Agent</span>
           </div>
-        )}
-        <button className="btn btn-primary btn-block" disabled={busy}>
-          {busy ? '处理中...' : mode === 'register' ? '创建账号并进入' : '登录控制台'}
-        </button>
-        {(meta?.allow_registration || mode === 'register') && (
-          <button
-            type="button"
-            className="btn btn-block"
-            style={{ marginTop: 10 }}
-            onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setErr(''); setNeedMFA(false) }}
-          >
-            {mode === 'login' ? '注册新账号' : '已有账号？返回登录'}
+          <div className="brand-sub">
+            {meta?.needs_bootstrap ? '首次启动：创建你的第一个管理员账号' : '欢迎回来，登录以继续管理你的远程设备。'}
+          </div>
+
+          {err && <div className="alert alert-err">{err}</div>}
+
+          <div className="field">
+            <label>用户名</label>
+            <input
+              className="input"
+              placeholder="输入用户名"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              required
+              autoFocus
+            />
+          </div>
+          {mode === 'register' && (
+            <div className="field">
+              <label>显示名称</label>
+              <input className="input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="可选，例如：Ethan" />
+            </div>
+          )}
+          <div className="field">
+            <label>密码</label>
+            <input
+              className="input"
+              type="password"
+              placeholder="输入密码"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+          </div>
+          {needMFA && (
+            <div className="field">
+              <label>双因素验证码 (6位)</label>
+              <input className="input mono" value={totp} onChange={(e) => setTotp(e.target.value)} placeholder="123456" />
+            </div>
+          )}
+
+          <button className="btn btn-primary btn-block" disabled={busy} style={{ marginTop: 6, height: 42, fontSize: 14 }}>
+            {busy ? '正在验证...' : mode === 'register' ? '创建账号并进入' : '登录控制台'}
           </button>
-        )}
-      </form>
+
+          {(meta?.allow_registration || mode === 'register') && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-block"
+              style={{ marginTop: 8 }}
+              onClick={() => { setMode(mode === 'login' ? 'register' : 'login'); setErr(''); setNeedMFA(false) }}
+            >
+              {mode === 'login' ? '还没有账号？注册新账号' : '已有账号？返回登录'}
+            </button>
+          )}
+
+          <div style={{ textAlign: 'center', marginTop: 18, fontSize: 11, color: 'var(--muted-2)' }}>
+            {meta ? `v${meta.version} · 协议 ${meta.protocol_version} · ${meta.db_dialect}` : '安全连接中'}
+          </div>
+        </form>
+      </div>
     </div>
   )
 }
@@ -593,8 +952,12 @@ function ConsoleView({
   messages,
   calls,
   agentBusy,
+  setAgentBusy,
+  setMessages,
   memoryHint,
   refreshSessions,
+  onAutoCreatedSession,
+  onDeleteSession,
   onJumpDevices,
   onJumpModels,
   flash,
@@ -610,8 +973,12 @@ function ConsoleView({
   messages: Message[]
   calls: ToolCallRecord[]
   agentBusy: { active: boolean; label: string }
+  setAgentBusy: React.Dispatch<React.SetStateAction<{ active: boolean; label: string }>>
+  setMessages: React.Dispatch<React.SetStateAction<Message[]>>
   memoryHint: string
   refreshSessions: () => Promise<void>
+  onAutoCreatedSession: (id: string) => void
+  onDeleteSession: (sid: string) => Promise<void>
   onJumpDevices: () => void
   onJumpModels: () => void
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
@@ -627,11 +994,31 @@ function ConsoleView({
   const [newStr, setNewStr] = useState('')
   const [pattern, setPattern] = useState('')
   const [openCalls, setOpenCalls] = useState<Record<string, boolean>>({})
+  const [sending, setSending] = useState(false)
+  const [dragging, setDragging] = useState(false)
+  const [previewAtt, setPreviewAtt] = useState<Attachment | null>(null)
+  const [showMobileSessions, setShowMobileSessions] = useState(false)
+
+  const [pendingAtts, setPendingAtts] = useState<PendingAttachment[]>([])
+  const rawFilesRef = useRef<Map<string, File>>(new Map())
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const imageInputRef = useRef<HTMLInputElement>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
   const endRef = useRef<HTMLDivElement>(null)
+  const dragDepthRef = useRef(0)
 
   useEffect(() => {
     if (hasLLM) setMode((m) => m)
   }, [hasLLM])
+
+  // Reset composer attachments on session switch.
+  useEffect(() => {
+    setPendingAtts((prev) => {
+      prev.forEach((p) => { if (p.previewUrl) URL.revokeObjectURL(p.previewUrl) })
+      return []
+    })
+    rawFilesRef.current.clear()
+  }, [activeSessionId])
 
   const timeline = useMemo<TimelineItem[]>(() => {
     const items: TimelineItem[] = []
@@ -648,20 +1035,137 @@ function ConsoleView({
   }, [messages, calls])
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [timeline.length, agentBusy.active])
+    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+  }, [timeline.length, agentBusy.active, pendingAtts.length])
+
+  // Auto-resize textarea
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+  }, [prompt, mode])
+
+  const doUpload = useCallback(async (localId: string, file: File) => {
+    setPendingAtts((prev) =>
+      prev.map((p) => (p.localId === localId ? { ...p, uploading: true, error: undefined, progress: 0 } : p))
+    )
+    try {
+      const att = await api.uploadAttachment(file, activeSessionId || undefined, (pct) => {
+        setPendingAtts((prev) => prev.map((p) => (p.localId === localId ? { ...p, progress: pct } : p)))
+      })
+      setPendingAtts((prev) =>
+        prev.map((p) => (p.localId === localId ? { ...p, uploading: false, progress: 100, attachment: att } : p))
+      )
+    } catch (err) {
+      setPendingAtts((prev) =>
+        prev.map((p) => (p.localId === localId ? { ...p, uploading: false, error: (err as Error).message } : p))
+      )
+      flash(`上传 ${file.name || '文件'} 失败：${(err as Error).message}`, 'err')
+    }
+  }, [activeSessionId, flash])
+
+  const addFiles = useCallback(
+    (incoming: File[]) => {
+      if (!incoming.length) return
+      const curCount = pendingAtts.filter((p) => !p.error).length
+      const room = Math.max(0, 8 - curCount)
+      const list = incoming.slice(0, room)
+      if (incoming.length > room) {
+        flash('一次最多发送 8 个附件', 'info')
+      }
+      const newItems: PendingAttachment[] = []
+      for (const rawFile of list) {
+        if (rawFile.size > 20 * 1024 * 1024) {
+          flash(`${rawFile.name || '文件'} 超过 20MB 上限`, 'err')
+          continue
+        }
+        let file = rawFile
+        if (!file.name || /^image\.(png|jpe?g|gif|webp)$/i.test(file.name)) {
+          const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'png')
+          file = new File([file], `粘贴图片-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.${ext}`, { type: file.type })
+        }
+        const localId = `local-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+        rawFilesRef.current.set(localId, file)
+        newItems.push({
+          localId,
+          name: file.name,
+          size: file.size,
+          mime: file.type || 'application/octet-stream',
+          previewUrl: file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined,
+          progress: 0,
+          uploading: true,
+        })
+      }
+      if (newItems.length === 0) return
+      setPendingAtts((prev) => [...prev, ...newItems])
+      for (const it of newItems) {
+        const f = rawFilesRef.current.get(it.localId)
+        if (f) void doUpload(it.localId, f)
+      }
+    },
+    [pendingAtts, doUpload, flash]
+  )
+
+  const removePending = useCallback((localId: string) => {
+    setPendingAtts((prev) => {
+      const target = prev.find((p) => p.localId === localId)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      return prev.filter((p) => p.localId !== localId)
+    })
+    rawFilesRef.current.delete(localId)
+  }, [])
+
+  const retryPending = useCallback(
+    (localId: string) => {
+      const f = rawFilesRef.current.get(localId)
+      if (f) void doUpload(localId, f)
+    },
+    [doUpload]
+  )
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items
+    if (!items) return
+    const files: File[] = []
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i]
+      if (it.kind === 'file') {
+        const f = it.getAsFile()
+        if (f) files.push(f)
+      }
+    }
+    if (files.length > 0) {
+      e.preventDefault()
+      addFiles(files)
+    }
+  }
+
+  const lastAssistantId = useMemo(() => {
+    for (let i = timeline.length - 1; i >= 0; i--) {
+      const it = timeline[i]
+      if (it.kind === 'msg' && it.data.role === 'assistant') {
+        return it.data.id
+      }
+    }
+    return ''
+  }, [timeline])
 
   if (!device) {
     return (
-      <div className="scroll-body">
-        <div className="hero-empty card">
-          <div className="hero-badge"><IconMonitor size={24} /></div>
-          <div className="hero-title">还没有已配对的 Windows 设备</div>
-          <div className="muted">前往「设备」页一键生成配对码或下载已内置配对信息的安装版 .exe，双击即可自动完成部署并开机静默启动。</div>
-          <div style={{ marginTop: 18 }}>
-            <button className="btn btn-primary" onClick={onJumpDevices}>
-              <IconPlus size={16} /> 去添加设备
-            </button>
+      <div className="console-wrap">
+        <div className="console-main" style={{ alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+          <div className="card" style={{ maxWidth: 460, width: '100%', textAlign: 'center', padding: '36px 28px' }}>
+            <div className="hero-badge"><IconMonitor size={24} /></div>
+            <div style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>还没有已配对的设备</div>
+            <div className="muted" style={{ lineHeight: 1.7 }}>
+              前往「设备管理」一键生成配对码或下载内置配对信息的一键安装包，双击即可自动完成部署并开机后台静默运行。
+            </div>
+            <div style={{ marginTop: 22 }}>
+              <button className="btn btn-primary" onClick={onJumpDevices}>
+                <IconPlus size={16} /> 添加第一台设备
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -670,19 +1174,76 @@ function ConsoleView({
 
   const ensureSession = async (): Promise<string> => {
     if (activeSessionId) return activeSessionId
-    const cs = await api.createSession(device.id, `会话 · ${device.name}`)
-    await refreshSessions()
+    const cs = await api.createSession(device.id, '新对话')
+    onAutoCreatedSession(cs.id)
     setActiveSessionId(cs.id)
+    await refreshSessions()
     return cs.id
   }
 
-  const submitChatText = async (text: string) => {
+  const uploadingCount = pendingAtts.filter((p) => p.uploading).length
+  const readyAtts = pendingAtts.filter((p) => !p.uploading && !p.error && p.attachment)
+  const hasFailedAtts = pendingAtts.some((p) => p.error)
+
+  const submitChat = async (text: string) => {
     const clean = text.trim()
-    if (!clean) return
+    if (sending) return
+    if (uploadingCount > 0) {
+      flash('附件仍在上传中，请稍候...', 'info')
+      return
+    }
+    if (hasFailedAtts) {
+      flash('有附件上传失败，请移除或点击重试后再发送', 'err')
+      return
+    }
+    if (!clean && readyAtts.length === 0) return
+    if (!hasLLM) {
+      setMode('tool')
+      flash('请先配置模型，或切换到「直连工具」执行命令', 'info')
+      return
+    }
+    setSending(true)
+    const attIds = readyAtts.map((p) => p.attachment!.id)
+    const attMeta: Attachment[] = readyAtts.map((p) => p.attachment!)
+    const displayText = clean || (attMeta.some((a) => a.kind === 'image') ? '请查看我上传的图片。' : '请查看我上传的文件。')
     try {
       const sid = await ensureSession()
-      await api.postMessage(sid, clean, selectedModelId || undefined)
+      const optMsg: Message = {
+        id: `opt-${Date.now()}`,
+        session_id: sid,
+        role: 'user',
+        content: displayText,
+        attachments: attMeta,
+        created_at: Date.now(),
+      }
+      setMessages((prev) => [...prev, optMsg])
+      setAgentBusy({ active: true, label: models.find((m) => m.id === selectedModelId)?.name || 'Agent' })
+      await api.postMessage(sid, displayText, selectedModelId || undefined, attIds)
+
+      pendingAtts.forEach((p) => { if (p.previewUrl) URL.revokeObjectURL(p.previewUrl) })
+      setPendingAtts([])
+      rawFilesRef.current.clear()
       setPrompt('')
+      await refreshSessions()
+      window.setTimeout(() => {
+        setAgentBusy((cur) => (cur.active ? { active: false, label: '' } : cur))
+      }, 90000)
+    } catch (err) {
+      setAgentBusy({ active: false, label: '' })
+      flash((err as Error).message, 'err')
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const createNewSession = async () => {
+    try {
+      const cs = await api.createSession(device.id, '新对话')
+      await refreshSessions()
+      setActiveSessionId(cs.id)
+      setPrompt('')
+      setShowMobileSessions(false)
+      flash('已创建新对话', 'info')
     } catch (err) {
       flash((err as Error).message, 'err')
     }
@@ -721,311 +1282,578 @@ function ConsoleView({
     }
   }
 
-  const quickChips = [
-    '帮我看看当前桌面有哪些文件和文件夹',
-    '检查这台电脑的磁盘空间和内存占用',
-    '查看 D:\\work 下的项目并总结 git 状态',
-    '搜索当前目录里所有 TODO 注释',
+  const quickCards = [
+    { title: '清理与整理桌面', sub: '看看当前桌面有哪些文件并归类整理', icon: <IconFile size={15} />, q: '帮我看看当前桌面有哪些文件和文件夹，并按类型给出整理建议' },
+    { title: '检查系统健康状况', sub: '磁盘空间、内存占用与高负载进程', icon: <IconMonitor size={15} />, q: '检查这台电脑的磁盘空间、内存占用和 CPU 占用最高的进程' },
+    { title: '项目 Git 状态总结', sub: '查看项目目录变更并总结工作进展', icon: <IconTerminal size={15} />, q: '查看 D:\\work 下的项目并总结 git 状态与最近提交' },
+    { title: '代码搜索与分析', sub: '全局查找 TODO 或指定关键字并汇总', icon: <IconSearch size={15} />, q: '搜索当前工作目录里所有 TODO 注释并整理成清单' },
   ]
 
+  const canSend = !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && device.status === 'online'
+
   return (
-    <div className="console-wrap">
-      <div className="console-scroll">
-        <div className="timeline">
-          {/* Session & mode bar */}
-          <div className="row-between">
-            <div className="row">
+    <div
+      className="console-wrap"
+      onDragEnter={(e) => {
+        if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+          e.preventDefault()
+          dragDepthRef.current++
+          setDragging(true)
+        }
+      }}
+      onDragOver={(e) => {
+        if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'copy'
+        }
+      }}
+      onDragLeave={(e) => {
+        e.preventDefault()
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+        if (dragDepthRef.current === 0) setDragging(false)
+      }}
+      onDrop={(e) => {
+        e.preventDefault()
+        dragDepthRef.current = 0
+        setDragging(false)
+        const files = Array.from(e.dataTransfer?.files || [])
+        if (files.length) addFiles(files)
+      }}
+    >
+      {dragging && (
+        <div className="drop-overlay">
+          <IconImage size={36} />
+          <div className="drop-title">松开鼠标，上传文件或图片</div>
+          <div className="muted">支持图片、文档、代码与压缩包 · 单个文件最大 20MB</div>
+        </div>
+      )}
+
+      {/* Desktop Session Rail */}
+      <aside className="session-rail hide-mobile">
+        <div className="session-rail-head">
+          <button type="button" className="session-new-btn" onClick={createNewSession}>
+            <IconPlus size={15} /> 新建对话
+          </button>
+        </div>
+        <div className="side-section-label" style={{ padding: '4px 10px 8px' }}>历史会话 · {sessions.length}</div>
+        <div className="session-list">
+          {sessions.length === 0 && (
+            <div className="muted" style={{ textAlign: 'center', padding: '24px 10px', fontSize: 12 }}>
+              暂无历史会话<br />发送第一条消息开始对话
+            </div>
+          )}
+          {sessions.map((s) => (
+            <div key={s.id} className={`session-item ${activeSessionId === s.id ? 'active' : ''}`} style={{ padding: '2px 4px 2px 0' }}>
+              <button
+                type="button"
+                onClick={() => setActiveSessionId(s.id)}
+                title={s.title}
+                style={{ flex: 1, minWidth: 0, border: 'none', background: 'transparent', color: 'inherit', padding: '7px 8px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8, fontSize: 'inherit', fontWeight: 'inherit' }}
+              >
+                <IconChat size={14} />
+                <span className="session-item-title">{s.title}</span>
+              </button>
+              <button
+                type="button"
+                className="session-del"
+                title="删除会话"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  if (window.confirm(`删除会话「${s.title}」？此操作不可恢复。`)) void onDeleteSession(s.id)
+                }}
+              >
+                <IconTrash size={12} />
+              </button>
+            </div>
+          ))}
+        </div>
+      </aside>
+
+      <div className="console-main">
+        {/* Subbar */}
+        <div className="console-subbar">
+          <div className="row" style={{ flexWrap: 'nowrap', minWidth: 0 }}>
+            <button
+              type="button"
+              className="btn btn-sm mobile-only"
+              onClick={() => setShowMobileSessions(true)}
+              title="会话列表"
+            >
+              <IconChat size={14} /> 会话
+            </button>
+            <div className="session-pill-select">
+              <IconChat size={13} style={{ color: 'var(--muted)', flexShrink: 0 }} />
               <select
-                className="select"
-                style={{ width: 'auto', minWidth: 150, padding: '5px 10px', fontSize: 12.5 }}
                 value={activeSessionId}
                 onChange={(e) => setActiveSessionId(e.target.value)}
+                title="当前会话"
               >
-                {sessions.length === 0 && <option value="">新会话</option>}
+                {sessions.length === 0 && <option value="">新对话（发送自动创建）</option>}
                 {sessions.map((s) => (
                   <option key={s.id} value={s.id}>{s.title}</option>
                 ))}
               </select>
-              <button
-                className="btn btn-sm"
-                onClick={async () => {
-                  const cs = await api.createSession(device.id)
-                  await refreshSessions()
-                  setActiveSessionId(cs.id)
-                }}
-              >
-                <IconPlus size={13} /> 新对话
-              </button>
             </div>
-            <div className="seg">
-              <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>
-                <IconSparkles size={12} /> AI 对话
-              </button>
-              <button className={mode === 'tool' ? 'active' : ''} onClick={() => setMode('tool')}>
-                <IconTerminal size={12} /> 直连工具
-              </button>
-            </div>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={createNewSession} title="新建对话">
+              <IconPlus size={14} /> <span className="hide-mobile">新对话</span>
+            </button>
           </div>
 
-          {timeline.length === 0 && (
-            <div className="hero-empty">
-              <div className="hero-badge"><IconSparkles size={24} /></div>
-              <div className="hero-title">随时远程指挥 {device.name}</div>
-              <div className="muted mono">
-                {device.os}/{device.arch} · {device.shell || 'powershell'} · 权限: {formatRoots(device.allowed_roots)}
-              </div>
-              {hasLLM ? (
-                <div className="chip-grid">
-                  {quickChips.map((q) => (
-                    <button key={q} className="prompt-chip" onClick={() => { setMode('chat'); submitChatText(q) }}>
-                      {q}
-                    </button>
-                  ))}
-                </div>
-              ) : (
-                <div style={{ marginTop: 18 }}>
-                  <button className="btn btn-primary btn-sm" onClick={onJumpModels}>
-                    <IconCpu size={14} /> 配置 vLLM 模型开启 AI 对话
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
+          <div className="seg">
+            <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>
+              <IconSparkles size={12} /> AI 对话
+            </button>
+            <button className={mode === 'tool' ? 'active' : ''} onClick={() => setMode('tool')}>
+              <IconTerminal size={12} /> 直连工具
+            </button>
+          </div>
+        </div>
 
-          {/* Chronological interleaved timeline */}
-          {timeline.map((item) => {
-            if (item.kind === 'msg') {
-              const m = item.data
-              if (m.role === 'user') {
+        {/* Timeline */}
+        <div className="console-scroll">
+          <div className="timeline">
+            {timeline.length === 0 && (
+              <div className="hero-empty">
+                <div className="hero-orb"><IconSparkles size={30} /></div>
+                <div className="hero-title">让 {device.name} 替你完成任务</div>
+                <div className="hero-desc">
+                  直接用自然语言下指令，也可以直接粘贴截图或拖入文件 —— Agent 会自动识别图片内容、读取文件并操作你的电脑。
+                </div>
+                <div className="hero-meta-chips">
+                  <span className={`meta-chip`}>
+                    <span className={`dot ${device.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
+                    {device.status === 'online' ? '设备在线' : '设备离线'}
+                  </span>
+                  <span className="meta-chip mono">{device.os || 'windows'}/{device.arch || 'amd64'} · {device.shell || 'powershell'}</span>
+                  {device.policy?.full_control ? (
+                    <span className="meta-chip" style={{ color: 'var(--danger-text)', borderColor: 'var(--danger-border)' }}>
+                      <IconShield size={11} /> 完全控制模式
+                    </span>
+                  ) : (
+                    <span className="meta-chip mono">范围: {formatRoots(device.allowed_roots)}</span>
+                  )}
+                </div>
+
+                {hasLLM ? (
+                  <div className="prompt-grid">
+                    {quickCards.map((c) => (
+                      <button
+                        key={c.title}
+                        type="button"
+                        className="prompt-card"
+                        onClick={() => { setMode('chat'); void submitChat(c.q) }}
+                      >
+                        <div className="prompt-card-top"><span className="prompt-card-icon">{c.icon}</span>{c.title}</div>
+                        <div className="prompt-card-sub">{c.sub}</div>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ marginTop: 18 }}>
+                    <button className="btn btn-primary" onClick={onJumpModels}>
+                      <IconCpu size={14} /> 配置模型开启 AI 对话
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {timeline.map((item) => {
+              if (item.kind === 'msg') {
+                const m = item.data
+                if (m.role === 'user') {
+                  return (
+                    <div key={m.id} className="chat-row chat-row-user">
+                      <div className="msg-user-bubble-col">
+                        {m.attachments && m.attachments.length > 0 && (
+                          <AttachmentGallery attachments={m.attachments} onPreview={setPreviewAtt} />
+                        )}
+                        {m.content && m.content !== '请查看我上传的图片。' && m.content !== '请查看我上传的文件。' && (
+                          <div className="msg-bubble msg-user">{m.content}</div>
+                        )}
+                        {!m.id.startsWith('opt-') && (
+                          <div className="msg-hover-actions">
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 26, height: 26 }}
+                              title="复制消息"
+                              onClick={() => { navigator.clipboard?.writeText(m.content); flash('已复制') }}
+                            >
+                              <IconCopy size={12} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )
+                }
                 return (
-                  <div key={m.id} className="chat-row chat-row-user">
-                    <div className="msg-bubble msg-user">{m.content}</div>
+                  <div key={m.id} className="chat-row">
+                    <div className="avatar avatar-ai"><IconSparkles size={16} /></div>
+                    <div className="msg-assistant-wrap">
+                      <div className="msg-meta-bar">
+                        <span className="msg-author">Remote Agent</span>
+                        <span className="msg-time">{formatClock(m.created_at)}</span>
+                        {m.id === lastAssistantId && memoryHint && (
+                          <span className="mem-hint"><IconBrain size={11} /> {memoryHint}</span>
+                        )}
+                      </div>
+                      <div className="msg-bubble msg-assistant">
+                        <Markdown text={m.content} />
+                      </div>
+                      <div className="msg-hover-actions">
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 28, height: 28 }}
+                          title="复制 Markdown 原文"
+                          onClick={() => { navigator.clipboard?.writeText(m.content); flash('已复制回复') }}
+                        >
+                          <IconCopy size={13} />
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 )
               }
+
+              const c = item.data
+              const isRunning = c.status === 'running' || c.status === 'pending_approval' || c.status === 'queued'
+              const expanded = openCalls[c.id] ?? isRunning
+              const dur = c.finished_at && c.started_at ? `${((c.finished_at - c.started_at) / 1000).toFixed(2)}s` : ''
+              const summary = formatToolSummary(c.tool, c.args)
+              const argsDetail = formatToolArgsDetail(c.tool, c.args)
+              const statusPillCls =
+                c.status === 'succeeded'
+                  ? 'pill-ok'
+                  : c.status === 'failed' || c.status === 'denied' || c.status === 'timeout'
+                    ? 'pill-critical'
+                    : c.status === 'pending_approval'
+                      ? 'pill-medium'
+                      : 'pill-low'
               return (
-                <div key={m.id} className="chat-row">
-                  <div className="avatar avatar-ai"><IconSparkles size={14} /></div>
-                  <div className="msg-bubble msg-assistant">
-                    <Markdown text={m.content} />
+                <div key={c.id} className={`tool-card st-${c.status}`}>
+                  <div
+                    className="row-between"
+                    style={{ cursor: 'pointer', flexWrap: 'nowrap' }}
+                    onClick={() => setOpenCalls((prev) => ({ ...prev, [c.id]: !expanded }))}
+                  >
+                    <div className="row" style={{ flexWrap: 'nowrap', minWidth: 0, flex: 1, overflow: 'hidden' }}>
+                      <span className="tool-icon-box">{toolIconFor(c.tool)}</span>
+                      <span className="tool-name" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {c.tool}
+                      </span>
+                      {c.tool.startsWith('mcp.') && <span className="pill pill-low hide-mobile">MCP</span>}
+                      {c.risk_level !== 'low' && (
+                        <span className={`pill pill-${c.risk_level} hide-mobile`}>{riskLabel[c.risk_level] || c.risk_level}</span>
+                      )}
+                      <span className={`pill ${statusPillCls}`}>
+                        {isRunning && c.status !== 'pending_approval' && <IconRefresh size={10} className="spin" />}
+                        {statusLabel[c.status] || c.status}
+                      </span>
+                      {c.exit_code !== undefined && c.exit_code !== null && c.exit_code !== 0 && (
+                        <span className="muted mono hide-mobile" style={{ color: 'var(--danger-text)' }}>exit {c.exit_code}</span>
+                      )}
+                      {dur && <span className="muted mono hide-mobile" style={{ fontSize: 11 }}>{dur}</span>}
+                    </div>
+
+                    <div className="row" style={{ flexWrap: 'nowrap', gap: 3, marginLeft: 8 }} onClick={(e) => e.stopPropagation()}>
+                      {isRunning && (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          title="终止执行"
+                          onClick={() => {
+                            api.cancelCall(activeSessionId, c.id).then(() => flash('已发送终止信号')).catch(() => {})
+                          }}
+                        >
+                          <IconStop size={11} /> <span className="hide-mobile">终止</span>
+                        </button>
+                      )}
+                      {c.output_text && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 28, height: 28 }}
+                          title="复制输出"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(c.output_text)
+                            flash('已复制输出')
+                          }}
+                        >
+                          <IconCopy size={12} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ width: 26, height: 26 }}
+                        onClick={() => setOpenCalls((prev) => ({ ...prev, [c.id]: !expanded }))}
+                      >
+                        <IconChevron size={14} open={expanded} />
+                      </button>
+                    </div>
                   </div>
+                  {!expanded && summary && (
+                    <div className="tool-summary" title={summary}>{summary}</div>
+                  )}
+                  {expanded && (
+                    <>
+                      {argsDetail && (
+                        <>
+                          <div className="tool-label-sm">
+                            <span>{c.tool === 'shell.exec' ? '执行命令' : '调用参数'}</span>
+                            <button
+                              type="button"
+                              className="md-copy-btn"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(argsDetail)
+                                flash('已复制参数')
+                              }}
+                            >
+                              <IconCopy size={11} /> 复制
+                            </button>
+                          </div>
+                          <pre className="tool-args-pre">{argsDetail}</pre>
+                        </>
+                      )}
+                      {c.error_text && (
+                        <div className="alert alert-err" style={{ marginTop: 8, marginBottom: 0 }}>{c.error_text}</div>
+                      )}
+                      {c.output_text && (
+                        <>
+                          <div className="tool-label-sm"><span>输出结果</span></div>
+                          {renderOutputPretty(c.tool, c.output_text)}
+                        </>
+                      )}
+                    </>
+                  )}
                 </div>
               )
-            }
-            const c = item.data
-            const isRunning = c.status === 'running' || c.status === 'pending_approval' || c.status === 'queued'
-            const expanded = openCalls[c.id] ?? isRunning
-            const dur = c.finished_at && c.started_at ? `${((c.finished_at - c.started_at) / 1000).toFixed(2)}s` : ''
-            const summary = formatToolSummary(c.tool, c.args)
-            const argsDetail = formatToolArgsDetail(c.tool, c.args)
-            return (
-              <div key={c.id} className={`tool-card st-${c.status}`}>
-                <div
-                  className="row-between"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => setOpenCalls((prev) => ({ ...prev, [c.id]: !expanded }))}
-                >
-                  <div className="row">
-                    <span className="mono" style={{ fontWeight: 700, fontSize: 12.5 }}>{c.tool}</span>
-                    {c.tool.startsWith('mcp.') && <span className="pill pill-low">MCP</span>}
-                    <span className={`pill pill-${c.risk_level}`}>{riskLabel[c.risk_level] || c.risk_level}</span>
-                    <span
-                      className={`pill ${
-                        c.status === 'succeeded' ? 'pill-ok' : c.status === 'failed' || c.status === 'denied' ? 'pill-critical' : 'pill-low'
-                      }`}
-                    >
-                      {statusLabel[c.status] || c.status}
-                    </span>
-                    {c.exit_code !== undefined && c.exit_code !== null && <span className="muted mono">exit {c.exit_code}</span>}
-                    {dur && <span className="muted">{dur}</span>}
-                  </div>
-                  <div className="row">
-                    {isRunning && (
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          api.cancelCall(activeSessionId, c.id).then(() => flash('已发送终止信号')).catch(() => {})
-                        }}
-                      >
-                        <IconStop size={12} /> 终止
-                      </button>
-                    )}
-                    {c.output_text && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        title="复制输出"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          navigator.clipboard?.writeText(c.output_text)
-                          flash('已复制输出')
-                        }}
-                      >
-                        <IconCopy size={12} />
-                      </button>
-                    )}
-                    <IconChevron size={15} open={expanded} />
-                  </div>
+            })}
+
+            {agentBusy.active && (
+              <div className="thinking-row">
+                <div className="avatar avatar-ai"><IconSparkles size={16} /></div>
+                <div className="thinking">
+                  <span className="dots"><i /><i /><i /></span>
+                  <span>{agentBusy.label} 正在思考与执行...</span>
                 </div>
-                {!expanded && summary && (
-                  <div className="tool-summary" title={summary}>{summary}</div>
-                )}
-                {expanded && (
-                  <>
-                    {argsDetail && (
-                      <>
-                        <div className="tool-label-sm">
-                          <span>{c.tool === 'shell.exec' ? '执行命令' : '调用参数'}</span>
-                          <button
-                            type="button"
-                            className="md-copy-btn"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              navigator.clipboard?.writeText(argsDetail)
-                              flash('已复制参数')
-                            }}
-                          >
-                            <IconCopy size={11} /> 复制
-                          </button>
-                        </div>
-                        <pre className="tool-args-pre">{argsDetail}</pre>
-                      </>
-                    )}
-                    {c.error_text && <div className="alert alert-err" style={{ marginTop: 8, marginBottom: 0 }}>{c.error_text}</div>}
-                    {c.output_text && (
-                      <>
-                        <div className="tool-label-sm"><span>输出结果</span></div>
-                        {renderOutputPretty(c.tool, c.output_text)}
-                      </>
-                    )}
-                  </>
-                )}
               </div>
-            )
-          })}
-
-          {memoryHint && (
-            <div className="mem-hint">
-              <IconBrain size={13} /> {memoryHint}
-            </div>
-          )}
-
-          {agentBusy.active && (
-            <div className="thinking">
-              <span className="dots"><i /><i /><i /></span>
-              <span>{agentBusy.label} 正在思考与执行...</span>
-            </div>
-          )}
-          <div ref={endRef} />
+            )}
+            <div ref={endRef} />
+          </div>
         </div>
-      </div>
 
-      {/* Bottom floating composer */}
-      <div className="composer-dock">
-        {mode === 'chat' ? (
-          <form
-            className="composer-box"
-            onSubmit={(e) => { e.preventDefault(); submitChatText(prompt) }}
-          >
-            {!hasLLM && (
-              <div className="alert alert-info" style={{ marginBottom: 8, padding: '7px 10px', fontSize: 12 }}>
-                尚未配置模型，请先去{' '}
-                <button type="button" className="btn btn-sm" style={{ padding: '2px 8px' }} onClick={onJumpModels}>
-                  模型管理
-                </button>{' '}
-                添加 vLLM 接口，或切换到「直连工具」。
-              </div>
-            )}
-            <textarea
-              className="composer-input"
-              placeholder={device.status !== 'online' ? '设备离线，请先启动电脑端 agentd...' : '描述你想在远程电脑上执行的任务（Enter 发送，Shift+Enter 换行）...'}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault()
-                  submitChatText(prompt)
-                }
-              }}
-            />
-            <div className="row-between" style={{ marginTop: 4 }}>
-              <div className="row">
-                {models.length > 0 && (
-                  <select
-                    className="select mono"
-                    style={{ width: 'auto', maxWidth: 220, padding: '4px 8px', fontSize: 11.5, borderRadius: 8 }}
-                    value={selectedModelId}
-                    onChange={(e) => setSelectedModelId(e.target.value)}
-                  >
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>{m.name}</option>
-                    ))}
-                  </select>
-                )}
-                {models.length === 0 && meta?.llm_configured && (
-                  <span className="pill pill-low mono">{meta.llm_model}</span>
-                )}
-              </div>
-              <button className="btn btn-primary btn-sm" disabled={!prompt.trim() || device.status !== 'online'}>
-                <IconSend size={13} /> 发送
-              </button>
-            </div>
-          </form>
-        ) : (
-          <form className="composer-box" onSubmit={runDirectTool}>
-            <div className="row" style={{ marginBottom: 8 }}>
-              <select className="select mono" style={{ width: 'auto', padding: '5px 9px', fontSize: 12.5 }} value={tool} onChange={(e) => setTool(e.target.value)}>
-                <option value="shell.exec">shell.exec</option>
-                <option value="fs.list">fs.list</option>
-                <option value="fs.read">fs.read</option>
-                <option value="fs.write">fs.write</option>
-                <option value="fs.edit">fs.edit</option>
-                <option value="search.glob">search.glob</option>
-                <option value="search.grep">search.grep</option>
-              </select>
-              <span className="muted mono">范围: {formatRoots(device.allowed_roots)}</span>
-            </div>
-            {tool === 'shell.exec' && (
-              <div className="grid-2">
-                <input className="input mono" placeholder="命令，例如: git status" value={cmd} onChange={(e) => setCmd(e.target.value)} required />
-                <input className="input mono" placeholder="工作目录（可选）" value={pathArg} onChange={(e) => setPathArg(e.target.value)} />
-              </div>
-            )}
-            {(tool === 'fs.read' || tool === 'fs.list') && (
-              <input className="input mono" placeholder={tool === 'fs.list' ? '目录路径（留空为默认目录）' : '文件路径'} value={pathArg} onChange={(e) => setPathArg(e.target.value)} />
-            )}
-            {tool === 'fs.write' && (
-              <div className="stack">
-                <input className="input mono" placeholder="文件路径" value={pathArg} onChange={(e) => setPathArg(e.target.value)} required />
-                <textarea className="textarea" style={{ minHeight: 54 }} placeholder="文件内容" value={contentArg} onChange={(e) => setContentArg(e.target.value)} />
-              </div>
-            )}
-            {tool === 'fs.edit' && (
-              <div className="stack">
-                <input className="input mono" placeholder="文件路径" value={pathArg} onChange={(e) => setPathArg(e.target.value)} required />
-                <div className="grid-2">
-                  <input className="input mono" placeholder="old_string" value={oldStr} onChange={(e) => setOldStr(e.target.value)} required />
-                  <input className="input mono" placeholder="new_string" value={newStr} onChange={(e) => setNewStr(e.target.value)} required />
+        {/* Bottom composer */}
+        <div className="composer-dock">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              addFiles(Array.from(e.target.files || []))
+              e.target.value = ''
+            }}
+          />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              addFiles(Array.from(e.target.files || []))
+              e.target.value = ''
+            }}
+          />
+
+          {mode === 'chat' ? (
+            <form
+              className="composer-box"
+              onSubmit={(e) => { e.preventDefault(); void submitChat(prompt) }}
+            >
+              {!hasLLM && (
+                <div className="alert alert-info" style={{ marginBottom: 8, padding: '7px 11px', fontSize: 12 }}>
+                  尚未配置模型，请前往{' '}
+                  <button type="button" className="btn btn-sm" style={{ padding: '1px 8px' }} onClick={onJumpModels}>
+                    模型中心
+                  </button>{' '}
+                  添加接口，或切换到「直连工具」。
                 </div>
+              )}
+
+              <AttachmentTray items={pendingAtts} onRemove={removePending} onRetry={retryPending} />
+
+              <textarea
+                ref={textareaRef}
+                className="composer-input"
+                rows={1}
+                placeholder={
+                  device.status !== 'online'
+                    ? `${device.name} 当前离线，请先启动电脑端 agentd...`
+                    : `给 ${device.name} 下达任务，或直接粘贴 / 拖入截图与文件...`
+                }
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onPaste={handlePaste}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    if (canSend) void submitChat(prompt)
+                  }
+                }}
+              />
+
+              <div className="composer-toolbar">
+                <div className="composer-tools-left">
+                  <button
+                    type="button"
+                    className="composer-tool-btn"
+                    title="添加文件（或拖拽文件到此处）"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <IconPaperclip size={17} />
+                  </button>
+                  <button
+                    type="button"
+                    className="composer-tool-btn"
+                    title="上传图片（也可直接 Ctrl+V 粘贴截图）"
+                    onClick={() => imageInputRef.current?.click()}
+                  >
+                    <IconImage size={17} />
+                    <span className="hide-mobile">图片</span>
+                  </button>
+
+                  {models.length > 0 ? (
+                    <div className="model-chip-select" title="选择本次对话使用的模型">
+                      <IconCpu size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                      <select value={selectedModelId} onChange={(e) => setSelectedModelId(e.target.value)}>
+                        {models.map((m) => (
+                          <option key={m.id} value={m.id}>{m.name}</option>
+                        ))}
+                      </select>
+                    </div>
+                  ) : (
+                    meta?.llm_configured && <span className="pill pill-low mono">{meta.llm_model}</span>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  className={`send-btn ${canSend ? 'ready' : ''}`}
+                  disabled={!canSend}
+                  title={uploadingCount > 0 ? '附件上传中...' : '发送 (Enter)'}
+                >
+                  {uploadingCount > 0 ? <IconRefresh size={17} className="spin" /> : <IconArrowUp size={19} />}
+                </button>
               </div>
-            )}
-            {(tool === 'search.glob' || tool === 'search.grep') && (
-              <div className="grid-2">
-                <input className="input mono" placeholder={tool === 'search.glob' ? '**/*.go' : '搜索关键字或正则'} value={pattern} onChange={(e) => setPattern(e.target.value)} required />
-                <input className="input mono" placeholder="目录（可选）" value={pathArg} onChange={(e) => setPathArg(e.target.value)} />
+            </form>
+          ) : (
+            <form className="composer-box" onSubmit={runDirectTool}>
+              <div className="direct-tool-bar">
+                <select className="select mono" style={{ width: 'auto', padding: '5px 10px', fontSize: 12.5 }} value={tool} onChange={(e) => setTool(e.target.value)}>
+                  <option value="shell.exec">shell.exec</option>
+                  <option value="fs.list">fs.list</option>
+                  <option value="fs.read">fs.read</option>
+                  <option value="fs.write">fs.write</option>
+                  <option value="fs.edit">fs.edit</option>
+                  <option value="search.glob">search.glob</option>
+                  <option value="search.grep">search.grep</option>
+                </select>
+                <span className="muted mono">范围: {formatRoots(device.allowed_roots)}</span>
               </div>
-            )}
-            <div className="row-between" style={{ marginTop: 8 }}>
-              <span className="muted">{device.status !== 'online' ? '⚠ 设备离线' : `Shell: ${device.shell || 'powershell'}`}</span>
-              <button className="btn btn-primary btn-sm" disabled={device.status !== 'online'}>
-                <IconSend size={13} /> 下发执行
+              {tool === 'shell.exec' && (
+                <div className="grid-2" style={{ gap: 8 }}>
+                  <input className="input mono" placeholder="命令，例如: git status" value={cmd} onChange={(e) => setCmd(e.target.value)} required />
+                  <input className="input mono" placeholder="工作目录（可选）" value={pathArg} onChange={(e) => setPathArg(e.target.value)} />
+                </div>
+              )}
+              {(tool === 'fs.read' || tool === 'fs.list') && (
+                <input className="input mono" placeholder={tool === 'fs.list' ? '目录路径（留空为默认目录）' : '文件路径'} value={pathArg} onChange={(e) => setPathArg(e.target.value)} />
+              )}
+              {tool === 'fs.write' && (
+                <div className="stack" style={{ gap: 8 }}>
+                  <input className="input mono" placeholder="文件路径" value={pathArg} onChange={(e) => setPathArg(e.target.value)} required />
+                  <textarea className="textarea" style={{ minHeight: 54 }} placeholder="文件内容" value={contentArg} onChange={(e) => setContentArg(e.target.value)} />
+                </div>
+              )}
+              {tool === 'fs.edit' && (
+                <div className="stack" style={{ gap: 8 }}>
+                  <input className="input mono" placeholder="文件路径" value={pathArg} onChange={(e) => setPathArg(e.target.value)} required />
+                  <div className="grid-2" style={{ gap: 8 }}>
+                    <input className="input mono" placeholder="old_string" value={oldStr} onChange={(e) => setOldStr(e.target.value)} required />
+                    <input className="input mono" placeholder="new_string" value={newStr} onChange={(e) => setNewStr(e.target.value)} required />
+                  </div>
+                </div>
+              )}
+              {(tool === 'search.glob' || tool === 'search.grep') && (
+                <div className="grid-2" style={{ gap: 8 }}>
+                  <input className="input mono" placeholder={tool === 'search.glob' ? '**/*.go' : '搜索关键字或正则'} value={pattern} onChange={(e) => setPattern(e.target.value)} required />
+                  <input className="input mono" placeholder="目录（可选）" value={pathArg} onChange={(e) => setPathArg(e.target.value)} />
+                </div>
+              )}
+              <div className="row-between" style={{ marginTop: 10 }}>
+                <span className="muted">{device.status !== 'online' ? '设备离线' : `Shell: ${device.shell || 'powershell'} · 跳过 AI 直接执行`}</span>
+                <button className="btn btn-primary btn-sm" disabled={device.status !== 'online'}>
+                  <IconSend size={12} /> 下发执行
+                </button>
+              </div>
+            </form>
+          )}
+          <div className="composer-footnote hide-mobile">
+            Enter 发送 · Shift+Enter 换行 · 支持 Ctrl+V 粘贴截图、拖拽文件上传（单文件最大 20MB）
+          </div>
+        </div>
+
+        {/* Mobile session drawer */}
+        {showMobileSessions && (
+          <div className="modal-mask" style={{ justifyContent: 'flex-start', padding: 0 }} onClick={() => setShowMobileSessions(false)}>
+            <div
+              style={{
+                width: '82vw', maxWidth: 320, height: '100dvh', background: 'var(--elevated)',
+                borderRight: '1px solid var(--border-strong)', padding: 16, display: 'flex', flexDirection: 'column', gap: 8,
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="row-between" style={{ marginBottom: 8 }}>
+                <strong style={{ fontSize: 16 }}>会话列表</strong>
+                <button type="button" className="icon-btn" onClick={() => setShowMobileSessions(false)}><IconX size={17} /></button>
+              </div>
+              <button type="button" className="session-new-btn" onClick={createNewSession} style={{ marginBottom: 8 }}>
+                <IconPlus size={14} /> 新建对话
               </button>
+              <div className="session-list">
+                {sessions.map((s) => (
+                  <div key={s.id} className={`session-item ${activeSessionId === s.id ? 'active' : ''}`} style={{ padding: 0 }}>
+                    <button
+                      type="button"
+                      onClick={() => { setActiveSessionId(s.id); setShowMobileSessions(false) }}
+                      style={{ flex: 1, minWidth: 0, border: 'none', background: 'transparent', color: 'inherit', padding: '11px 10px', textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8 }}
+                    >
+                      <IconChat size={14} />
+                      <span className="session-item-title">{s.title}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (window.confirm(`删除会话「${s.title}」？`)) void onDeleteSession(s.id)
+                      }}
+                      style={{ border: 'none', background: 'transparent', color: 'var(--danger-text)', padding: '0 12px' }}
+                    >
+                      <IconTrash size={14} />
+                    </button>
+                  </div>
+                ))}
+              </div>
             </div>
-          </form>
+          </div>
         )}
       </div>
+
+      <ImageLightbox att={previewAtt} onClose={() => setPreviewAtt(null)} />
     </div>
   )
 }
@@ -1047,6 +1875,10 @@ function DevicesView({
   const [pairRoot, setPairRoot] = useState('D:\\work')
   const [pairRes, setPairRes] = useState<PairCodeResponse | null>(null)
   const [editing, setEditing] = useState<Device | null>(null)
+  const [togglingFC, setTogglingFC] = useState<string>('')
+
+  const onlineCount = devices.filter((d) => d.status === 'online').length
+  const fullControlCount = devices.filter((d) => d.policy?.full_control).length
 
   const createPair = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -1061,12 +1893,26 @@ function DevicesView({
     }
   }
 
+  const toggleFullControl = async (d: Device) => {
+    setTogglingFC(d.id)
+    try {
+      const nextFC = !d.policy?.full_control
+      await api.updateDevice(d.id, { policy: { ...d.policy, full_control: nextFC } })
+      await refreshDevices()
+      flash(nextFC ? `已为 ${d.name} 开启完全控制` : `已关闭 ${d.name} 的完全控制`, nextFC ? 'ok' : 'info')
+    } catch (err) {
+      flash((err as Error).message, 'err')
+    } finally {
+      setTogglingFC('')
+    }
+  }
+
   return (
-    <div style={{ maxWidth: 960, margin: '0 auto' }}>
-      <div className="row-between" style={{ marginBottom: 14 }}>
+    <div className="page-container">
+      <div className="page-head">
         <div>
-          <h2 style={{ margin: 0, fontSize: 19 }}>设备管理</h2>
-          <div className="muted">添加设备默认允许全部文件夹（*），并支持直接下载内置配对码的一键安装版 .exe</div>
+          <h2 className="page-title"><IconMonitor size={21} /> 设备管理</h2>
+          <div className="page-desc">管理已配对的 Windows 执行端、目录权限、完全控制与多人共享</div>
         </div>
         <button
           className="btn btn-primary"
@@ -1076,42 +1922,92 @@ function DevicesView({
         </button>
       </div>
 
+      <div className="stat-grid">
+        <div className="stat-card">
+          <div className="stat-label"><IconMonitor size={14} /> 设备总数</div>
+          <div className="stat-value">{devices.length}</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label"><span className="dot dot-online" /> 当前在线</div>
+          <div className="stat-value" style={{ color: onlineCount ? 'var(--ok-text)' : undefined }}>{onlineCount}</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label"><IconShield size={14} /> 完全控制</div>
+          <div className="stat-value" style={{ color: fullControlCount ? 'var(--danger-text)' : undefined }}>{fullControlCount}</div>
+        </div>
+      </div>
+
       <div className="grid-2">
         {devices.map((d) => (
-          <div key={d.id} className="card">
-            <div className="row-between">
-              <div className="row">
-                <span className={`dot ${d.paused ? 'dot-paused' : d.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
-                <strong style={{ fontSize: 15 }}>{d.name}</strong>
-                {d.my_role && <span className="pill">{d.my_role}</span>}
+          <div key={d.id} className="card device-card">
+            <div className="row-between" style={{ marginBottom: 12 }}>
+              <div className="row" style={{ flexWrap: 'nowrap', gap: 12 }}>
+                <div className="device-card-head-icon"><IconMonitor size={20} /></div>
+                <div>
+                  <div className="row" style={{ gap: 8 }}>
+                    <strong style={{ fontSize: 15.5 }}>{d.name}</strong>
+                    {d.my_role && <span className="pill" style={{ fontSize: 10, padding: '1px 7px' }}>{d.my_role}</span>}
+                  </div>
+                  <div className="muted mono" style={{ fontSize: 11.5 }}>{d.hostname || '—'} · {d.os}/{d.arch}</div>
+                </div>
               </div>
-              <span className="muted">{d.paused ? '已急停' : d.status === 'online' ? '在线' : '离线'}</span>
+              <span className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
+                <span className={`dot ${d.paused ? 'dot-paused' : d.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
+                <span style={{ fontSize: 12, color: 'var(--text-soft)' }}>{d.paused ? '已急停' : d.status === 'online' ? '在线' : '离线'}</span>
+              </span>
             </div>
-            <div className="muted mono" style={{ marginTop: 8 }}>
-              {d.hostname || '—'} · {d.os}/{d.arch} · {d.shell || '—'} · v{d.version || '—'}
-            </div>
-            <div className="muted mono" style={{ marginTop: 4, wordBreak: 'break-all' }}>
-              目录: {formatRoots(d.allowed_roots)}
-            </div>
-            <div className="muted" style={{ marginTop: 4 }}>最近心跳: {formatTime(d.last_seen_at)}</div>
-            <div className="row" style={{ marginTop: 12 }}>
-              <button className="btn btn-primary btn-sm" onClick={() => onSelectDevice(d.id)}>进入对话</button>
-              {d.my_role === 'owner' && (
-                <button className="btn btn-sm" onClick={() => setEditing(d)}>策略与共享</button>
+
+            <div className="stack" style={{ gap: 6 }}>
+              <div className="muted row" style={{ gap: 6 }}>
+                <span className="mono" style={{ fontSize: 11.5 }}>v{d.version || '—'} · {d.shell || 'powershell'}</span>
+                <span>·</span>
+                <span style={{ fontSize: 11.5 }}>心跳 {formatTime(d.last_seen_at)}</span>
+              </div>
+              <div className="muted mono" style={{ fontSize: 11.5, wordBreak: 'break-all' }}>
+                目录: {formatRoots(d.allowed_roots)}
+              </div>
+              {d.policy?.full_control && (
+                <div><span className="pill pill-critical">完全控制已开启 · 危险操作免授权</span></div>
               )}
-              {d.my_role === 'owner' && (
-                <button
-                  className="btn btn-danger btn-sm"
-                  onClick={async () => {
-                    if (!confirm(`确定永久吊销设备 "${d.name}"？吊销后本机 Token 立即失效。`)) return
-                    await api.revokeDevice(d.id)
-                    flash('设备已吊销')
-                    await refreshDevices()
-                  }}
-                >
-                  吊销
+            </div>
+
+            <div className="row-between" style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+              <div className="row" style={{ gap: 6 }}>
+                <button className="btn btn-primary btn-sm" onClick={() => onSelectDevice(d.id)}>
+                  <IconChat size={13} /> 进入对话
                 </button>
-              )}
+                {d.my_role === 'owner' && (
+                  <button className="btn btn-sm" onClick={() => setEditing(d)}>策略与共享</button>
+                )}
+              </div>
+              <div className="row" style={{ gap: 6 }}>
+                {d.my_role === 'owner' && (
+                  <>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${d.policy?.full_control ? 'btn-danger' : 'btn-ghost'}`}
+                      disabled={togglingFC === d.id}
+                      title="切换完全控制模式"
+                      onClick={() => toggleFullControl(d)}
+                    >
+                      {d.policy?.full_control ? '关闭完全控制' : '完全控制'}
+                    </button>
+                    <button
+                      className="icon-btn"
+                      title="吊销设备"
+                      style={{ color: 'var(--danger-text)' }}
+                      onClick={async () => {
+                        if (!confirm(`确定永久吊销设备 "${d.name}"？吊销后本机 Token 立即失效。`)) return
+                        await api.revokeDevice(d.id)
+                        flash('设备已吊销')
+                        await refreshDevices()
+                      }}
+                    >
+                      <IconTrash size={15} />
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           </div>
         ))}
@@ -1120,9 +2016,9 @@ function DevicesView({
       {showPair && (
         <div className="modal-mask" onClick={() => setShowPair(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="row-between" style={{ marginBottom: 14 }}>
-              <strong style={{ fontSize: 16 }}>添加新设备（一键安装 / 配对码）</strong>
-              <button className="btn btn-sm" onClick={() => setShowPair(false)}><IconX size={14} /></button>
+            <div className="row-between" style={{ marginBottom: 16 }}>
+              <strong style={{ fontSize: 17 }}>添加新设备（一键安装 / 配对码）</strong>
+              <button className="icon-btn" onClick={() => setShowPair(false)}><IconX size={16} /></button>
             </div>
             {!pairRes ? (
               <form onSubmit={createPair}>
@@ -1161,7 +2057,7 @@ function DevicesView({
                   </div>
                   {pairRes.installer_available && (
                     <div className="muted" style={{ marginTop: 8 }}>
-                      提示：未签名自建程序首次双击若出现 SmartScreen 提示，点「更多信息 → 仍要运行」即可。
+                      提示：自建未签名程序首次双击若出现 SmartScreen 提示，点「更多信息 → 仍要运行」即可。
                     </div>
                   )}
                 </div>
@@ -1251,9 +2147,9 @@ function DeviceSettingsModal({
   return (
     <div className="modal-mask" onClick={onClose}>
       <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <div className="row-between" style={{ marginBottom: 12 }}>
-          <strong style={{ fontSize: 16 }}>设备策略与多人共享</strong>
-          <button className="btn btn-sm" onClick={onClose}><IconX size={14} /></button>
+        <div className="row-between" style={{ marginBottom: 16 }}>
+          <strong style={{ fontSize: 17 }}>设备策略与多人共享</strong>
+          <button className="icon-btn" onClick={onClose}><IconX size={16} /></button>
         </div>
 
         <div className="field">
@@ -1268,23 +2164,23 @@ function DeviceSettingsModal({
         <div className="danger-box">
           <label className="toggle" style={{ padding: '4px 0', borderBottom: 'none' }}>
             <div>
-              <div style={{ fontWeight: 700, color: '#fecdd3', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div style={{ fontWeight: 700, color: 'var(--danger-text)', display: 'flex', alignItems: 'center', gap: 6 }}>
                 <IconAlert size={15} /> 完全控制模式（危险任务无需授权）
               </div>
-              <div className="muted" style={{ color: '#fda4af', marginTop: 3 }}>
+              <div className="muted" style={{ color: 'var(--danger-text)', opacity: 0.85, marginTop: 4 }}>
                 开启后，包括删除、安装、强推、敏感文件等所有高危/致命操作都会直接执行，不再弹出远程或本机审批（暂停急停与目录白名单仍然生效）
               </div>
             </div>
             <input
               type="checkbox"
-              style={{ accentColor: '#fb7185', width: 20, height: 20, flexShrink: 0 }}
+              style={{ accentColor: 'var(--danger)', width: 20, height: 20, flexShrink: 0 }}
               checked={Boolean(policy.full_control)}
               onChange={(e) => setPolicy({ ...policy, full_control: e.target.checked })}
             />
           </label>
         </div>
 
-        <div className={`card ${policy.full_control ? 'dimmed' : ''}`} style={{ padding: '6px 12px' }}>
+        <div className={`card ${policy.full_control ? 'dimmed' : ''}`} style={{ padding: '6px 14px' }}>
           <label className="toggle">
             <span>自动放行只读操作（read / list / grep / glob）</span>
             <input type="checkbox" checked={policy.auto_approve_read} onChange={(e) => setPolicy({ ...policy, auto_approve_read: e.target.checked })} />
@@ -1303,18 +2199,18 @@ function DeviceSettingsModal({
           </label>
         </div>
         {policy.full_control && (
-          <div className="muted" style={{ marginTop: -6, marginBottom: 10 }}>
+          <div className="muted" style={{ marginTop: -4, marginBottom: 12 }}>
             完全控制已开启，上述分级审批策略将被跳过。
           </div>
         )}
 
         <button className="btn btn-primary btn-block" onClick={save}>保存并实时推送到设备</button>
 
-        <div style={{ marginTop: 18 }}>
-          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>多人共享授权（device_grants）</div>
-          <div className="row" style={{ marginBottom: 10 }}>
-            <input className="input" style={{ flex: 1, minWidth: 120 }} placeholder="同事用户名" value={grantUser} onChange={(e) => setGrantUser(e.target.value)} />
-            <select className="select" style={{ width: 110 }} value={grantRole} onChange={(e) => setGrantRole(e.target.value as DeviceRole)}>
+        <div style={{ marginTop: 20 }}>
+          <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 10 }}>多人共享授权（device_grants）</div>
+          <div className="row" style={{ marginBottom: 10, flexWrap: 'nowrap' }}>
+            <input className="input" style={{ flex: 1, minWidth: 100 }} placeholder="同事用户名" value={grantUser} onChange={(e) => setGrantUser(e.target.value)} />
+            <select className="select" style={{ width: 104 }} value={grantRole} onChange={(e) => setGrantRole(e.target.value as DeviceRole)}>
               <option value="viewer">viewer</option>
               <option value="operator">operator</option>
               <option value="owner">owner</option>
@@ -1322,7 +2218,7 @@ function DeviceSettingsModal({
             <button className="btn btn-sm" onClick={addGrant}>授权</button>
           </div>
           {grants.map((g) => (
-            <div key={g.user_id} className="row-between" style={{ padding: '6px 0', borderBottom: '1px solid var(--border)' }}>
+            <div key={g.user_id} className="row-between" style={{ padding: '8px 0', borderBottom: '1px solid var(--border)' }}>
               <span className="muted"><strong style={{ color: 'var(--text)' }}>{g.username}</strong> · {g.role}</span>
               <button className="btn btn-danger btn-sm" onClick={async () => { await api.deleteGrant(device.id, g.user_id); setGrants(await api.listGrants(device.id)) }}>移除</button>
             </div>
@@ -1346,19 +2242,19 @@ function ApprovalBanner({
 }) {
   return (
     <div className="approval-banner">
-      <div className="row-between" style={{ marginBottom: 6 }}>
+      <div className="row-between" style={{ marginBottom: 8 }}>
         <div className="row">
           <span className={`pill pill-${approval.risk_level}`}>{riskLabel[approval.risk_level]}</span>
-          <strong style={{ fontSize: 13 }}>{approval.device_name || '设备'} · {approval.tool}</strong>
+          <strong style={{ fontSize: 13 }}>{approval.device_name || '设备'} · <span className="mono">{approval.tool}</span></strong>
         </div>
         {count > 1 && <button className="btn btn-sm" onClick={onViewAll}>共 {count} 条</button>}
       </div>
       <div className="muted mono" style={{ maxHeight: 54, overflow: 'hidden', wordBreak: 'break-all' }}>
-        {JSON.stringify(approval.args)}
+        {redactLongBase64(JSON.stringify(approval.args))}
       </div>
-      <div className="row" style={{ marginTop: 10 }}>
+      <div className="row" style={{ marginTop: 12 }}>
         {approval.require_local ? (
-          <span className="muted">⚠ 此设备已设为仅限 Windows 本机托盘批准</span>
+          <span className="muted">此设备已设为仅限 Windows 本机托盘批准</span>
         ) : (
           <button className="btn btn-ok btn-sm" onClick={() => onDecide(approval.id, 'approved')}>
             <IconCheck size={14} /> 同意执行
@@ -1373,13 +2269,20 @@ function ApprovalBanner({
 }
 
 function ApprovalsView({ approvals, onDecide }: { approvals: Approval[]; onDecide: (id: string, decision: 'approved' | 'denied') => void }) {
+  if (approvals.length === 0) {
+    return (
+      <div className="card" style={{ textAlign: 'center', padding: '40px 20px' }}>
+        <div className="hero-badge" style={{ background: 'var(--ok-soft)', borderColor: 'var(--ok-border)', color: 'var(--ok-text)' }}><IconCheck size={22} /></div>
+        <div style={{ fontWeight: 600 }}>暂无审批记录</div>
+        <div className="muted" style={{ marginTop: 6 }}>所有操作均已按当前策略自动放行或执行完毕</div>
+      </div>
+    )
+  }
   return (
-    <div style={{ maxWidth: 880, margin: '0 auto' }}>
-      <h2 style={{ margin: '0 0 14px', fontSize: 19 }}>审批中心</h2>
-      {approvals.length === 0 && <div className="card muted">暂无审批记录。</div>}
+    <div>
       {approvals.map((a) => (
         <div key={a.id} className="card">
-          <div className="row-between">
+          <div className="card-head">
             <div className="row">
               <span className={`pill pill-${a.risk_level}`}>{riskLabel[a.risk_level]}</span>
               <strong className="mono">{a.tool}</strong>
@@ -1387,19 +2290,19 @@ function ApprovalsView({ approvals, onDecide }: { approvals: Approval[]; onDecid
             </div>
             <span className={`pill ${a.state === 'approved' ? 'pill-ok' : a.state === 'pending' ? 'pill-medium' : 'pill-critical'}`}>{a.state}</span>
           </div>
-          <div className="muted" style={{ marginTop: 6 }}>发起人: {a.requester_name || a.requested_by} · 原因: {a.reason} · 过期: {formatTime(a.expires_at)}</div>
-          <pre className="code-block">{JSON.stringify(a.args, null, 2)}</pre>
+          <div className="muted" style={{ marginBottom: 8 }}>发起人: {a.requester_name || a.requested_by} · 原因: {a.reason} · 过期: {formatTime(a.expires_at)}</div>
+          <pre className="code-block">{redactLongBase64(JSON.stringify(a.args, null, 2))}</pre>
           {a.state === 'pending' ? (
-            <div className="row" style={{ marginTop: 10 }}>
+            <div className="row" style={{ marginTop: 12 }}>
               {a.require_local ? (
-                <span className="muted">⚠ 仅限本机 Windows 托盘确认批准</span>
+                <span className="muted">仅限本机 Windows 托盘确认批准</span>
               ) : (
                 <button className="btn btn-ok btn-sm" onClick={() => onDecide(a.id, 'approved')}><IconCheck size={14} /> 批准执行</button>
               )}
               <button className="btn btn-danger btn-sm" onClick={() => onDecide(a.id, 'denied')}><IconX size={14} /> 拒绝</button>
             </div>
           ) : (
-            <div className="muted" style={{ marginTop: 8 }}>裁决: {a.decided_by || 'system'} ({a.decided_channel}) · {formatTime(a.decided_at || 0)}</div>
+            <div className="muted" style={{ marginTop: 10 }}>裁决: {a.decided_by || 'system'} ({a.decided_channel}) · {formatTime(a.decided_at || 0)}</div>
           )}
         </div>
       ))}
@@ -1418,9 +2321,12 @@ function AuditView({ devices, audit, setAudit }: { devices: Device[]; audit: Too
   useEffect(() => { load() }, [load])
 
   return (
-    <div style={{ maxWidth: 1080, margin: '0 auto' }}>
-      <div className="row-between" style={{ marginBottom: 14 }}>
-        <h2 style={{ margin: 0, fontSize: 19 }}>操作审计日志</h2>
+    <div>
+      <div className="page-head">
+        <div>
+          <h2 className="page-title"><IconList size={21} /> 操作审计日志</h2>
+          <div className="page-desc">每一次工具调用的风险等级、审批状态与执行结果全量留痕</div>
+        </div>
         <div className="row">
           <select className="select" style={{ width: 'auto' }} value={devId} onChange={(e) => setDevId(e.target.value)}>
             <option value="">全部设备</option>
@@ -1433,7 +2339,7 @@ function AuditView({ devices, audit, setAudit }: { devices: Device[]; audit: Too
             <option value="denied">已拒绝</option>
             <option value="cancelled">已终止</option>
           </select>
-          <button className="btn btn-sm" onClick={load}>刷新</button>
+          <button className="btn btn-sm" onClick={load}><IconRefresh size={13} /> 刷新</button>
         </div>
       </div>
       <div className="card table-wrap" style={{ padding: 0 }}>
@@ -1442,7 +2348,7 @@ function AuditView({ devices, audit, setAudit }: { devices: Device[]; audit: Too
             <tr><th>时间</th><th>用户</th><th>设备</th><th>工具</th><th>风险</th><th>状态</th><th>参数摘要</th></tr>
           </thead>
           <tbody>
-            {audit.length === 0 && <tr><td colSpan={7} className="muted" style={{ textAlign: 'center', padding: 20 }}>暂无记录</td></tr>}
+            {audit.length === 0 && <tr><td colSpan={7} className="muted" style={{ textAlign: 'center', padding: 26 }}>暂无记录</td></tr>}
             {audit.map((r) => (
               <tr key={r.id}>
                 <td style={{ whiteSpace: 'nowrap' }}>{formatTime(r.created_at)}</td>
@@ -1451,7 +2357,7 @@ function AuditView({ devices, audit, setAudit }: { devices: Device[]; audit: Too
                 <td className="mono">{r.tool}</td>
                 <td><span className={`pill pill-${r.risk_level}`}>{riskLabel[r.risk_level] || r.risk_level}</span></td>
                 <td>{statusLabel[r.status] || r.status}</td>
-                <td className="mono" style={{ maxWidth: 320, wordBreak: 'break-all' }}>{JSON.stringify(r.args)}</td>
+                <td className="mono" style={{ maxWidth: 320, wordBreak: 'break-all' }}>{formatToolSummary(r.tool, r.args)}</td>
               </tr>
             ))}
           </tbody>
@@ -1463,11 +2369,15 @@ function AuditView({ devices, audit, setAudit }: { devices: Device[]; audit: Too
 
 function SettingsView({
   user,
+  theme,
+  onToggleTheme,
   onUserChange,
   onLogout,
   flash,
 }: {
   user: User
+  theme: Theme
+  onToggleTheme: () => void
   onUserChange: (u: User) => void
   onLogout: () => void
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
@@ -1483,22 +2393,34 @@ function SettingsView({
   }, [user.role])
 
   return (
-    <div style={{ maxWidth: 720, margin: '0 auto' }}>
-      <h2 style={{ margin: '0 0 14px', fontSize: 19 }}>账户与安全设置</h2>
-
+    <div>
       <div className="card">
         <div className="row-between">
-          <div>
-            <strong>{user.display_name}</strong>
-            <div className="muted">@{user.username} · {user.role === 'admin' ? '管理员' : '普通成员'}</div>
+          <div className="row" style={{ gap: 12, flexWrap: 'nowrap' }}>
+            <div className="user-avatar" style={{ width: 40, height: 40, fontSize: 15 }}>{(user.display_name || user.username).slice(0, 1).toUpperCase()}</div>
+            <div>
+              <strong style={{ fontSize: 15 }}>{user.display_name || user.username}</strong>
+              <div className="muted">@{user.username} · {user.role === 'admin' ? '管理员' : '普通成员'}</div>
+            </div>
           </div>
-          <button className="btn btn-danger btn-sm" onClick={onLogout}>退出登录</button>
+          <button className="btn btn-danger btn-sm" onClick={onLogout}><IconLogout size={13} /> 退出登录</button>
         </div>
       </div>
 
       <div className="card">
+        <div className="card-title" style={{ marginBottom: 6 }}>界面外观</div>
+        <div className="muted">偏好会自动保存在本机浏览器中。</div>
+        <label className="toggle" style={{ marginTop: 8 }}>
+          <span>外观主题（当前：{theme === 'dark' ? '深色暗夜' : '浅色清爽'}）</span>
+          <button type="button" className="btn btn-sm" onClick={onToggleTheme}>
+            {theme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />} 切换为{theme === 'dark' ? '浅色' : '深色'}
+          </button>
+        </label>
+      </div>
+
+      <div className="card">
         <div className="row-between" style={{ marginBottom: 8 }}>
-          <strong>双因素认证 (TOTP / 2FA)</strong>
+          <strong className="card-title">双因素认证 (TOTP / 2FA)</strong>
           <span className={`pill ${user.totp_enabled ? 'pill-ok' : ''}`}>{user.totp_enabled ? '已启用' : '未启用'}</span>
         </div>
         {!user.totp_enabled ? (
@@ -1555,8 +2477,8 @@ function SettingsView({
 
       {user.role === 'admin' && (
         <div className="card">
-          <div style={{ fontWeight: 600, marginBottom: 10 }}>团队成员管理（管理员）</div>
-          <div className="grid-2" style={{ marginBottom: 10 }}>
+          <div className="card-title" style={{ marginBottom: 12 }}>团队成员管理（管理员）</div>
+          <div className="grid-2" style={{ marginBottom: 12, gap: 10 }}>
             <input className="input" placeholder="用户名" value={newUser.username} onChange={(e) => setNewUser({ ...newUser, username: e.target.value })} />
             <input className="input" placeholder="昵称" value={newUser.display_name} onChange={(e) => setNewUser({ ...newUser, display_name: e.target.value })} />
             <input className="input" type="password" placeholder="初始密码（至少6位）" value={newUser.password} onChange={(e) => setNewUser({ ...newUser, password: e.target.value })} />
@@ -1582,8 +2504,8 @@ function SettingsView({
           </button>
           <div style={{ marginTop: 12 }}>
             {users.map((u) => (
-              <div key={u.id} className="row-between" style={{ padding: '7px 0', borderBottom: '1px solid var(--border)' }}>
-                <span style={{ fontSize: 13 }}><strong>{u.display_name}</strong> <span className="muted">@{u.username}</span></span>
+              <div key={u.id} className="row-between" style={{ padding: '9px 0', borderBottom: '1px solid var(--border)' }}>
+                <span style={{ fontSize: 13 }}><strong>{u.display_name || u.username}</strong> <span className="muted">@{u.username}</span></span>
                 <span className="pill">{u.role}</span>
               </div>
             ))}

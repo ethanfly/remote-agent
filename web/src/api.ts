@@ -148,10 +148,42 @@ export const api = {
       `/api/v1/sessions/${id}`
     ),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/v1/sessions/${id}`, { method: 'DELETE' }),
-  postMessage: (sessionId: string, content: string, model_id?: string) =>
+  postMessage: (sessionId: string, content: string, model_id?: string, attachment_ids?: string[]) =>
     req<{ accepted: boolean }>(`/api/v1/sessions/${sessionId}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ content, ...(model_id ? { model_id } : {}) }),
+      body: JSON.stringify({
+        content,
+        ...(model_id ? { model_id } : {}),
+        ...(attachment_ids && attachment_ids.length ? { attachment_ids } : {}),
+      }),
+    }),
+  uploadAttachment: (file: File, sessionId?: string, onProgress?: (pct: number) => void) =>
+    new Promise<import('./types').Attachment>((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      const fd = new FormData()
+      fd.append('file', file, file.name || 'pasted-image.png')
+      if (sessionId) fd.append('session_id', sessionId)
+      xhr.open('POST', '/api/v1/attachments')
+      xhr.withCredentials = true
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100))
+      }
+      xhr.onload = () => {
+        let data: Record<string, unknown> = {}
+        try {
+          data = JSON.parse(xhr.responseText)
+        } catch {
+          // ignore
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress?.(100)
+          resolve(data as unknown as import('./types').Attachment)
+        } else {
+          reject(new ApiError(String(data.error || xhr.responseText || `HTTP ${xhr.status}`), xhr.status))
+        }
+      }
+      xhr.onerror = () => reject(new ApiError('网络错误，上传失败', 0))
+      xhr.send(fd)
     }),
   runTool: (sessionId: string, tool: string, args: Record<string, unknown>) =>
     req<{ accepted: boolean }>(`/api/v1/sessions/${sessionId}/tool-run`, {

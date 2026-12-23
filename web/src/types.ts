@@ -89,11 +89,26 @@ export interface ChatSession {
   updated_at: number
 }
 
+export interface Attachment {
+  id: string
+  kind: 'image' | 'file'
+  name: string
+  mime: string
+  size: number
+  text_preview?: string
+  width?: number
+  height?: number
+  created_at: number
+  url: string
+  thumb_url?: string
+}
+
 export interface Message {
   id: string
   session_id: string
   role: 'user' | 'assistant' | 'tool' | 'system'
   content: string
+  attachments?: Attachment[]
   tool_calls?: unknown
   tool_call_id?: string
   created_at: number

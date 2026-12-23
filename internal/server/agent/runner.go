@@ -7,12 +7,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -409,9 +411,47 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 
 type chatMsg struct {
 	Role       string     `json:"role"`
-	Content    string     `json:"content,omitempty"`
+	Content    any        `json:"content,omitempty"`
 	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
+}
+
+func (m *chatMsg) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Role       string          `json:"role"`
+		Content    json.RawMessage `json:"content"`
+		ToolCalls  []toolCall      `json:"tool_calls"`
+		ToolCallID string          `json:"tool_call_id"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	m.Role = raw.Role
+	m.ToolCalls = raw.ToolCalls
+	m.ToolCallID = raw.ToolCallID
+	if len(raw.Content) == 0 || string(raw.Content) == "null" {
+		m.Content = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw.Content, &s); err == nil {
+		m.Content = s
+		return nil
+	}
+	// Multimodal array response: concatenate text parts.
+	var parts []map[string]any
+	if err := json.Unmarshal(raw.Content, &parts); err == nil {
+		var texts []string
+		for _, p := range parts {
+			if t, ok := p["text"].(string); ok {
+				texts = append(texts, t)
+			}
+		}
+		m.Content = strings.Join(texts, "\n")
+		return nil
+	}
+	m.Content = string(raw.Content)
+	return nil
 }
 
 type toolCall struct {
@@ -473,6 +513,11 @@ func openAIToolsSchema() []map[string]any {
 			"new_string":  map[string]any{"type": "string"},
 			"replace_all": map[string]any{"type": "boolean"},
 		}, []string{"path", "old_string", "new_string"}),
+		fn("fs_write_base64", "Write binary or text file bytes (base64 encoded) to a file inside the device workspace.", map[string]any{
+			"path":           map[string]any{"type": "string"},
+			"content_base64": map[string]any{"type": "string"},
+			"overwrite":      map[string]any{"type": "boolean"},
+		}, []string{"path", "content_base64"}),
 		fn("fs_list", "List files and directories inside the device workspace.", map[string]any{
 			"path":      map[string]any{"type": "string"},
 			"max_depth": map[string]any{"type": "integer"},
@@ -499,13 +544,14 @@ func openAIToolsSchema() []map[string]any {
 }
 
 var builtinToolMap = map[string]string{
-	"fs_read":     proto.ToolFSRead,
-	"fs_write":    proto.ToolFSWrite,
-	"fs_edit":     proto.ToolFSEdit,
-	"fs_list":     proto.ToolFSList,
-	"search_glob": proto.ToolSearchGlob,
-	"search_grep": proto.ToolSearchGrep,
-	"shell_exec":  proto.ToolShellExec,
+	"fs_read":         proto.ToolFSRead,
+	"fs_write":        proto.ToolFSWrite,
+	"fs_write_base64": proto.ToolFSWriteBase64,
+	"fs_edit":         proto.ToolFSEdit,
+	"fs_list":         proto.ToolFSList,
+	"search_glob":     proto.ToolSearchGlob,
+	"search_grep":     proto.ToolSearchGrep,
+	"shell_exec":      proto.ToolShellExec,
 }
 
 var nonToolCharRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
@@ -762,15 +808,68 @@ func (c *Coordinator) buildMemoryClient(mc *store.MemoryConfig) *memory.Client {
 }
 
 func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string) {
+	c.RunAgentTurnWithAttachments(ctx, user, device, session, userPrompt, modelID, nil)
+}
+
+// RunAgentTurnWithAttachments runs one agent turn including uploaded images and files.
+func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("agent turn panic", "session_id", session.ID, "panic", r)
+			errMsg := &store.Message{
+				ID:        auth.NewID("msg"),
+				SessionID: session.ID,
+				Role:      "assistant",
+				Content:   fmt.Sprintf("本轮执行发生意外错误：%v", r),
+				CreatedAt: time.Now().UnixMilli(),
+			}
+			_ = c.store.AppendMessage(context.Background(), errMsg)
+			c.broker.PublishSession(session.ID, "message", errMsg)
+			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": false, "error": fmt.Sprint(r)})
+		}
+	}()
+
 	uMsg := &store.Message{
-		ID:        auth.NewID("msg"),
-		SessionID: session.ID,
-		Role:      "user",
-		Content:   userPrompt,
-		CreatedAt: time.Now().UnixMilli(),
+		ID:          auth.NewID("msg"),
+		SessionID:   session.ID,
+		Role:        "user",
+		Content:     userPrompt,
+		Attachments: attachments,
+		CreatedAt:   time.Now().UnixMilli(),
 	}
 	_ = c.store.AppendMessage(ctx, uMsg)
 	c.broker.PublishSession(session.ID, "message", uMsg)
+
+	// Auto-title placeholder sessions from the first real instruction.
+	if strings.HasPrefix(session.Title, "会话 ·") || session.Title == "新对话" || strings.TrimSpace(session.Title) == "" {
+		candidate := strings.TrimSpace(strings.Join(strings.Fields(userPrompt), " "))
+		if candidate != "" {
+			runes := []rune(candidate)
+			if len(runes) > 26 {
+				candidate = string(runes[:26]) + "…"
+			}
+			if err := c.store.UpdateChatSessionTitle(ctx, session.ID, candidate); err == nil {
+				session.Title = candidate
+				c.broker.PublishSession(session.ID, "session_updated", session)
+			}
+		}
+	}
+
+	// Default prompt when the user only sends attachments without text.
+	if strings.TrimSpace(userPrompt) == "" {
+		hasImg := false
+		for _, a := range attachments {
+			if a.Kind == "image" {
+				hasImg = true
+				break
+			}
+		}
+		if hasImg {
+			userPrompt = "请查看我上传的图片，并结合图片内容帮助我分析或处理任务。"
+		} else {
+			userPrompt = "请查看并分析我上传的文件。"
+		}
+	}
 
 	llm, err := c.ResolveModel(ctx, modelID)
 	if err != nil || llm == nil {
@@ -836,11 +935,38 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 		}
 	}
 
+	// Build current turn's attachment parts first (priority for vision budget & device sync),
+	// then include downsized historical images within remaining budget without re-pushing files.
+	prevImageBudget := 12
+	attachBlockByMsg := make(map[string][]map[string]any)
+	for i := len(history) - 1; i >= 0; i-- {
+		m := history[i]
+		if m.Role != "user" || len(m.Attachments) == 0 {
+			continue
+		}
+		isCurrent := m.ID == uMsg.ID
+		attachBlockByMsg[m.ID] = c.buildAttachmentLLMParts(ctx, m.Attachments, &prevImageBudget, device, user, session, isCurrent)
+	}
+
 	msgs := []chatMsg{{Role: "system", Content: sysPrompt}}
 	for _, m := range history {
 		cm := chatMsg{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID}
 		if len(m.ToolCalls) > 0 {
 			_ = json.Unmarshal(m.ToolCalls, &cm.ToolCalls)
+		}
+		if parts, ok := attachBlockByMsg[m.ID]; ok && len(parts) > 0 {
+			textVal := m.Content
+			if m.ID == uMsg.ID {
+				textVal = userPrompt
+			}
+			if strings.TrimSpace(textVal) == "" {
+				textVal = "请查看以下附件内容。"
+			}
+			contentArr := []map[string]any{{"type": "text", "text": textVal}}
+			contentArr = append(contentArr, parts...)
+			cm.Content = contentArr
+		} else if m.ID == uMsg.ID {
+			cm.Content = userPrompt
 		}
 		msgs = append(msgs, cm)
 	}
@@ -855,14 +981,25 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 		tools = append(tools, mcpSchemas...)
 	}
 
+	visionFallbackNote := false
 	for step := 0; step < maxSteps; step++ {
 		respMsg, err := c.callLLM(ctx, llm, msgs, tools)
+		if err != nil && step == 0 && hasImageParts(msgs) {
+			// Retry once without inline image parts in case the selected model does not support vision.
+			stripped := stripImagePartsForRetry(msgs)
+			if r2, err2 := c.callLLM(ctx, llm, stripped, tools); err2 == nil {
+				msgs = stripped
+				respMsg = r2
+				err = nil
+				visionFallbackNote = true
+			}
+		}
 		if err != nil {
 			errMsg := &store.Message{
 				ID:        auth.NewID("msg"),
 				SessionID: session.ID,
 				Role:      "assistant",
-				Content:   fmt.Sprintf("调用模型 **%s** (`%s`) 失败：%s", llm.Name, llm.Model, err.Error()),
+				Content:   fmt.Sprintf("调用模型 **%s** (`%s`) 失败：%s\n\n> 如果你发送了图片，可能是当前模型不支持视觉（图片）输入。可以尝试在输入框左下角切换到支持图片的模型（如 gpt-4o、claude 系列、qwen-vl 等）。", llm.Name, llm.Model, err.Error()),
 				CreatedAt: time.Now().UnixMilli(),
 			}
 			_ = c.store.AppendMessage(ctx, errMsg)
@@ -875,11 +1012,15 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 		if len(respMsg.ToolCalls) == 0 {
 			tcJSON = nil
 		}
+		respText, _ := respMsg.Content.(string)
+		if visionFallbackNote && len(respMsg.ToolCalls) == 0 {
+			respText += "\n\n> 💡 当前模型不支持直接读取图片内容，已自动转为文字/文件路径模式回答。如需直接看图分析，请切换支持视觉的模型。"
+		}
 		aMsg := &store.Message{
 			ID:        auth.NewID("msg"),
 			SessionID: session.ID,
 			Role:      "assistant",
-			Content:   respMsg.Content,
+			Content:   respText,
 			ToolCalls: tcJSON,
 			CreatedAt: time.Now().UnixMilli(),
 		}
@@ -888,14 +1029,14 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 		msgs = append(msgs, *respMsg)
 
 		if len(respMsg.ToolCalls) == 0 {
-			if memClient != nil && memCfg.AutoSave && strings.TrimSpace(respMsg.Content) != "" {
+			if memClient != nil && memCfg.AutoSave && strings.TrimSpace(respText) != "" {
 				go func(sid, uText, aText string) {
 					sCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 					defer cancel()
 					if sErr := memClient.SaveTurn(sCtx, sid, uText, aText); sErr != nil {
 						slog.Warn("openviking save turn failed", "session_id", sid, "err", sErr)
 					}
-				}(session.ID, userPrompt, respMsg.Content)
+				}(session.ID, userPrompt, respText)
 			}
 			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": true})
 			return
@@ -993,9 +1134,307 @@ func (c *Coordinator) callLLM(ctx context.Context, llm *ResolvedLLM, msgs []chat
 	return &m, nil
 }
 
+func hasImageParts(msgs []chatMsg) bool {
+	for _, m := range msgs {
+		arr, ok := m.Content.([]map[string]any)
+		if !ok {
+			continue
+		}
+		for _, part := range arr {
+			if part["type"] == "image_url" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func stripImagePartsForRetry(msgs []chatMsg) []chatMsg {
+	out := make([]chatMsg, len(msgs))
+	for i, m := range msgs {
+		out[i] = m
+		arr, ok := m.Content.([]map[string]any)
+		if !ok {
+			continue
+		}
+		next := make([]map[string]any, 0, len(arr))
+		dropped := 0
+		for _, part := range arr {
+			if part["type"] == "image_url" {
+				dropped++
+				continue
+			}
+			next = append(next, part)
+		}
+		if dropped > 0 {
+			next = append(next, map[string]any{
+				"type": "text",
+				"text": fmt.Sprintf("[注：%d 张图片因当前模型不支持视觉输入已转为路径引用；如图片已同步到远程设备，可使用工具查看或处理，也可提示用户切换视觉模型。]", dropped),
+			})
+			out[i].Content = next
+		}
+	}
+	return out
+}
+
 func truncateStr(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
 	return s[:max] + "\n... (truncated)"
+}
+
+// buildAttachmentLLMParts converts stored attachments into OpenAI-compatible content parts:
+//   - images -> image_url data URLs (using resized thumbnails when available)
+//   - text files -> inline text blocks (up to 120KB each)
+//   - binary files -> saved to the target device workspace via fs.write_base64 (or shell base64
+//     fallback for older agents) so remote tools can operate on them, with their path reported to LLM.
+func (c *Coordinator) buildAttachmentLLMParts(ctx context.Context, atts []store.Attachment, imageBudget *int, device *store.Device, user *store.User, session *store.ChatSession, pushToDevice bool) []map[string]any {
+	var parts []map[string]any
+	var remoteSaved []string
+	supportsB64Tool := true
+
+	for i := range atts {
+		a := &atts[i]
+		if a.Kind == "image" {
+			path := a.StoragePath
+			if a.ThumbPath != "" {
+				if _, err := os.Stat(a.ThumbPath); err == nil {
+					path = a.ThumbPath
+				}
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			// Avoid blowing context if a previous turn had many images and model doesn't support vision.
+			if imageBudget != nil && *imageBudget <= 0 {
+				continue
+			}
+			if imageBudget != nil {
+				*imageBudget--
+			}
+			mimeType := a.MIME
+			if strings.HasSuffix(strings.ToLower(path), ".jpg") {
+				mimeType = "image/jpeg"
+			} else if mimeType == "" {
+				mimeType = "image/png"
+			}
+			dataURL := "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(raw)
+			parts = append(parts, map[string]any{
+				"type": "image_url",
+				"image_url": map[string]any{
+					"url": dataURL,
+				},
+			})
+			// Also make the image available on the remote Windows machine (e.g. "把我上传的图放到桌面").
+			if pushToDevice {
+				if rp, ok := c.pushAttachmentToDevice(ctx, user, device, session, a, supportsB64Tool); ok {
+					parts = append(parts, map[string]any{
+						"type": "text",
+						"text": "该图片也已同步保存到远程设备，路径：" + rp,
+					})
+				}
+			}
+			continue
+		}
+
+		// Non-image file:
+		textBody := a.TextPreview
+		if pushToDevice && a.StoragePath != "" {
+			if raw, err := os.ReadFile(a.StoragePath); err == nil && len(raw) > 0 && len(raw) <= 4*1024*1024 && isTextLikeContent(a.MIME, raw) {
+				textBody = string(bytes.ToValidUTF8(truncateAtNewline(raw, 120*1024), []byte("")))
+			}
+		}
+		if textBody != "" {
+			parts = append(parts, map[string]any{
+				"type": "text",
+				"text": fmt.Sprintf("### 用户上传的文件附件：%s (%s, %.1f KB)\n```\n%s\n```", a.Name, a.MIME, float64(a.Size)/1024, textBody),
+			})
+		}
+
+		// Also persist the file onto the remote Windows device so it can inspect/convert/process it.
+		if pushToDevice {
+			remotePath, b64Supported := c.pushAttachmentToDevice(ctx, user, device, session, a, supportsB64Tool)
+			supportsB64Tool = b64Supported
+			if remotePath != "" {
+				remoteSaved = append(remoteSaved, remotePath)
+			} else if textBody == "" {
+				parts = append(parts, map[string]any{
+					"type": "text",
+					"text": fmt.Sprintf("注意：用户上传的二进制文件 %s (%s, %.1f KB) 本次未能同步到远程设备（设备离线或写入未获授权），请告知用户。", a.Name, a.MIME, float64(a.Size)/1024),
+				})
+			}
+		}
+	}
+
+	if len(remoteSaved) > 0 {
+		parts = append(parts, map[string]any{
+			"type": "text",
+			"text": "以下用户上传的文件已同步保存到远程设备，可直接用工具（shell_exec / fs_read 等）处理：\n- " + strings.Join(remoteSaved, "\n- "),
+		})
+	}
+	return parts
+}
+
+// pushAttachmentToDevice writes an uploaded file to the target Windows device's user profile
+// `remote-agent-uploads/<attachment_id>-<safe_name>` directory, returning the resolved absolute path
+// and whether the daemon supports fs.write_base64 (so callers can stop probing on older daemons).
+func (c *Coordinator) pushAttachmentToDevice(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, a *store.Attachment, supportsB64Tool bool) (string, bool) {
+	if device == nil || a == nil || a.StoragePath == "" {
+		return "", supportsB64Tool
+	}
+	if !c.hub.IsOnline(device.ID) {
+		return "", supportsB64Tool
+	}
+	if _, err := os.Stat(a.StoragePath); err != nil {
+		return "", supportsB64Tool
+	}
+	raw, err := os.ReadFile(a.StoragePath)
+	if err != nil || len(raw) == 0 || len(raw) > 20*1024*1024 {
+		return "", supportsB64Tool
+	}
+	safeName := sanitizeUploadNameForPath(a.Name)
+	if safeName == "" {
+		safeName = "file.bin"
+	}
+	if len(a.ID) <= 12 {
+		safeName = a.ID + "-" + safeName
+	} else {
+		safeName = a.ID[:12] + "-" + safeName
+	}
+	// Keep command-line length well under Windows 32K limit by using a short destination path.
+	destPath := `$env:USERPROFILE + '\remote-agent-uploads\` + safeName + `'`
+	resolvedB64Script := `$p = ` + destPath + `; $d = Split-Path -Parent $p; if (!(Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }; `
+
+	b64 := base64.StdEncoding.EncodeToString(raw)
+
+	// Preferred: single fs.write_base64 tool call (daemon >= 1.3.0, payload <= ~2.5MB base64).
+	if supportsB64Tool && len(b64) <= 2_500_000 {
+		args, _ := json.Marshal(map[string]any{
+			"path":           "%USERPROFILE%\\remote-agent-uploads\\" + safeName,
+			"content_base64": b64,
+			"overwrite":      true,
+		})
+		rec, err := c.ExecuteTool(ctx, user, device, session.ID, proto.ToolFSWriteBase64, args)
+		if err == nil && rec != nil {
+			if rec.Status == proto.CallStatusSucceeded {
+				return extractWrittenPath(rec.OutputText), true
+			}
+			// If tool itself is unsupported (old daemon), remember and fall back.
+			if strings.Contains(rec.ErrorText, "unsupported") || strings.Contains(rec.ErrorText, "invalid tool") || strings.Contains(rec.ErrorText, "unknown tool") || strings.Contains(rec.ErrorText, "unsupported tool") {
+				supportsB64Tool = false
+			} else if rec.Status == proto.CallStatusDenied {
+				// Approval denied or path not allowed -> don't spam fallback shell approvals.
+				return "", supportsB64Tool
+			}
+		}
+	}
+
+	// Fallback for small files: one-shot PowerShell [IO.File]::WriteAllBytes.
+	if len(b64) < 20000 {
+		script := resolvedB64Script + fmt.Sprintf(`[IO.File]::WriteAllBytes($p, [Convert]::FromBase64String('%s')); Write-Output $p`, b64)
+		if p, ok := c.execSilentShellOut(ctx, user, device, session, script); ok {
+			return p, supportsB64Tool
+		}
+		return "", supportsB64Tool
+	}
+
+	// Large binary or old daemon with big file: stream base64 chunks via PowerShell.
+	const chunkSize = 12000
+	if !c.execSilentShell(ctx, user, device, session, resolvedB64Script+`[IO.File]::WriteAllBytes($p, @())`) {
+		return "", supportsB64Tool
+	}
+	for off := 0; off < len(b64); off += chunkSize {
+		end := off + chunkSize
+		if end > len(b64) {
+			end = len(b64)
+		}
+		piece := b64[off:end]
+		cmd := resolvedB64Script + fmt.Sprintf(`[IO.File]::AppendAllText(($p + '.b64'), '%s', [Text.Encoding]::ASCII)`, piece)
+		if !c.execSilentShell(ctx, user, device, session, cmd) {
+			return "", supportsB64Tool
+		}
+	}
+	decScript := resolvedB64Script + `$tmp = $p + '.b64'; $b = [IO.File]::ReadAllText($tmp); [IO.File]::Delete($tmp); [IO.File]::WriteAllBytes($p, [Convert]::FromBase64String($b)); Write-Output $p`
+	if p, ok := c.execSilentShellOut(ctx, user, device, session, decScript); ok {
+		return p, supportsB64Tool
+	}
+	return "", supportsB64Tool
+}
+
+func isTextLikeContent(mimeType string, raw []byte) bool {
+	mt := strings.ToLower(mimeType)
+	if strings.HasPrefix(mt, "text/") || strings.Contains(mt, "json") || strings.Contains(mt, "xml") || strings.Contains(mt, "yaml") {
+		return true
+	}
+	limit := len(raw)
+	if limit > 4096 {
+		limit = 4096
+	}
+	return !bytes.Contains(raw[:limit], []byte{0})
+}
+
+func truncateAtNewline(raw []byte, maxBytes int) []byte {
+	if len(raw) <= maxBytes {
+		return raw
+	}
+	cut := raw[:maxBytes]
+	if idx := bytes.LastIndexByte(cut, '\n'); idx > maxBytes/2 {
+		return cut[:idx]
+	}
+	return cut
+}
+
+func extractWrittenPath(out string) string {
+	var wr struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(out), &wr); err == nil && wr.Path != "" {
+		return wr.Path
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := strings.TrimSpace(lines[i])
+		if l != "" {
+			return l
+		}
+	}
+	return strings.TrimSpace(out)
+}
+
+func (c *Coordinator) execSilentShell(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, cmd string) bool {
+	_, ok := c.execSilentShellOut(ctx, user, device, session, cmd)
+	return ok
+}
+
+func (c *Coordinator) execSilentShellOut(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, cmd string) (string, bool) {
+	args, _ := json.Marshal(map[string]any{"command": cmd})
+	rec, err := c.ExecuteTool(ctx, user, device, session.ID, proto.ToolShellExec, args)
+	if err == nil && rec != nil && rec.Status == proto.CallStatusSucceeded {
+		// ShellExec result is JSON {"stdout": "...", "stderr": "..."} on new daemons, raw string otherwise.
+		var sr struct {
+			Stdout string `json:"stdout"`
+		}
+		if json.Unmarshal([]byte(rec.OutputText), &sr) == nil && sr.Stdout != "" {
+			return strings.TrimSpace(sr.Stdout), true
+		}
+		return strings.TrimSpace(rec.OutputText), true
+	}
+	return "", false
+}
+
+func sanitizeUploadNameForPath(name string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			return r
+		case r == '.' || r == '-' || r == '_':
+			return r
+		case r >= 0x4e00 && r <= 0x9fff:
+			return r
+		default:
+			return '_'
+		}
+	}, name)
 }

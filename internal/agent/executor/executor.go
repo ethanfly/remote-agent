@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,9 +26,9 @@ import (
 )
 
 const (
-	maxReadFileBytes  = 2 * 1024 * 1024
-	maxShellOutput    = 512 * 1024
-	defaultReadLimit  = 400
+	maxReadFileBytes   = 2 * 1024 * 1024
+	maxShellOutput     = 512 * 1024
+	defaultReadLimit   = 400
 	defaultListEntries = 300
 	defaultSearchLimit = 100
 )
@@ -90,6 +91,18 @@ func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk 
 			return nil, nil, false, &ToolError{Code: "invalid_args", Message: err.Error()}
 		}
 		res, err := e.fsWrite(a)
+		if err != nil {
+			return nil, nil, false, wrapErr(err)
+		}
+		b, _ := json.Marshal(res)
+		return b, nil, false, nil
+
+	case proto.ToolFSWriteBase64:
+		var a proto.FSWriteBase64Args
+		if err := json.Unmarshal(call.Args, &a); err != nil {
+			return nil, nil, false, &ToolError{Code: "invalid_args", Message: err.Error()}
+		}
+		res, err := e.fsWriteBase64(a)
 		if err != nil {
 			return nil, nil, false, wrapErr(err)
 		}
@@ -281,6 +294,42 @@ func (e *Executor) fsWrite(a proto.FSWriteArgs) (*proto.FSWriteResult, error) {
 		BytesWritten: len(a.Content),
 		Created:      created,
 		Diff:         simpleDiff(p, oldText, a.Content, 80),
+	}, nil
+}
+
+func (e *Executor) fsWriteBase64(a proto.FSWriteBase64Args) (*proto.FSWriteResult, error) {
+	a.Path = guard.ExpandEnv(strings.TrimSpace(a.Path))
+	if strings.TrimSpace(a.Path) == "" {
+		return nil, fmt.Errorf("%w: path is required", guard.ErrBadPath)
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(a.ContentBase64))
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid content_base64: %v", guard.ErrBadPath, err)
+	}
+	if len(raw) > 32*1024*1024 {
+		return nil, fmt.Errorf("%w: file exceeds 32MB limit", guard.ErrBadPath)
+	}
+	p, err := e.guard.ResolvePath(a.Path)
+	if err != nil {
+		return nil, err
+	}
+	created := true
+	if _, err := os.Stat(p); err == nil {
+		if !a.Overwrite {
+			return nil, fmt.Errorf("file already exists: %s", p)
+		}
+		created = false
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, err
+	}
+	if err := atomicWriteFile(p, raw); err != nil {
+		return nil, err
+	}
+	return &proto.FSWriteResult{
+		Path:         p,
+		BytesWritten: len(raw),
+		Created:      created,
 	}, nil
 }
 

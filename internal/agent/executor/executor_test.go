@@ -1,8 +1,11 @@
 package executor
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -140,5 +143,78 @@ func TestShellExecStreamAndCancel(t *testing.T) {
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("cancellation took too long: %s", time.Since(start))
+	}
+}
+
+func TestFSWriteBase64Tool(t *testing.T) {
+	root := t.TempDir()
+	g := guard.New([]string{root}, proto.DefaultDevicePolicy())
+	ex := New(g)
+	ctx := context.Background()
+
+	payload := []byte{0x00, 0x01, 0xff, 0xfe, 'h', 'i', 0x00, 0x7f}
+	args, _ := json.Marshal(map[string]any{
+		"path":           "sub/dir/blob.bin",
+		"content_base64": base64.StdEncoding.EncodeToString(payload),
+		"overwrite":      false,
+	})
+	raw, _, _, err := ex.Run(ctx, proto.ToolCallPayload{CallID: "b1", Tool: proto.ToolFSWriteBase64, Args: args}, nil)
+	if err != nil {
+		t.Fatalf("fs.write_base64 failed: %v", err)
+	}
+	var res proto.FSWriteResult
+	_ = json.Unmarshal(raw, &res)
+	if !res.Created || res.BytesWritten != len(payload) {
+		t.Fatalf("unexpected write result: %+v", res)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "sub", "dir", "blob.bin"))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("binary content mismatch: %v %v", got, err)
+	}
+
+	// Existing file without overwrite must fail.
+	_, _, _, err = ex.Run(ctx, proto.ToolCallPayload{CallID: "b2", Tool: proto.ToolFSWriteBase64, Args: args}, nil)
+	if err == nil {
+		t.Fatalf("expected overwrite=false error on existing file")
+	}
+
+	// Overwrite allowed when requested.
+	args2, _ := json.Marshal(map[string]any{
+		"path":           filepath.Join(root, "sub", "dir", "blob.bin"),
+		"content_base64": base64.StdEncoding.EncodeToString([]byte("new")),
+		"overwrite":      true,
+	})
+	_, _, _, err = ex.Run(ctx, proto.ToolCallPayload{CallID: "b3", Tool: proto.ToolFSWriteBase64, Args: args2}, nil)
+	if err != nil {
+		t.Fatalf("overwrite failed: %v", err)
+	}
+
+	// %USERPROFILE% expansion must produce an absolute path inside the profile, not cwd\%USERPROFILE%.
+	t.Setenv("USERPROFILE", root)
+	envArgs, _ := json.Marshal(map[string]any{
+		"path":           `%USERPROFILE%\remote-agent-uploads\env-test.txt`,
+		"content_base64": base64.StdEncoding.EncodeToString([]byte("env-ok")),
+		"overwrite":      true,
+	})
+	eraw, _, _, err := ex.Run(ctx, proto.ToolCallPayload{CallID: "b5", Tool: proto.ToolFSWriteBase64, Args: envArgs}, nil)
+	if err != nil {
+		t.Fatalf("env path write failed: %v", err)
+	}
+	var eres proto.FSWriteResult
+	_ = json.Unmarshal(eraw, &eres)
+	if strings.Contains(eres.Path, "%USERPROFILE%") || !filepath.IsAbs(eres.Path) {
+		t.Fatalf("expected resolved absolute path, got %q", eres.Path)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "remote-agent-uploads", "env-test.txt")); string(b) != "env-ok" {
+		t.Fatalf("expected file in expanded USERPROFILE dir, got %q", b)
+	}
+
+	// Outside roots must be rejected by guard.
+	outside, _ := json.Marshal(map[string]any{
+		"path":           filepath.Join(t.TempDir(), "escape.bin"),
+		"content_base64": base64.StdEncoding.EncodeToString([]byte("x")),
+	})
+	if _, _, _, err := ex.Run(ctx, proto.ToolCallPayload{CallID: "b4", Tool: proto.ToolFSWriteBase64, Args: outside}, nil); err == nil {
+		t.Fatalf("expected path guard denial outside roots")
 	}
 }

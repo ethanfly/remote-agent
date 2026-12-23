@@ -26,6 +26,7 @@ type Config struct {
 	OpenAIModel       string
 	AgentMaxSteps     int
 	AgentUpdateDir    string
+	UploadDir         string
 	AgentUpdatePubKey string
 	PairingTTLSec     int
 	LogFile           string
@@ -108,6 +109,7 @@ func LoadFromEnv() (*Config, error) {
 		OpenAIModel:       envOr("OPENAI_MODEL", "gpt-4o-mini"),
 		AgentMaxSteps:     envInt("AGENT_MAX_STEPS", 16),
 		AgentUpdateDir:    envOr("AGENT_UPDATE_DIR", "./data/updates"),
+		UploadDir:         strings.TrimSpace(os.Getenv("UPLOAD_DIR")),
 		AgentUpdatePubKey: strings.TrimSpace(os.Getenv("AGENT_UPDATE_PUBKEY")),
 		PairingTTLSec:     envInt("PAIRING_TTL_SEC", 300),
 		LogFile:           strings.TrimSpace(os.Getenv("LOG_FILE")),

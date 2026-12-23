@@ -105,6 +105,18 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate %s schema: %w", dialect, err)
 	}
+	// Additive column migrations for existing databases.
+	for _, stmt := range []string{
+		"ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			msg := strings.ToLower(err.Error())
+			if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") {
+				_ = db.Close()
+				return nil, fmt.Errorf("migrate column: %w", err)
+			}
+		}
+	}
 
 	return &Store{db: db, dialect: dialect}, nil
 }
@@ -637,6 +649,11 @@ func (s *Store) TouchChatSession(ctx context.Context, id string, nowMS int64) er
 	return err
 }
 
+func (s *Store) UpdateChatSessionTitle(ctx context.Context, id, title string) error {
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE chat_sessions SET title = ? WHERE id = ?`), title, id)
+	return err
+}
+
 func (s *Store) DeleteChatSession(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, s.q(`DELETE FROM chat_sessions WHERE id = ?`), id)
 	return err
@@ -650,10 +667,17 @@ func (s *Store) AppendMessage(ctx context.Context, m *Message) error {
 	if len(m.ToolCalls) > 0 {
 		tc = string(m.ToolCalls)
 	}
+	attJSON := "[]"
+	if len(m.Attachments) > 0 {
+		b, err := json.Marshal(m.Attachments)
+		if err == nil {
+			attJSON = string(b)
+		}
+	}
 	_, err := s.db.ExecContext(ctx, s.q(`
-		INSERT INTO messages (id, session_id, role, content, tool_calls_json, tool_call_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`), m.ID, m.SessionID, m.Role, m.Content, tc, m.ToolCallID, m.CreatedAt)
+		INSERT INTO messages (id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	`), m.ID, m.SessionID, m.Role, m.Content, tc, m.ToolCallID, attJSON, m.CreatedAt)
 	if err != nil {
 		return err
 	}
@@ -662,7 +686,7 @@ func (s *Store) AppendMessage(ctx context.Context, m *Message) error {
 
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx, s.q(`
-		SELECT id, session_id, role, content, tool_calls_json, tool_call_id, created_at
+		SELECT id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at
 		FROM messages WHERE session_id = ? ORDER BY created_at ASC
 	`), sessionID)
 	if err != nil {
@@ -670,18 +694,128 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 	}
 	defer rows.Close()
 	var out []Message
+	var ids []string
 	for rows.Next() {
 		var m Message
-		var tc string
-		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &tc, &m.ToolCallID, &m.CreatedAt); err != nil {
+		var tc, attJSON string
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &tc, &m.ToolCallID, &attJSON, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		if tc != "" {
 			m.ToolCalls = json.RawMessage(tc)
 		}
+		if attJSON != "" {
+			var atts []Attachment
+			if err := json.Unmarshal([]byte(attJSON), &atts); err == nil {
+				for i := range atts {
+					atts[i].URL = "/api/v1/attachments/" + atts[i].ID
+					if atts[i].Kind == "image" {
+						atts[i].ThumbURL = "/api/v1/attachments/" + atts[i].ID + "?thumb=1"
+					}
+				}
+				m.Attachments = atts
+				for _, a := range atts {
+					ids = append(ids, a.ID)
+				}
+			}
+		}
 		out = append(out, m)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) > 0 {
+		fresh, err := s.GetAttachmentsByIDs(ctx, ids)
+		if err == nil {
+			byID := make(map[string]Attachment, len(fresh))
+			for _, a := range fresh {
+				byID[a.ID] = a
+			}
+			for i := range out {
+				for j := range out[i].Attachments {
+					if full, ok := byID[out[i].Attachments[j].ID]; ok {
+						out[i].Attachments[j] = full
+					}
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// ---------- Attachments ----------
+
+func (s *Store) CreateAttachment(ctx context.Context, a *Attachment) error {
+	if a.CreatedAt == 0 {
+		a.CreatedAt = time.Now().UnixMilli()
+	}
+	_, err := s.db.ExecContext(ctx, s.q(`
+		INSERT INTO attachments (id, user_id, session_id, kind, name, mime, size, sha256, storage_path, thumb_path, text_preview, width, height, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), a.ID, a.UserID, a.SessionID, a.Kind, a.Name, a.MIME, a.Size, a.SHA256, a.StoragePath, a.ThumbPath, a.TextPreview, a.Width, a.Height, a.CreatedAt)
+	return err
+}
+
+func (s *Store) scanAttachment(row interface{ Scan(...any) error }) (*Attachment, error) {
+	var a Attachment
+	if err := row.Scan(&a.ID, &a.UserID, &a.SessionID, &a.Kind, &a.Name, &a.MIME, &a.Size, &a.SHA256, &a.StoragePath, &a.ThumbPath, &a.TextPreview, &a.Width, &a.Height, &a.CreatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	a.URL = "/api/v1/attachments/" + a.ID
+	if a.Kind == "image" {
+		a.ThumbURL = "/api/v1/attachments/" + a.ID + "?thumb=1"
+	}
+	return &a, nil
+}
+
+const attachmentCols = `id, user_id, session_id, kind, name, mime, size, sha256, storage_path, thumb_path, text_preview, width, height, created_at`
+
+func (s *Store) GetAttachment(ctx context.Context, id string) (*Attachment, error) {
+	row := s.db.QueryRowContext(ctx, s.q(`SELECT `+attachmentCols+` FROM attachments WHERE id = ?`), id)
+	return s.scanAttachment(row)
+}
+
+func (s *Store) GetAttachmentsByIDs(ctx context.Context, ids []string) ([]Attachment, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx, s.q(`SELECT `+attachmentCols+` FROM attachments WHERE id IN (`+strings.Join(placeholders, ",")+`)`), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Attachment
+	for rows.Next() {
+		a, err := s.scanAttachment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *a)
+	}
 	return out, rows.Err()
+}
+
+func (s *Store) BindAttachmentsToMessage(ctx context.Context, userID string, ids []string, sessionID string) error {
+	for _, id := range ids {
+		if _, err := s.db.ExecContext(ctx, s.q(`UPDATE attachments SET session_id = ? WHERE id = ? AND user_id = ?`), sessionID, id, userID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) UpdateAttachmentText(ctx context.Context, id, text string) error {
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE attachments SET text_preview = ? WHERE id = ?`), text, id)
+	return err
 }
 
 // ---------- Tool Calls (Audit) ----------

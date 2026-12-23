@@ -55,11 +55,11 @@ export function ModelsView({
   }
 
   return (
-    <div style={{ maxWidth: 960, margin: '0 auto' }}>
-      <div className="row-between" style={{ marginBottom: 14 }}>
+    <div className="page-container">
+      <div className="page-head">
         <div>
-          <h2 style={{ margin: 0, fontSize: 19, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <IconCpu size={20} /> 模型管理（vLLM / OpenAI 兼容）
+          <h2 className="page-title">
+            <IconCpu size={21} /> 模型管理
           </h2>
           <div className="muted" style={{ marginTop: 4 }}>
             支持无 API Key 的本地 vLLM、Ollama 及任意 OpenAI 兼容接口；Key 在服务端使用 AES-256-GCM 加密存储
@@ -115,7 +115,7 @@ export function ModelsView({
                 )}
               </div>
               <div className="muted mono" style={{ marginTop: 8, wordBreak: 'break-all' }}>
-                模型: <span style={{ color: '#e2e8f0' }}>{m.model}</span>
+                模型: <span style={{ color: 'var(--text)' }}>{m.model}</span>
               </div>
               <div className="muted mono" style={{ marginTop: 3, wordBreak: 'break-all' }}>
                 地址: {m.base_url}

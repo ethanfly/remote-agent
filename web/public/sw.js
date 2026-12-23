@@ -1,4 +1,4 @@
-const CACHE_NAME = 'remote-agent-v1';
+const CACHE_NAME = 'remote-agent-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
