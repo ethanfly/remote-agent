@@ -85,7 +85,7 @@ func sampleIcon(x, y, aa float64) [4]float64 {
 	dBorder := math.Abs(dInner) - strokeHalf
 	borderA := clamp01(0.5 - dBorder/aa)
 	if borderA > 0 {
-		t := clamp01(((x-14)+(y-14)) / 200.0)
+		t := clamp01(((x - 14) + (y - 14)) / 200.0)
 		gr := lerp(0x38/255.0, 0x63/255.0, t)
 		gg := lerp(0xbd/255.0, 0x66/255.0, t)
 		gb := lerp(0xf8/255.0, 0xf1/255.0, t)
@@ -164,17 +164,17 @@ func encodeBMPFrame(img *image.NRGBA) []byte {
 	andSize := andStride * h
 
 	var buf bytes.Buffer
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(40))        // biSize
-	_ = binary.Write(&buf, binary.LittleEndian, int32(w))          // biWidth
-	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2))        // biHeight (XOR + AND)
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))         // biPlanes
-	_ = binary.Write(&buf, binary.LittleEndian, uint16(32))        // biBitCount
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))         // biCompression (BI_RGB)
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(40)) // biSize
+	_ = binary.Write(&buf, binary.LittleEndian, int32(w))   // biWidth
+	_ = binary.Write(&buf, binary.LittleEndian, int32(h*2)) // biHeight (XOR + AND)
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))  // biPlanes
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(32)) // biBitCount
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))  // biCompression (BI_RGB)
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(xorSize+andSize))
-	_ = binary.Write(&buf, binary.LittleEndian, int32(0))          // biXPelsPerMeter
-	_ = binary.Write(&buf, binary.LittleEndian, int32(0))          // biYPelsPerMeter
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))         // biClrUsed
-	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))         // biClrImportant
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))  // biXPelsPerMeter
+	_ = binary.Write(&buf, binary.LittleEndian, int32(0))  // biYPelsPerMeter
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0)) // biClrUsed
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0)) // biClrImportant
 
 	for y := h - 1; y >= 0; y-- {
 		for x := 0; x < w; x++ {
@@ -349,13 +349,13 @@ func buildRsrcSyso(frames []iconFrame) []byte {
 	copy(rsrc[groupRawOff:], groupData)
 
 	const (
-		coffHdrSize = 20
-		secHdrSize  = 40
-		relocSize   = 10
-		machineAMD64 = 0x8664
+		coffHdrSize      = 20
+		secHdrSize       = 40
+		relocSize        = 10
+		machineAMD64     = 0x8664
 		relAMD64ADDR32NB = 0x0003
-		scnCntInitData = 0x00000040
-		scnMemRead     = 0x40000000
+		scnCntInitData   = 0x00000040
+		scnMemRead       = 0x40000000
 	)
 	ptrRaw := uint32(coffHdrSize + secHdrSize)
 	ptrRel := ptrRaw + uint32(len(rsrc))
@@ -364,12 +364,12 @@ func buildRsrcSyso(frames []iconFrame) []byte {
 	var out bytes.Buffer
 	// IMAGE_FILE_HEADER
 	_ = binary.Write(&out, le, uint16(machineAMD64))
-	_ = binary.Write(&out, le, uint16(1))       // NumberOfSections
-	_ = binary.Write(&out, le, uint32(0))       // TimeDateStamp
-	_ = binary.Write(&out, le, ptrSym)          // PointerToSymbolTable
-	_ = binary.Write(&out, le, uint32(1))       // NumberOfSymbols
-	_ = binary.Write(&out, le, uint16(0))       // SizeOfOptionalHeader
-	_ = binary.Write(&out, le, uint16(0))       // Characteristics
+	_ = binary.Write(&out, le, uint16(1)) // NumberOfSections
+	_ = binary.Write(&out, le, uint32(0)) // TimeDateStamp
+	_ = binary.Write(&out, le, ptrSym)    // PointerToSymbolTable
+	_ = binary.Write(&out, le, uint32(1)) // NumberOfSymbols
+	_ = binary.Write(&out, le, uint16(0)) // SizeOfOptionalHeader
+	_ = binary.Write(&out, le, uint16(0)) // Characteristics
 
 	// IMAGE_SECTION_HEADER
 	var secName [8]byte

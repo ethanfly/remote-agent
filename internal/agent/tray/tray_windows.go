@@ -25,39 +25,40 @@ const (
 	wmQuitApp     = wmApp + 4
 	wmNotify      = wmApp + 5
 
-	wmDestroy     = 0x0002
-	wmCommand     = 0x0111
-	wmRButtonUp   = 0x0205
-	wmLButtonDbl  = 0x0203
+	wmDestroy    = 0x0002
+	wmCommand    = 0x0111
+	wmRButtonUp  = 0x0205
+	wmLButtonDbl = 0x0203
 
-	nimAdd        = 0x00000000
-	nimModify     = 0x00000001
-	nimDelete     = 0x00000002
+	nimAdd    = 0x00000000
+	nimModify = 0x00000001
+	nimDelete = 0x00000002
 
-	nifMessage    = 0x00000001
-	nifIcon       = 0x00000002
-	nifTip        = 0x00000004
-	nifInfo       = 0x00000010
+	nifMessage = 0x00000001
+	nifIcon    = 0x00000002
+	nifTip     = 0x00000004
+	nifInfo    = 0x00000010
 
-	niifInfo      = 0x00000001
-	niifWarning   = 0x00000002
+	niifInfo    = 0x00000001
+	niifWarning = 0x00000002
 
-	mfString      = 0x00000000
-	mfSeparator   = 0x00000800
-	mfGrayed      = 0x00000001
-	tpmRightBtn   = 0x0002
+	mfString       = 0x00000000
+	mfSeparator    = 0x00000800
+	mfGrayed       = 0x00000001
+	tpmRightBtn    = 0x0002
 	tpmBottomAlign = 0x0020
-	tpmReturnCmd  = 0x0100
+	tpmReturnCmd   = 0x0100
 
 	mbYesNo       = 0x00000004
 	mbIconWarning = 0x00000030
 	mbTopMost     = 0x00040000
 	idYes         = 6
 
-	cmdStatus     = 1001
+	cmdStatus      = 1001
 	cmdTogglePause = 1002
-	cmdReview     = 1003
-	cmdQuit       = 1004
+	cmdReview      = 1003
+	cmdQuit        = 1004
+	cmdStopInput   = 1005
 
 	idiApplication = 32512
 	imageIcon      = 1
@@ -149,17 +150,19 @@ type Callbacks struct {
 	IsPaused      func() bool
 	OnDecision    func(approvalID, callID string, approved bool)
 	OnQuit        func()
+	OnStopInput   func()
 }
 
 type Tray struct {
-	cb      Callbacks
-	mu      sync.Mutex
-	hwnd    windows.Handle
-	nid     notifyIconDataW
-	status  string
-	paused  bool
-	pending []proto.ApprovalNotifyPayload
-	notice  balloonNotice
+	cb          Callbacks
+	mu          sync.Mutex
+	hwnd        windows.Handle
+	nid         notifyIconDataW
+	status      string
+	paused      bool
+	inputActive bool
+	pending     []proto.ApprovalNotifyPayload
+	notice      balloonNotice
 }
 
 type balloonNotice struct {
@@ -186,6 +189,12 @@ func (t *Tray) SetStatus(status string, paused bool) {
 	if hwnd != 0 {
 		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmUpdateTip, 0, 0)
 	}
+}
+
+func (t *Tray) SetInputControlActive(active bool) {
+	t.mu.Lock()
+	t.inputActive = active
+	t.mu.Unlock()
 }
 
 func (t *Tray) NotifyApproval(a proto.ApprovalNotifyPayload) {
@@ -387,10 +396,14 @@ func (t *Tray) showContextMenu(hwnd windows.Handle) {
 	t.mu.Lock()
 	statusLine := fmt.Sprintf("Status: %s", t.status)
 	paused := t.paused
+	inputActive := t.inputActive
 	pendingCount := len(t.pending)
 	t.mu.Unlock()
 
 	appendMenuStr(hMenu, mfString|mfGrayed, cmdStatus, statusLine)
+	if inputActive {
+		appendMenuStr(hMenu, mfString, cmdStopInput, "Stop Remote Input Control (停止远程键鼠控制)")
+	}
 	if pendingCount > 0 {
 		appendMenuStr(hMenu, mfString, cmdReview, fmt.Sprintf("Review Pending Approval (%d)", pendingCount))
 	}
@@ -413,6 +426,10 @@ func (t *Tray) showContextMenu(hwnd windows.Handle) {
 		}
 	case cmdReview:
 		go t.reviewNextPending()
+	case cmdStopInput:
+		if t.cb.OnStopInput != nil {
+			go t.cb.OnStopInput()
+		}
 	case cmdQuit:
 		if t.cb.OnQuit != nil {
 			go t.cb.OnQuit()

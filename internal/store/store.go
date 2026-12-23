@@ -25,8 +25,9 @@ var (
 )
 
 type Store struct {
-	db      *sql.DB
-	dialect string // "sqlite" | "postgres"
+	db         *sql.DB
+	dialect    string // "sqlite" | "postgres"
+	sqlitePath string // absolute file path for SQLite (empty for :memory: or postgres)
 }
 
 // Open opens either a pure-Go SQLite database (default) or a PostgreSQL database
@@ -108,6 +109,10 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	// Additive column migrations for existing databases.
 	for _, stmt := range []string{
 		"ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+		"ALTER TABLE devices ADD COLUMN group_name TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE devices ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
+		"ALTER TABLE devices ADD COLUMN pending_update_version TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE devices ADD COLUMN update_state_json TEXT NOT NULL DEFAULT ''",
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
 			msg := strings.ToLower(err.Error())
@@ -118,7 +123,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		}
 	}
 
-	return &Store{db: db, dialect: dialect}, nil
+	return &Store{db: db, dialect: dialect, sqlitePath: resolveSQLitePath(dsn, dialect)}, nil
 }
 
 func runSchema(ctx context.Context, db *sql.DB, schema string) error {
@@ -388,7 +393,8 @@ func (s *Store) ConsumePairingCode(ctx context.Context, codeHash string, nowMS i
 func (s *Store) GetDeviceByID(ctx context.Context, id string) (*Device, error) {
 	row := s.db.QueryRowContext(ctx, s.q(`
 		SELECT id, owner_id, name, hostname, os, arch, version, shell, token_hash,
-		       allowed_roots_json, policy_json, status, paused, last_seen_at, created_at, revoked_at
+		       allowed_roots_json, policy_json, status, paused, last_seen_at, created_at, revoked_at,
+		       group_name, tags_json, pending_update_version, update_state_json
 		FROM devices WHERE id = ?
 	`), id)
 	return scanDevice(row)
@@ -397,7 +403,8 @@ func (s *Store) GetDeviceByID(ctx context.Context, id string) (*Device, error) {
 func (s *Store) GetDeviceByTokenHash(ctx context.Context, tokenHash string) (*Device, error) {
 	row := s.db.QueryRowContext(ctx, s.q(`
 		SELECT id, owner_id, name, hostname, os, arch, version, shell, token_hash,
-		       allowed_roots_json, policy_json, status, paused, last_seen_at, created_at, revoked_at
+		       allowed_roots_json, policy_json, status, paused, last_seen_at, created_at, revoked_at,
+		       group_name, tags_json, pending_update_version, update_state_json
 		FROM devices WHERE token_hash = ? AND revoked_at = 0
 	`), tokenHash)
 	return scanDevice(row)
@@ -405,9 +412,10 @@ func (s *Store) GetDeviceByTokenHash(ctx context.Context, tokenHash string) (*De
 
 func scanDevice(sc scanner) (*Device, error) {
 	var d Device
-	var rootsJSON, policyJSON string
+	var rootsJSON, policyJSON, tagsJSON, updateStateJSON string
 	err := sc.Scan(&d.ID, &d.OwnerID, &d.Name, &d.Hostname, &d.OS, &d.Arch, &d.Version, &d.Shell,
-		&d.TokenHash, &rootsJSON, &policyJSON, &d.Status, &d.Paused, &d.LastSeenAt, &d.CreatedAt, &d.RevokedAt)
+		&d.TokenHash, &rootsJSON, &policyJSON, &d.Status, &d.Paused, &d.LastSeenAt, &d.CreatedAt, &d.RevokedAt,
+		&d.GroupName, &tagsJSON, &d.PendingUpdateVersion, &updateStateJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -423,6 +431,16 @@ func scanDevice(sc scanner) (*Device, error) {
 		_ = json.Unmarshal([]byte(policyJSON), &d.Policy)
 	}
 	d.Policy = d.Policy.Normalize()
+	d.Tags = []string{}
+	if tagsJSON != "" {
+		_ = json.Unmarshal([]byte(tagsJSON), &d.Tags)
+	}
+	if updateStateJSON != "" {
+		var st proto.UpdateProgressPayload
+		if json.Unmarshal([]byte(updateStateJSON), &st) == nil && st.Phase != "" {
+			d.UpdateState = &st
+		}
+	}
 	return &d, nil
 }
 
@@ -455,13 +473,15 @@ func (s *Store) ListDevicesForUser(ctx context.Context, user *User) ([]Device, e
 	if user.Role == "admin" {
 		rows, err = s.db.QueryContext(ctx, s.q(`
 			SELECT id, owner_id, name, hostname, os, arch, version, shell, token_hash,
-			       allowed_roots_json, policy_json, status, paused, last_seen_at, created_at, revoked_at
+			       allowed_roots_json, policy_json, status, paused, last_seen_at, created_at, revoked_at,
+		       group_name, tags_json, pending_update_version, update_state_json
 			FROM devices WHERE revoked_at = 0 ORDER BY created_at DESC
 		`))
 	} else {
 		rows, err = s.db.QueryContext(ctx, s.q(`
 			SELECT DISTINCT d.id, d.owner_id, d.name, d.hostname, d.os, d.arch, d.version, d.shell, d.token_hash,
-			       d.allowed_roots_json, d.policy_json, d.status, d.paused, d.last_seen_at, d.created_at, d.revoked_at
+			       d.allowed_roots_json, d.policy_json, d.status, d.paused, d.last_seen_at, d.created_at, d.revoked_at,
+			       d.group_name, d.tags_json, d.pending_update_version, d.update_state_json
 			FROM devices d
 			LEFT JOIN device_grants g ON g.device_id = d.id AND g.user_id = ?
 			WHERE d.revoked_at = 0 AND (d.owner_id = ? OR g.user_id IS NOT NULL)

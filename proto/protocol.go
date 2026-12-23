@@ -31,6 +31,8 @@ const (
 	FrameApprovalResolved = "approval_resolved"
 	FramePolicyUpdate     = "policy_update"
 	FrameUpdateNotify     = "update_notify"
+	FrameUpdateProgress   = "update_progress"
+	FrameInputControl     = "input_control"
 	FrameRevoke           = "revoke"
 	FrameReplayReq        = "replay_req"
 	FrameError            = "error"
@@ -144,13 +146,25 @@ func NewFrame(frameType, id, callID string, seq int64, payload any) (Frame, erro
 
 // DevicePolicy governs automatic approval and local confirmation rules.
 type DevicePolicy struct {
-	FullControl           bool `json:"full_control"`
-	AutoApproveRead       bool `json:"auto_approve_read"`
-	AutoApproveWrite      bool `json:"auto_approve_write"`
-	AutoApproveShell      bool `json:"auto_approve_shell"`
-	RequireLocalHighRisk  bool `json:"require_local_high_risk"`
-	ApprovalTTLSec        int  `json:"approval_ttl_sec"`
-	MaxCommandTimeoutSec  int  `json:"max_command_timeout_sec"`
+	FullControl          bool `json:"full_control"`
+	AutoApproveRead      bool `json:"auto_approve_read"`
+	AutoApproveWrite     bool `json:"auto_approve_write"`
+	AutoApproveShell     bool `json:"auto_approve_shell"`
+	RequireLocalHighRisk bool `json:"require_local_high_risk"`
+	ApprovalTTLSec       int  `json:"approval_ttl_sec"`
+	MaxCommandTimeoutSec int  `json:"max_command_timeout_sec"`
+	// BlockScreenCapture hard-disables screen.capture on this device, even under
+	// full_control or with a server approval token. Enforced on the daemon itself.
+	BlockScreenCapture bool `json:"block_screen_capture"`
+	// ScreenCaptureApproval forces per-call approval for screen.capture,
+	// bypassing auto_approve_read (privacy override).
+	ScreenCaptureApproval bool `json:"screen_capture_approval"`
+	// ScreenCaptureOwnerOnly restricts screen.capture to the device owner (server-side).
+	ScreenCaptureOwnerOnly bool `json:"screen_capture_owner_only"`
+	// AllowRemoteInput allows time-boxed remote mouse/keyboard sessions on this
+	// device. Even when true, every input.control call requires an active local
+	// input-control grant on the daemon (revoked by emergency stop or TTL expiry).
+	AllowRemoteInput bool `json:"allow_remote_input"`
 }
 
 func DefaultDevicePolicy() DevicePolicy {
@@ -309,10 +323,48 @@ type RevokePayload struct {
 // UpdateNotifyPayload tells an online daemon that a newer signed release is
 // published and it should fetch /api/v1/agent/latest and self-update now.
 type UpdateNotifyPayload struct {
-	Version string `json:"version"`
+	Version string `json:"version"` // target version; when non-empty daemon fetches this release (supports rollback)
 	SHA256  string `json:"sha256,omitempty"`
 	Notes   string `json:"notes,omitempty"`
 	By      string `json:"by,omitempty"` // operator who triggered the push
+}
+
+// Update progress phases reported by daemon and/or server.
+const (
+	UpdatePhaseQueued      = "queued"
+	UpdatePhasePushed      = "pushed"
+	UpdatePhaseDownloading = "downloading"
+	UpdatePhaseVerifying   = "verifying"
+	UpdatePhaseApplying    = "applying"
+	UpdatePhaseRestarting  = "restarting"
+	UpdatePhaseDone        = "done"
+	UpdatePhaseFailed      = "failed"
+)
+
+// UpdateProgressPayload reports a self-update stage transition (Agent -> Server).
+type UpdateProgressPayload struct {
+	Phase     string `json:"phase"`
+	Version   string `json:"version,omitempty"` // target version
+	From      string `json:"from,omitempty"`    // version before update
+	Message   string `json:"message,omitempty"`
+	Progress  int    `json:"progress,omitempty"` // 0-100
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+// InputControl states for FrameInputControl.
+const (
+	InputControlGranted = "granted" // Server -> Agent: activate time-boxed control grant
+	InputControlRevoked = "revoked" // Both directions: revoke control immediately
+	InputControlActive  = "active"  // Agent -> Server: current effective local grant state (sync after connect/change)
+)
+
+// InputControlPayload carries time-boxed remote input authorization state.
+type InputControlPayload struct {
+	State     string `json:"state"`
+	By        string `json:"by,omitempty"`         // operator display/username
+	UserID    string `json:"user_id,omitempty"`    // operator user id
+	ExpiresAt int64  `json:"expires_at,omitempty"` // unix ms
+	Message   string `json:"message,omitempty"`    // reason for revoke or notice
 }
 
 // ErrorPayload carries a protocol-level error frame.

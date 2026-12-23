@@ -24,7 +24,6 @@ import (
 
 const (
 	pingInterval   = 20 * time.Second
-	readTimeout    = 50 * time.Second
 	writeTimeout   = 15 * time.Second
 	maxBackoff     = 30 * time.Second
 	initialBackoff = 1 * time.Second
@@ -42,6 +41,8 @@ type Hooks struct {
 	// OnUpdateNotify fires when the server pushes a signed release; the daemon
 	// should fetch /api/v1/agent/latest and self-update immediately.
 	OnUpdateNotify func(u proto.UpdateNotifyPayload)
+	// OnInputControlState lets the tray notify local user when remote input starts/stops.
+	OnInputControlState func(active bool, by string, expiresAt int64, reason string)
 	// OnScreenCapture lets the local desktop surface that someone is viewing
 	// this screen (privacy transparency).
 	OnScreenCapture func(call proto.ToolCallPayload)
@@ -57,24 +58,38 @@ type activeCall struct {
 }
 
 type Client struct {
-	cfg      *config.Config
-	token    string
-	version  string
-	guard    *guard.Guard
-	exec     *executor.Executor
-	hooks    Hooks
-	logger   *slog.Logger
-	startAt  time.Time
+	cfg     *config.Config
+	token   string
+	version string
+	guard   *guard.Guard
+	exec    *executor.Executor
+	hooks   Hooks
+	logger  *slog.Logger
+	startAt time.Time
 
-	paused   atomic.Bool
-	revoked  atomic.Bool
+	paused  atomic.Bool
+	revoked atomic.Bool
 
-	mu      sync.Mutex
-	conn    *websocket.Conn
-	writeMu sync.Mutex
-	active  map[string]*activeCall
-	buffers map[string]*RingBuffer // short-lived buffers for replay after completion
-	order   []string
+	mu             sync.Mutex
+	conn           *websocket.Conn
+	writeMu        sync.Mutex
+	active         map[string]*activeCall
+	buffers        map[string]*RingBuffer // short-lived buffers for replay after completion
+	order          []string
+	pendingResults map[string]proto.Frame // completed result/error frames not yet acked by socket; resent on reconnect
+
+	inputMu        sync.Mutex
+	inputBy        string
+	inputUserID    string
+	inputExpiresAt int64
+	inputTimer     *time.Timer
+
+	dialMu               sync.Mutex
+	lastGoodDirectIP     string
+	directCooldownUntil  time.Time
+	directShortFailCount int
+	directTransport      *http.Transport
+	lastConnDirect       atomic.Bool
 }
 
 func New(cfg *config.Config, token, version string, g *guard.Guard, ex *executor.Executor, hooks Hooks, logger *slog.Logger) *Client {
@@ -98,6 +113,7 @@ func New(cfg *config.Config, token, version string, g *guard.Guard, ex *executor
 func (c *Client) SetPaused(paused bool) {
 	c.paused.Store(paused)
 	if paused {
+		c.RevokeInputGrant("paused by local user (emergency stop)")
 		c.CancelAll("agent paused by local user (emergency stop)")
 	}
 	if c.hooks.OnStatusChange != nil {
@@ -165,6 +181,7 @@ func (c *Client) Run(ctx context.Context) error {
 
 		start := time.Now()
 		err := c.connectAndServe(ctx)
+		c.noteDirectResult(c.lastConnDirect.Load(), time.Since(start))
 		if c.revoked.Load() {
 			return errors.New("device token revoked")
 		}
@@ -197,9 +214,8 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer "+c.token)
-	conn, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
-		HTTPHeader: headers,
-	})
+	conn, resp, usedDirect, err := c.dialAgentWebSocket(dialCtx, wsURL, headers)
+	c.lastConnDirect.Store(usedDirect)
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
 			c.revoked.Store(true)
@@ -222,6 +238,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		}
 		c.mu.Unlock()
 		_ = conn.Close(websocket.StatusNormalClosure, "closing")
+		c.closeDirectTransport()
 	}()
 
 	hostname, _ := os.Hostname()
@@ -253,9 +270,10 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	go c.heartbeatLoop(hbCtx, conn)
 
 	for {
-		rCtx, rCancel := context.WithTimeout(ctx, readTimeout)
-		_, data, err := conn.Read(rCtx)
-		rCancel()
+		// Read on the connection lifetime context: liveness is actively verified
+		// by heartbeatLoop's 20s Ping (10s timeout closes dead sockets), so an
+		// idle desktop with only control traffic never times out every 50s.
+		_, data, err := conn.Read(ctx)
 		if err != nil {
 			return err
 		}
@@ -336,11 +354,19 @@ func (c *Client) handleFrame(ctx context.Context, f proto.Frame) {
 			if len(c.guard.Roots()) == 0 && len(reg.AllowedRoots) > 0 {
 				c.guard.SetRoots(reg.AllowedRoots)
 			}
+			if !reg.Policy.AllowRemoteInput && c.HasActiveInputGrant() {
+				c.RevokeInputGrant("policy disabled allow_remote_input")
+			}
 			c.logger.Info("registered device", "device_id", reg.DeviceID, "server", reg.ServerVersion)
 			if c.hooks.OnRegistered != nil {
 				c.hooks.OnRegistered(reg)
 			}
+			c.flushPendingResults()
+			c.SyncInputStateAfterConnect()
 		}
+
+	case proto.FrameInputControl:
+		c.handleInputControlFrame(f.Payload)
 
 	case proto.FrameUpdateNotify:
 		var u proto.UpdateNotifyPayload
@@ -410,6 +436,7 @@ func (c *Client) handleFrame(ctx context.Context, f proto.Frame) {
 		var rev proto.RevokePayload
 		_ = json.Unmarshal(f.Payload, &rev)
 		c.revoked.Store(true)
+		c.RevokeInputGrant("device revoked: " + rev.Reason)
 		c.CancelAll("device revoked")
 		if c.hooks.OnRevoked != nil {
 			c.hooks.OnRevoked(rev.Reason)
@@ -450,7 +477,7 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 			ExitCode:   exit,
 			DurationMS: time.Since(start).Milliseconds(),
 		})
-		_ = c.writeFrame(parentCtx, f)
+		c.sendOrDefer(f, call.CallID)
 	}
 
 	if c.paused.Load() {
@@ -472,11 +499,14 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 
 	localRisk, reason := guard.ClassifyRisk(call.Tool, call.Args)
 	needsApproval, requireLocal := guard.NeedsApproval(call.Tool, localRisk, c.guard.Policy())
-	// Defense-in-depth:
-	// 1. If device requires local confirmation for high/critical risk, never let
-	//    a remote approval_token bypass the local desktop confirmation prompt.
-	// 2. If local policy requires approval and no approval_token is attached, prompt locally.
-	if requireLocal && (localRisk == proto.RiskHigh || localRisk == proto.RiskCritical) {
+	if call.Tool == proto.ToolInputControl {
+		// Defense-in-depth: never execute mouse/keyboard without a valid local
+		// time-boxed grant, regardless of approval_token or full_control policy.
+		if !c.HasActiveInputGrant() {
+			sendErr("denied", "remote input.control denied: no active local control grant (start control from screen preview; may be expired or emergency-stopped)", nil)
+			return
+		}
+	} else if requireLocal && (localRisk == proto.RiskHigh || localRisk == proto.RiskCritical) {
 		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, localRisk, reason) {
 			sendErr("denied", "local policy requires on-device confirmation for "+string(localRisk)+" operation: "+reason, nil)
 			return
@@ -488,7 +518,14 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 		}
 	}
 
-	callCtx, cancel := context.WithCancel(parentCtx)
+	var callCtx context.Context
+	var cancel context.CancelFunc
+	if call.TimeoutMS > 0 {
+		// Bound local execution to timeout + grace even if a non-shell tool stalls.
+		callCtx, cancel = context.WithTimeout(parentCtx, time.Duration(call.TimeoutMS)*time.Millisecond+15*time.Second)
+	} else {
+		callCtx, cancel = context.WithCancel(parentCtx)
+	}
 	buf := NewRingBuffer(512)
 	ac := &activeCall{cancel: cancel, buf: buf}
 
@@ -546,5 +583,65 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 		DurationMS: time.Since(start).Milliseconds(),
 		Truncated:  truncated,
 	})
-	_ = c.writeFrame(parentCtx, f)
+	c.sendOrDefer(f, call.CallID)
+}
+
+// sendOrDefer sends a final result/error frame or queues it for retransmission
+// after reconnect when the socket dropped mid-execution.
+func (c *Client) sendOrDefer(f proto.Frame, callID string) {
+	if err := c.writeFrame(context.Background(), f); err != nil {
+		c.mu.Lock()
+		if c.pendingResults == nil {
+			c.pendingResults = make(map[string]proto.Frame)
+		}
+		// Bound memory to most recent 32 unfinished calls.
+		if len(c.pendingResults) >= 32 {
+			for k := range c.pendingResults {
+				delete(c.pendingResults, k)
+				break
+			}
+		}
+		c.pendingResults[callID] = f
+		c.mu.Unlock()
+		c.logger.Warn("socket unavailable; queued tool result for reconnect delivery", "call_id", callID)
+	}
+}
+
+func (c *Client) flushPendingResults() {
+	for {
+		c.mu.Lock()
+		var id string
+		var f proto.Frame
+		for k, v := range c.pendingResults {
+			id, f = k, v
+			break
+		}
+		c.mu.Unlock()
+		if id == "" {
+			return
+		}
+		if err := c.writeFrame(context.Background(), f); err != nil {
+			return
+		}
+		c.mu.Lock()
+		delete(c.pendingResults, id)
+		c.mu.Unlock()
+		c.logger.Info("delivered deferred tool result after reconnect", "call_id", id)
+	}
+}
+
+// ReportUpdateProgress sends an update_progress frame to the server (best effort).
+func (c *Client) ReportUpdateProgress(p proto.UpdateProgressPayload) {
+	if p.UpdatedAt == 0 {
+		p.UpdatedAt = time.Now().UnixMilli()
+	}
+	f, err := proto.NewFrame(proto.FrameUpdateProgress, "", "", 0, p)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.writeFrame(ctx, f); err != nil {
+		c.logger.Debug("could not report update progress", "phase", p.Phase, "err", err)
+	}
 }

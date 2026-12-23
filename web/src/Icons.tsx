@@ -261,3 +261,27 @@ export const IconCamera = ({ size, style, className }: IconProps) => (<svg {...b
 )
 
 
+
+export const IconFolder = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
+    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+  </svg>
+)
+
+export const IconFolderPlus = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
+    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+    <line x1="12" y1="11" x2="12" y2="17" />
+    <line x1="9" y1="14" x2="15" y2="14" />
+  </svg>
+)
+
+export const IconPencil = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
+    <path d="M12 20h9" />
+    <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+  </svg>
+)
+
+export const IconMouse = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
+    <rect x="6" y="2" width="12" height="20" rx="6" />
+    <line x1="12" y1="6" x2="12" y2="10" />
+  </svg>
+)

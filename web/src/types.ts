@@ -50,6 +50,19 @@ export interface DevicePolicy {
   require_local_high_risk: boolean
   approval_ttl_sec: number
   max_command_timeout_sec: number
+  block_screen_capture?: boolean
+  screen_capture_approval?: boolean
+  screen_capture_owner_only?: boolean
+  allow_remote_input?: boolean
+}
+
+export interface DeviceUpdateState {
+  phase: 'queued' | 'pushed' | 'downloading' | 'verifying' | 'restarting' | 'done' | 'failed' | string
+  version?: string
+  from?: string
+  message?: string
+  progress?: number
+  updated_at?: number
 }
 
 export interface Device {
@@ -70,6 +83,10 @@ export interface Device {
   my_role?: DeviceRole
   /** Tools advertised by the connected daemon (empty while offline). */
   capabilities?: string[]
+  group_name?: string
+  tags?: string[]
+  pending_update_version?: string
+  update_state?: DeviceUpdateState | null
 }
 
 export interface ScreenPreview {
@@ -87,6 +104,10 @@ export interface ScreenPreview {
   call_id?: string
   url: string
   thumb_url?: string
+  monitor_index?: number
+  origin_x?: number
+  origin_y?: number
+  unchanged?: boolean
 }
 
 export interface AgentRelease {
@@ -101,6 +122,7 @@ export interface AgentRelease {
   size?: number
   published_by?: string
   available: boolean
+  current?: boolean
 }
 
 export interface AgentReleases {
@@ -116,6 +138,113 @@ export interface PushUpdateResult {
   to?: string
   already_current?: boolean | string[]
   reached?: string[]
+  queued?: boolean | string[]
+}
+
+export interface InputGrant {
+  device_id: string
+  user_id: string
+  by: string
+  granted_at: number
+  expires_at: number
+  active: boolean
+  message?: string
+}
+
+export interface InputControlStatus {
+  grant: InputGrant | null
+  allow_remote_input: boolean
+  paused: boolean
+  can_operate: boolean
+  my_user_id: string
+  is_admin: boolean
+}
+
+export interface InputControlArgsPayload {
+  action: 'move' | 'click' | 'down' | 'up' | 'wheel' | 'key' | 'type' | 'hotkey'
+  x?: number
+  y?: number
+  button?: 'left' | 'right' | 'middle' | string
+  delta?: number
+  key?: string
+  text?: string
+  keys?: string[]
+}
+
+export interface DeviceToolRunResult {
+  id?: string
+  call_id?: string
+  tool?: string
+  device_id?: string
+  status: string
+  args?: Record<string, unknown>
+  output?: Record<string, unknown> | null
+  output_text?: string
+  error_text?: string
+  approval_id?: string
+  exit_code?: number | null
+  started_at?: number
+  finished_at?: number
+  created_at?: number
+}
+
+export interface AlertConfigView {
+  enabled: boolean
+  offline_after_sec: number
+  notify_on_offline: boolean
+  notify_on_recovery: boolean
+  notify_on_update_failed: boolean
+  notify_on_estop: boolean
+  webhook_url: string
+  webhook_type: 'generic' | 'wecom' | 'dingtalk' | 'feishu' | string
+  has_webhook_secret: boolean
+  smtp: {
+    enabled: boolean
+    host: string
+    port: number
+    username: string
+    from: string
+    to: string[]
+    use_tls: boolean
+    has_password: boolean
+  }
+}
+
+export interface AlertEvent {
+  id: string
+  kind: string
+  device_id: string
+  device_name: string
+  severity: string
+  title: string
+  message: string
+  channel_results?: Record<string, string>
+  created_at: number
+}
+
+export interface BackupInfo {
+  name: string
+  size: number
+  created_at: number
+  kind: 'db' | 'key' | string
+}
+
+export interface MaintenanceOverview {
+  dialect: string
+  db_size_bytes: number
+  backups: BackupInfo[]
+  audit_retention_days: number
+  state: {
+    last_backup_at?: number
+    last_backup_file?: string
+    last_backup_size?: number
+    last_backup_error?: string
+    last_key_backup_file?: string
+    last_cleanup_at?: number
+    last_cleanup_tool_calls?: number
+    last_cleanup_approvals?: number
+    last_cleanup_attachments?: number
+  }
 }
 
 export interface DeviceGrant {

@@ -13,6 +13,7 @@ type Callbacks struct {
 	IsPaused      func() bool
 	OnDecision    func(approvalID, callID string, approved bool)
 	OnQuit        func()
+	OnStopInput   func()
 }
 
 type Tray struct {
@@ -30,6 +31,8 @@ func (t *Tray) NotifyApproval(a proto.ApprovalNotifyPayload) {
 }
 
 func (t *Tray) ResolveApproval(approvalID string) {}
+
+func (t *Tray) SetInputControlActive(active bool) {}
 
 // Notify is a no-op without a tray; it logs so headless deployments keep an audit trail.
 func (t *Tray) Notify(title, body string, warning bool) {

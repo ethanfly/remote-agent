@@ -17,6 +17,7 @@ import (
 	"github.com/ethanfly/remote-agent/internal/server/api"
 	"github.com/ethanfly/remote-agent/internal/server/config"
 	"github.com/ethanfly/remote-agent/internal/server/hub"
+	"github.com/ethanfly/remote-agent/internal/server/maintenance"
 	"github.com/ethanfly/remote-agent/internal/server/sse"
 	"github.com/ethanfly/remote-agent/internal/store"
 	"github.com/ethanfly/remote-agent/web"
@@ -75,6 +76,11 @@ func main() {
 		spaFS = nil
 	}
 	apiSrv := api.New(cfg, st, agentHub, broker, coord, Version, spaFS, logger)
+
+	// Background alert evaluation (delayed offline thresholds, recovery, cooldowns).
+	go apiSrv.Alerts().Run(ctx)
+	// Daily SQLite online backup (VACUUM INTO + signing key archival) & audit retention cleanup.
+	go maintenance.RunDailyLoop(ctx, st, cfg, apiSrv.UploadRootDir(), logger.Info)
 
 	// Background maintenance: expire stale approvals & sessions.
 	go func() {

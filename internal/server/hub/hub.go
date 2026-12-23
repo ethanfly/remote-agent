@@ -16,9 +16,39 @@ import (
 )
 
 var (
-	ErrDeviceOffline = errors.New("device is offline")
-	ErrCallAborted   = errors.New("tool call aborted due to disconnect")
+	ErrDeviceOffline        = errors.New("device is offline")
+	ErrCallAborted          = errors.New("tool call aborted due to disconnect")
+	ErrInputControlConflict = errors.New("remote input control is held by another operator")
+	ErrInputControlDisabled = errors.New("remote input control is not allowed")
 )
+
+// OfflineGracePeriod is how long a dropped WebSocket may stay away before the
+// server marks the device offline in DB and emits offline notifications.
+// Short TCP reconnects within this window are completely invisible to users.
+const OfflineGracePeriod = 15 * time.Second
+
+// offlineGracePeriod is overridable in unit tests.
+var offlineGracePeriod = OfflineGracePeriod
+
+// InputGrant records an active time-boxed remote input control grant.
+type InputGrant struct {
+	DeviceID  string `json:"device_id"`
+	UserID    string `json:"user_id"`
+	By        string `json:"by"`
+	GrantedAt int64  `json:"granted_at"`
+	ExpiresAt int64  `json:"expires_at"`
+	Active    bool   `json:"active"` // confirmed active by local daemon
+	Message   string `json:"message,omitempty"`
+}
+
+// EventHooks are optional extra callbacks wired by the API/server layer.
+type EventHooks struct {
+	OnAgentRegistered    func(device *store.Device, reg proto.RegisterPayload)
+	OnUpdateProgress     func(device *store.Device, p proto.UpdateProgressPayload)
+	OnInputControlChange func(device *store.Device, grant *InputGrant) // nil grant = revoked
+	OnPauseChanged       func(device *store.Device, paused bool)
+	OnOfflineConfirmed   func(device *store.Device)
+}
 
 type ChunkHandler func(chunk proto.ToolChunkPayload)
 
@@ -55,10 +85,13 @@ type Hub struct {
 	onStatus     DeviceEventHandler
 	updatePubKey string // Ed25519 hex handed to daemons at registration
 
-	mu       sync.RWMutex
-	conns    map[string]*agentConn
-	inflight map[string]*inflight
-	seqNum   int64
+	mu            sync.RWMutex
+	conns         map[string]*agentConn
+	inflight      map[string]*inflight
+	seqNum        int64
+	offlineTimers map[string]*time.Timer
+	inputGrants   map[string]*InputGrant
+	hooks         EventHooks
 }
 
 func New(st *store.Store, serverVersion string, logger *slog.Logger) *Hub {
@@ -66,17 +99,40 @@ func New(st *store.Store, serverVersion string, logger *slog.Logger) *Hub {
 		logger = slog.Default()
 	}
 	return &Hub{
-		store:    st,
-		version:  serverVersion,
-		logger:   logger,
-		conns:    make(map[string]*agentConn),
-		inflight: make(map[string]*inflight),
+		store:         st,
+		version:       serverVersion,
+		logger:        logger,
+		conns:         make(map[string]*agentConn),
+		inflight:      make(map[string]*inflight),
+		offlineTimers: make(map[string]*time.Timer),
+		inputGrants:   make(map[string]*InputGrant),
 	}
 }
 
 func (h *Hub) SetHandlers(onDecision ApprovalDecisionHandler, onStatus DeviceEventHandler) {
 	h.onDecision = onDecision
 	h.onStatus = onStatus
+}
+
+// SetEventHooks registers optional callbacks for update progress, input grants,
+// pending-update auto push, pause transitions and confirmed offline events.
+func (h *Hub) SetEventHooks(hooks EventHooks) {
+	h.mu.Lock()
+	h.hooks = hooks
+	h.mu.Unlock()
+}
+
+func (h *Hub) getHooks() EventHooks {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.hooks
+}
+
+func (h *Hub) cancelOfflineTimerLocked(deviceID string) {
+	if t, ok := h.offlineTimers[deviceID]; ok {
+		t.Stop()
+		delete(h.offlineTimers, deviceID)
+	}
 }
 
 // SetUpdatePubKey sets the Ed25519 public key daemons receive in the registered
@@ -178,6 +234,7 @@ func (h *Hub) ServeConn(ctx context.Context, device *store.Device, conn *websock
 	h.seqNum++
 	cid := fmt.Sprintf("conn_%d", h.seqNum)
 	ac := &agentConn{device: device, conn: conn, connID: cid}
+	h.cancelOfflineTimerLocked(device.ID)
 	if prev, ok := h.conns[device.ID]; ok {
 		go func(old *websocket.Conn) {
 			_ = old.Close(websocket.StatusGoingAway, "replaced by newer connection")
@@ -196,11 +253,15 @@ func (h *Hub) ServeConn(ctx context.Context, device *store.Device, conn *websock
 		h.mu.Lock()
 		if cur, ok := h.conns[device.ID]; ok && cur.connID == cid {
 			delete(h.conns, device.ID)
+			// 15-second grace period: cancel immediately if the daemon reconnects.
+			// During grace, IsOnline() already returns false (no live socket), while
+			// DB status and SSE offline notifications stay stable so cards don't flicker.
+			devCopy := *ac.device
+			h.offlineTimers[device.ID] = time.AfterFunc(offlineGracePeriod, func() {
+				h.fireOfflineConfirmed(device.ID, cid)
+			})
+			_ = devCopy
 			h.mu.Unlock()
-			_ = h.store.UpdateDeviceStatus(context.Background(), device.ID, "offline", device.Paused, time.Now().UnixMilli())
-			if h.onStatus != nil {
-				h.onStatus(device.ID, "offline", device.Paused)
-			}
 		} else {
 			h.mu.Unlock()
 		}
@@ -208,9 +269,10 @@ func (h *Hub) ServeConn(ctx context.Context, device *store.Device, conn *websock
 	}()
 
 	for {
-		rCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		_, data, err := conn.Read(rCtx)
-		cancel()
+		// Read on connection-lifetime ctx: heartbeats arrive every 20s from agents,
+		// and WebSocket Ping/Pong frames keep the transport alive. Avoid per-read
+		// wall-clock timeouts that close healthy connections.
+		_, data, err := conn.Read(ctx)
 		if err != nil {
 			h.logger.Info("agent websocket closed", "device_id", device.ID, "err", err)
 			return
@@ -222,6 +284,59 @@ func (h *Hub) ServeConn(ctx context.Context, device *store.Device, conn *websock
 		}
 		h.handleFrame(ctx, ac, frame)
 	}
+}
+
+func (h *Hub) fireOfflineConfirmed(deviceID, expectedConnID string) {
+	h.mu.Lock()
+	if _, online := h.conns[deviceID]; online {
+		h.mu.Unlock()
+		return
+	}
+	if t, ok := h.offlineTimers[deviceID]; !ok {
+		h.mu.Unlock()
+		return
+	} else {
+		_ = t
+	}
+	delete(h.offlineTimers, deviceID)
+	dev := h.deviceSnapshotLocked(deviceID)
+	grant := h.inputGrants[deviceID]
+	if grant != nil && grant.ExpiresAt <= time.Now().UnixMilli() {
+		delete(h.inputGrants, deviceID)
+	}
+	h.mu.Unlock()
+
+	paused := false
+	var devPtr *store.Device
+	if dev != nil {
+		paused = dev.Paused
+		cp := *dev
+		devPtr = &cp
+	} else {
+		// Reload from DB so alert recipients still get the device name.
+		if d, err := h.store.GetDeviceByID(context.Background(), deviceID); err == nil {
+			paused = d.Paused
+			devPtr = d
+		}
+	}
+	_ = expectedConnID
+	_ = h.store.UpdateDeviceStatus(context.Background(), deviceID, "offline", paused, time.Now().UnixMilli())
+	if h.onStatus != nil {
+		h.onStatus(deviceID, "offline", paused)
+	}
+	if hooks := h.getHooks(); hooks.OnOfflineConfirmed != nil && devPtr != nil {
+		hooks.OnOfflineConfirmed(devPtr)
+	}
+}
+
+// deviceSnapshotLocked returns a shallow copy of the connected device's info,
+// or nil if offline. Caller must hold h.mu.
+func (h *Hub) deviceSnapshotLocked(deviceID string) *store.Device {
+	if ac, ok := h.conns[deviceID]; ok && ac.device != nil {
+		cp := *ac.device
+		return &cp
+	}
+	return nil
 }
 
 func (h *Hub) handleFrame(ctx context.Context, ac *agentConn, f proto.Frame) {
@@ -271,6 +386,12 @@ func (h *Hub) handleFrame(ctx context.Context, ac *agentConn, f proto.Frame) {
 		// Ask agent to replay any missed chunks for in-flight calls targeting this device.
 		h.requestReplays(ctx, ac)
 
+		hooks := h.getHooks()
+		if hooks.OnAgentRegistered != nil {
+			cp := *ac.device
+			go hooks.OnAgentRegistered(&cp, reg)
+		}
+
 	case proto.FrameHeartbeat:
 		var hb proto.HeartbeatPayload
 		if err := json.Unmarshal(f.Payload, &hb); err != nil {
@@ -281,6 +402,16 @@ func (h *Hub) handleFrame(ctx context.Context, ac *agentConn, f proto.Frame) {
 		_ = h.store.UpdateDeviceStatus(ctx, ac.device.ID, "online", hb.Paused, time.Now().UnixMilli())
 		if changed && h.onStatus != nil {
 			h.onStatus(ac.device.ID, "online", hb.Paused)
+		}
+		if changed && hb.Paused {
+			// Local emergency stop immediately revokes any remote input grant.
+			h.RevokeInputControl(context.Background(), ac.device.ID, "local daemon", "local emergency stop activated")
+		}
+		if changed {
+			if hooks := h.getHooks(); hooks.OnPauseChanged != nil {
+				cp := *ac.device
+				hooks.OnPauseChanged(&cp, hb.Paused)
+			}
 		}
 
 	case proto.FrameToolChunk:
@@ -322,7 +453,217 @@ func (h *Hub) handleFrame(ctx context.Context, ac *agentConn, f proto.Frame) {
 		if h.onDecision != nil {
 			go h.onDecision(ac.device, dec)
 		}
+
+	case proto.FrameInputControl:
+		var p proto.InputControlPayload
+		if err := json.Unmarshal(f.Payload, &p); err != nil {
+			return
+		}
+		h.handleAgentInputControl(ac.device, p)
+
+	case proto.FrameUpdateProgress:
+		var p proto.UpdateProgressPayload
+		if err := json.Unmarshal(f.Payload, &p); err != nil {
+			return
+		}
+		if p.UpdatedAt == 0 {
+			p.UpdatedAt = time.Now().UnixMilli()
+		}
+		cp := *ac.device
+		go func(dev store.Device, prog proto.UpdateProgressPayload) {
+			_ = h.store.SetDeviceUpdateState(context.Background(), dev.ID, &prog)
+			if prog.Phase == proto.UpdatePhaseDone {
+				_ = h.store.SetPendingUpdateVersion(context.Background(), dev.ID, "")
+			}
+			if hooks := h.getHooks(); hooks.OnUpdateProgress != nil {
+				hooks.OnUpdateProgress(&dev, prog)
+			}
+		}(cp, p)
 	}
+}
+
+// ---------- Remote Input Control Grants ----------
+
+func (h *Hub) handleAgentInputControl(dev *store.Device, p proto.InputControlPayload) {
+	h.mu.Lock()
+	switch p.State {
+	case proto.InputControlActive:
+		g, ok := h.inputGrants[dev.ID]
+		if !ok {
+			// Daemon still holds a grant (e.g. server restarted): adopt it so the
+			// UI reflects reality and the operator can still revoke/use it.
+			exp := p.ExpiresAt
+			if exp <= time.Now().UnixMilli() {
+				exp = time.Now().Add(5 * time.Minute).UnixMilli()
+			}
+			g = &InputGrant{
+				DeviceID: dev.ID, UserID: p.UserID, By: p.By,
+				GrantedAt: time.Now().UnixMilli(), ExpiresAt: exp, Active: true,
+			}
+			h.inputGrants[dev.ID] = g
+		} else {
+			g.Active = true
+			if p.ExpiresAt > 0 {
+				g.ExpiresAt = p.ExpiresAt
+			}
+			if p.By != "" {
+				g.By = p.By
+			}
+		}
+		cp := *g
+		h.mu.Unlock()
+		if hooks := h.getHooks(); hooks.OnInputControlChange != nil {
+			hooks.OnInputControlChange(dev, &cp)
+		}
+		return
+	case proto.InputControlRevoked:
+		_, existed := h.inputGrants[dev.ID]
+		delete(h.inputGrants, dev.ID)
+		h.mu.Unlock()
+		if existed {
+			if hooks := h.getHooks(); hooks.OnInputControlChange != nil {
+				hooks.OnInputControlChange(dev, nil)
+			}
+		}
+		return
+	}
+	h.mu.Unlock()
+}
+
+// GetInputGrant returns a copy of the current unexpired grant for deviceID (or nil).
+func (h *Hub) GetInputGrant(deviceID string) *InputGrant {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	g := h.inputGrants[deviceID]
+	if g == nil {
+		return nil
+	}
+	if g.ExpiresAt <= time.Now().UnixMilli() {
+		delete(h.inputGrants, deviceID)
+		return nil
+	}
+	cp := *g
+	return &cp
+}
+
+// HasValidInputGrant reports whether userID currently holds a live grant on deviceID.
+func (h *Hub) HasValidInputGrant(deviceID, userID string) bool {
+	g := h.GetInputGrant(deviceID)
+	return g != nil && g.UserID == userID
+}
+
+// GrantInputControl authorizes userID to control deviceID's mouse/keyboard for ttl.
+// Only one operator may hold a device's grant at a time unless force is true.
+func (h *Hub) GrantInputControl(ctx context.Context, device *store.Device, userID, by string, ttl time.Duration, force bool) (*InputGrant, error) {
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	if ttl < 30*time.Second {
+		ttl = 30 * time.Second
+	}
+	if ttl > 15*time.Minute {
+		ttl = 15 * time.Minute
+	}
+	h.mu.RLock()
+	ac := h.conns[device.ID]
+	h.mu.RUnlock()
+	if ac == nil {
+		return nil, ErrDeviceOffline
+	}
+
+	h.mu.Lock()
+	h.cancelOfflineTimerLocked(device.ID)
+	now := time.Now()
+	if existing := h.inputGrants[device.ID]; existing != nil && existing.ExpiresAt > now.UnixMilli() && existing.UserID != userID && !force {
+		curBy := existing.By
+		h.mu.Unlock()
+		return nil, fmt.Errorf("%w (%s)", ErrInputControlConflict, curBy)
+	}
+	g := &InputGrant{
+		DeviceID:  device.ID,
+		UserID:    userID,
+		By:        by,
+		GrantedAt: now.UnixMilli(),
+		ExpiresAt: now.Add(ttl).UnixMilli(),
+		Active:    false,
+	}
+	h.inputGrants[device.ID] = g
+	cp := *g
+	h.mu.Unlock()
+
+	f, err := proto.NewFrame(proto.FrameInputControl, "", "", 0, proto.InputControlPayload{
+		State:     proto.InputControlGranted,
+		By:        by,
+		UserID:    userID,
+		ExpiresAt: g.ExpiresAt,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := h.writeFrame(ctx, ac, f); err != nil {
+		h.mu.Lock()
+		delete(h.inputGrants, device.ID)
+		h.mu.Unlock()
+		return nil, fmt.Errorf("%w: %v", ErrDeviceOffline, err)
+	}
+	if hooks := h.getHooks(); hooks.OnInputControlChange != nil {
+		devCopy := *device
+		hooks.OnInputControlChange(&devCopy, &cp)
+	}
+	// Garbage-collect expired grant in memory later so hub state stays tidy.
+	go func(devID, owner string, exp time.Time) {
+		d := time.Until(exp)
+		if d > 0 {
+			t := time.NewTimer(d)
+			<-t.C
+		}
+		h.mu.Lock()
+		if cur := h.inputGrants[devID]; cur != nil && cur.UserID == owner && cur.ExpiresAt <= time.Now().UnixMilli() {
+			delete(h.inputGrants, devID)
+		}
+		h.mu.Unlock()
+	}(device.ID, userID, now.Add(ttl))
+	return &cp, nil
+}
+
+// RevokeInputControl clears any grant on deviceID and tells the daemon to stop.
+func (h *Hub) RevokeInputControl(ctx context.Context, deviceID, by, reason string) {
+	h.mu.Lock()
+	_, existed := h.inputGrants[deviceID]
+	delete(h.inputGrants, deviceID)
+	ac := h.conns[deviceID]
+	h.mu.Unlock()
+
+	f, _ := proto.NewFrame(proto.FrameInputControl, "", "", 0, proto.InputControlPayload{
+		State:   proto.InputControlRevoked,
+		By:      by,
+		Message: reason,
+	})
+	if ac != nil {
+		_ = h.writeFrame(ctx, ac, f)
+	}
+	if hooks := h.getHooks(); hooks.OnInputControlChange != nil {
+		dev := h.deviceSnapshotByID(context.Background(), deviceID)
+		if dev != nil {
+			hooks.OnInputControlChange(dev, nil)
+		}
+	}
+	_ = existed
+}
+
+func (h *Hub) deviceSnapshotByID(ctx context.Context, deviceID string) *store.Device {
+	h.mu.RLock()
+	if ac := h.conns[deviceID]; ac != nil && ac.device != nil {
+		cp := *ac.device
+		h.mu.RUnlock()
+		return &cp
+	}
+	h.mu.RUnlock()
+	d, err := h.store.GetDeviceByID(ctx, deviceID)
+	if err != nil {
+		return nil
+	}
+	return d
 }
 
 func (h *Hub) requestReplays(ctx context.Context, ac *agentConn) {
@@ -469,6 +810,8 @@ func (h *Hub) RevokeDevice(ctx context.Context, deviceID, reason string) {
 	h.mu.Lock()
 	ac := h.conns[deviceID]
 	delete(h.conns, deviceID)
+	h.cancelOfflineTimerLocked(deviceID)
+	delete(h.inputGrants, deviceID)
 	h.mu.Unlock()
 	if ac == nil {
 		return

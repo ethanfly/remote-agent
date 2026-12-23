@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"github.com/ethanfly/remote-agent/internal/agent/cred"
 	"github.com/ethanfly/remote-agent/internal/agent/executor"
 	"github.com/ethanfly/remote-agent/internal/agent/guard"
+	"github.com/ethanfly/remote-agent/internal/agent/logging"
 	"github.com/ethanfly/remote-agent/internal/agent/tray"
 	"github.com/ethanfly/remote-agent/internal/agent/updater"
 	"github.com/ethanfly/remote-agent/internal/agent/winenv"
@@ -71,6 +73,10 @@ func main() {
 		installAutostartCmd(args)
 	case "uninstall-autostart":
 		uninstallAutostartCmd()
+	case "watchdog":
+		watchdogCmd(args)
+	case "recover":
+		recoverCmd(args)
 	case "version":
 		fmt.Printf("agentd %s (%s/%s, protocol %s)\n", Version, runtime.GOOS, runtime.GOARCH, proto.ProtocolVersion)
 	default:
@@ -189,41 +195,88 @@ func runCmd(args []string) {
 		os.Exit(1)
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	var logOut io.Writer = os.Stdout
+	if lf, lerr := logging.OpenDefault(); lerr == nil {
+		defer lf.Close()
+		logOut = io.MultiWriter(lf, logging.SafeConsoleWriter())
+	} else {
+		fmt.Fprintf(os.Stderr, "local log file unavailable: %v\n", lerr)
+	}
+	logger := slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
 	g := guard.New(cfg.AllowedRoots, proto.DefaultDevicePolicy())
 	ex := executor.New(g)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	updater.ScheduleOldCleanup()
+
+	resolvedCfgPath := *cfgPath
+	if resolvedCfgPath == "" {
+		resolvedCfgPath, _ = config.DefaultPath()
+	}
+	pendingStatePath := updater.DefaultPendingPath(resolvedCfgPath)
+
+	// Startup recovery: if a pending-update record exists and the running binary
+	// is NOT the expected new version, an earlier launch failed before or after
+	// swap — restore the previous binary cleanly and exit.
+	pendingAtStart, _ := updater.ReadPending(pendingStatePath)
+	logger.Info("agentd run starting", "version", Version, "pid", os.Getpid(), "config", resolvedCfgPath, "pending_update", pendingAtStart != nil)
+	if pendingAtStart != nil && Version != pendingAtStart.ToVersion {
+		logger.Warn("pending update mismatch at startup; running rollback to previous binary",
+			"running", Version, "expected", pendingAtStart.ToVersion)
+		if err := updater.RollbackPending(pendingStatePath, "startup version mismatch: running binary is not the expected updated version"); err == nil {
+			os.Exit(0)
+		}
+	}
 
 	var tr *tray.Tray
 	var ws *wsclient.Client
+	var confirmedRegistration atomic.Bool
 
 	// Self-update orchestration: pushes from the server, a startup check, and a
 	// slow periodic poll all funnel through checkAndUpdate, which never overlaps.
 	var updating atomic.Bool
-	checkAndUpdate := func(reason string) {
+	checkAndUpdate := func(reason string, targetVersion string) {
 		if !updating.CompareAndSwap(false, true) {
 			logger.Info("update already in progress; ignoring", "reason", reason)
 			return
 		}
 		defer updating.Store(false)
-		m, err := updater.FetchManifest(context.Background(), cfg.ServerURL, Version)
+		explicit := strings.TrimSpace(targetVersion) != "" || strings.HasPrefix(reason, "pushed")
+		report := func(phase string, version, from, msg string, pct int) {
+			if ws != nil {
+				ws.ReportUpdateProgress(proto.UpdateProgressPayload{
+					Phase: phase, Version: version, From: from, Message: msg, Progress: pct,
+				})
+			}
+		}
+		m, err := updater.FetchManifest(context.Background(), cfg.ServerURL, Version, targetVersion)
 		if err != nil {
 			logger.Warn("agent update check failed", "reason", reason, "err", err)
+			if explicit {
+				report(proto.UpdatePhaseFailed, targetVersion, Version, "获取更新清单失败："+err.Error(), 0)
+			}
 			return
 		}
 		if m == nil {
 			logger.Info("agent is up to date", "version", Version, "reason", reason)
+			if explicit {
+				report(proto.UpdatePhaseDone, Version, Version, "当前已是目标版本 v"+Version, 100)
+			}
 			return
 		}
 		if cfg.LastUpdateSHA == m.SHA256 {
 			logger.Warn("published release already applied but binary version still differs; skipping to avoid update loop",
 				"running", Version, "published", m.Version)
+			if explicit {
+				report(proto.UpdatePhaseFailed, m.Version, Version, "该版本发布包此前已尝试更新但未生效，为避免无限循环已自动跳过；请发布新的构建版本后重试", 0)
+			}
 			return
 		}
 		if cfg.UpdatePubKey == "" {
 			logger.Warn("ignoring agent update: no update_pubkey pinned for this device", "published", m.Version)
+			report(proto.UpdatePhaseFailed, m.Version, Version, "设备未固定更新公钥 update_pubkey，拒绝更新", 0)
 			return
 		}
 		logger.Info("applying agent update", "from", Version, "to", m.Version, "reason", reason)
@@ -234,17 +287,49 @@ func runCmd(args []string) {
 		if len(restartArgs) == 0 {
 			restartArgs = []string{"run"}
 		}
-		if err := updater.Apply(context.Background(), cfg.ServerURL, m, cfg.UpdatePubKey, restartArgs); err != nil {
+		err = updater.ApplyWithOptions(context.Background(), cfg.ServerURL, m, cfg.UpdatePubKey, restartArgs, updater.ApplyOptions{
+			FromVersion: Version,
+			PendingFile: pendingStatePath,
+			OnProgress: func(phase, msg string, pct int) {
+				report(phase, m.Version, Version, msg, pct)
+			},
+		})
+		if err != nil {
 			logger.Error("agent update failed", "err", err)
+			report(proto.UpdatePhaseFailed, m.Version, Version, "更新失败："+err.Error(), 0)
 			if tr != nil {
 				tr.Notify("Remote Agent 更新失败", err.Error(), true)
 			}
 			return
 		}
+		// Record applied digest BEFORE exit: if the new build cannot connect and
+		// rolls back, this prevents the 45s startup check from installing the same
+		// broken build in an infinite loop.
 		cfg.LastUpdateSHA = m.SHA256
 		_ = config.Save(*cfgPath, cfg)
 		logger.Info("agent updated; new process launched, exiting", "version", m.Version)
 		stop()
+	}
+
+	// In-process confirmation watchdog (redundant with the external watchdog):
+	// when this binary was just launched by ApplyWithOptions, require a successful
+	// server registration within 90s or self-rollback. Also clears pending state
+	// and reports phase=done once connected.
+	if pendingAtStart != nil && pendingAtStart.ToVersion == Version {
+		fromVer := pendingAtStart.FromVersion
+		go func() {
+			select {
+			case <-time.After(90 * time.Second):
+				if !confirmedRegistration.Load() {
+					logger.Error("new daemon failed to register within 90s; rolling back via in-process watchdog")
+					stop()
+					_ = updater.RollbackPending(pendingStatePath, "failed to connect and register within 90s after update")
+					os.Exit(1)
+				}
+			case <-ctx.Done():
+			}
+		}()
+		_ = fromVer
 	}
 
 	go func() {
@@ -253,7 +338,7 @@ func runCmd(args []string) {
 		case <-ctx.Done():
 			return
 		}
-		checkAndUpdate("startup check")
+		checkAndUpdate("startup check", "")
 		ticker := time.NewTicker(6 * time.Hour)
 		defer ticker.Stop()
 		for {
@@ -261,7 +346,7 @@ func runCmd(args []string) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				checkAndUpdate("periodic check")
+				checkAndUpdate("periodic check", "")
 			}
 		}
 	}()
@@ -304,9 +389,38 @@ func runCmd(args []string) {
 					logger.Info("pinned update public key from server")
 				}
 			}
+			// Confirm a pending self-update and report rollback notices to server.
+			if pendingAtStart != nil && Version == pendingAtStart.ToVersion {
+				confirmedRegistration.Store(true)
+				_ = os.Remove(pendingStatePath)
+				if ws != nil {
+					ws.ReportUpdateProgress(proto.UpdateProgressPayload{
+						Phase: proto.UpdatePhaseDone, Version: Version, From: pendingAtStart.FromVersion,
+						Message: "已成功更新并连接到服务器", Progress: 100,
+					})
+				}
+				logger.Info("self-update confirmed online", "from", pendingAtStart.FromVersion, "to", Version)
+			}
+			if notice, _ := updater.ConsumeRollbackNotice(pendingStatePath); notice != nil && ws != nil {
+				ws.ReportUpdateProgress(proto.UpdateProgressPayload{
+					Phase: proto.UpdatePhaseFailed, Version: notice.ToVersion, From: notice.FromVersion,
+					Message: fmt.Sprintf("更新到 v%s 后未能上线，已自动回滚到旧版本：%s", notice.ToVersion, notice.Reason),
+				})
+			}
 		},
 		OnUpdateNotify: func(u proto.UpdateNotifyPayload) {
-			checkAndUpdate("pushed by " + u.By)
+			checkAndUpdate("pushed by "+u.By, u.Version)
+		},
+		OnInputControlState: func(active bool, by string, expiresAt int64, reason string) {
+			if tr != nil {
+				tr.SetInputControlActive(active)
+				if active {
+					tr.Notify("Remote Agent 远程控制已开启",
+						fmt.Sprintf("%s 正在远程操作此电脑的鼠标键盘（授权至 %s）。本机托盘右键菜单可随时点「Stop Remote Input Control」或「Pause / Emergency Stop」终止。", by, time.UnixMilli(expiresAt).Format("15:04:05")), true)
+				} else {
+					tr.Notify("Remote Agent 远程控制已结束", fmt.Sprintf("远程键鼠控制已停止（%s）。", reason), false)
+				}
+			}
 		},
 		OnScreenCapture: func(call proto.ToolCallPayload) {
 			if tr == nil {
@@ -361,6 +475,9 @@ func runCmd(args []string) {
 		},
 		OnQuit: func() {
 			stop()
+		},
+		OnStopInput: func() {
+			ws.RevokeInputGrant("stopped by local user via tray menu")
 		},
 	})
 
@@ -435,6 +552,40 @@ func updateCmd(args []string) {
 	fmt.Printf("Updated to %s. Restart agentd to run the new version.\n", ver)
 }
 
+func watchdogCmd(args []string) {
+	fs := flag.NewFlagSet("watchdog", flag.ExitOnError)
+	state := fs.String("state", "", "Path to update-pending.json state file")
+	_ = fs.Parse(args)
+	if strings.TrimSpace(*state) == "" {
+		os.Exit(2)
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := updater.RunWatchdog(*state, logger); err != nil {
+		logger.Error("watchdog exited with error", "err", err)
+		os.Exit(1)
+	}
+}
+
+func recoverCmd(args []string) {
+	fs := flag.NewFlagSet("recover", flag.ExitOnError)
+	cfgPath := fs.String("config", "", "Config file path (optional)")
+	state := fs.String("state", "", "Pending state file path (defaults to update-pending.json next to agent.json)")
+	_ = fs.Parse(args)
+	sp := strings.TrimSpace(*state)
+	if sp == "" {
+		p := *cfgPath
+		if p == "" {
+			p, _ = config.DefaultPath()
+		}
+		sp = updater.DefaultPendingPath(p)
+	}
+	if err := updater.RollbackPending(sp, "manual recovery via agentd recover"); err != nil {
+		fmt.Fprintf(os.Stderr, "Rollback failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("Rollback restored previous binary (or nothing was pending).")
+}
+
 func installAutostartCmd(args []string) {
 	fs := flag.NewFlagSet("install-autostart", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "Config file path (optional)")
@@ -491,10 +642,9 @@ func runSelfInstall(selfExe string, cleanSize int64, embedded *bootstrap.Embedde
 	}
 	destExe := filepath.Join(installDir, exeName)
 
-	// If an older agentd.exe is running/locked, rename it out of the way first.
+	// If an older agentd.exe is running/locked, rename it to a unique backup first.
 	if _, err := os.Stat(destExe); err == nil {
-		_ = os.Remove(destExe + ".old")
-		_ = os.Rename(destExe, destExe+".old")
+		_ = os.Rename(destExe, fmt.Sprintf("%s.old.%d", destExe, os.Getpid()))
 	}
 	if err := bootstrap.CopyCleanExecutable(selfExe, destExe, cleanSize); err != nil {
 		fail("复制执行程序", err)

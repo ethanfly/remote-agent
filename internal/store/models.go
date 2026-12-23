@@ -47,6 +47,11 @@ type Device struct {
 	// Capabilities is transient: tools advertised by the currently connected
 	// daemon (not persisted). Empty when the device is offline.
 	Capabilities []string `json:"capabilities,omitempty"`
+
+	GroupName            string                       `json:"group_name"`
+	Tags                 []string                     `json:"tags"`
+	PendingUpdateVersion string                       `json:"pending_update_version,omitempty"`
+	UpdateState          *proto.UpdateProgressPayload `json:"update_state,omitempty"`
 }
 
 type PairingCode struct {
@@ -124,6 +129,9 @@ type ToolCallRecord struct {
 	Status     string          `json:"status"`
 	ApprovalID string          `json:"approval_id,omitempty"`
 	OutputText string          `json:"output_text"`
+	// RawOutput is transient (never persisted to DB): full tool output before
+	// OutputSink compaction, returned to synchronous/polling tool-run callers.
+	RawOutput  json.RawMessage `json:"-"`
 	ExitCode   *int            `json:"exit_code,omitempty"`
 	ErrorText  string          `json:"error_text,omitempty"`
 	StartedAt  int64           `json:"started_at"`

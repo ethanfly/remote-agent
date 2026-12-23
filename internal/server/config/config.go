@@ -13,18 +13,18 @@ import (
 )
 
 type Config struct {
-	ListenAddr        string
-	PublicURL         string
-	DatabaseURL       string
-	SecretKey         string
-	AllowRegistration bool
-	BehindHTTPSProxy  bool
-	CORSOrigins       []string
-	SessionTTL        time.Duration
-	OpenAIBaseURL     string
-	OpenAIAPIKey      string
-	OpenAIModel       string
-	AgentMaxSteps     int
+	ListenAddr         string
+	PublicURL          string
+	DatabaseURL        string
+	SecretKey          string
+	AllowRegistration  bool
+	BehindHTTPSProxy   bool
+	CORSOrigins        []string
+	SessionTTL         time.Duration
+	OpenAIBaseURL      string
+	OpenAIAPIKey       string
+	OpenAIModel        string
+	AgentMaxSteps      int
 	AgentUpdateDir     string
 	UploadDir          string
 	AgentUpdatePubKey  string
@@ -97,24 +97,24 @@ func LoadFromEnv() (*Config, error) {
 	}
 
 	return &Config{
-		ListenAddr:        envOr("LISTEN_ADDR", "127.0.0.1:8080"),
-		PublicURL:         strings.TrimRight(envOr("PUBLIC_URL", "http://127.0.0.1:8080"), "/"),
-		DatabaseURL:       envOr("DATABASE_URL", "sqlite://./data/remote-agent.db"),
-		SecretKey:         secret,
-		AllowRegistration: envBool("ALLOW_REGISTRATION", false),
-		BehindHTTPSProxy:  envBool("BEHIND_HTTPS_PROXY", false),
-		CORSOrigins:       cors,
-		SessionTTL:        sessionTTL,
-		OpenAIBaseURL:     strings.TrimRight(envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
-		OpenAIAPIKey:      strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
-		OpenAIModel:       envOr("OPENAI_MODEL", "gpt-4o-mini"),
-		AgentMaxSteps:     envInt("AGENT_MAX_STEPS", 16),
+		ListenAddr:         envOr("LISTEN_ADDR", "127.0.0.1:8080"),
+		PublicURL:          strings.TrimRight(envOr("PUBLIC_URL", "http://127.0.0.1:8080"), "/"),
+		DatabaseURL:        envOr("DATABASE_URL", "sqlite://./data/remote-agent.db"),
+		SecretKey:          secret,
+		AllowRegistration:  envBool("ALLOW_REGISTRATION", false),
+		BehindHTTPSProxy:   envBool("BEHIND_HTTPS_PROXY", false),
+		CORSOrigins:        cors,
+		SessionTTL:         sessionTTL,
+		OpenAIBaseURL:      strings.TrimRight(envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
+		OpenAIAPIKey:       strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
+		OpenAIModel:        envOr("OPENAI_MODEL", "gpt-4o-mini"),
+		AgentMaxSteps:      envInt("AGENT_MAX_STEPS", 16),
 		AgentUpdateDir:     envOr("AGENT_UPDATE_DIR", "./data/updates"),
 		UploadDir:          strings.TrimSpace(os.Getenv("UPLOAD_DIR")),
 		AgentUpdatePubKey:  strings.TrimSpace(os.Getenv("AGENT_UPDATE_PUBKEY")),
 		AgentUpdatePrivKey: strings.TrimSpace(os.Getenv("AGENT_UPDATE_PRIVKEY")),
 		PairingTTLSec:      envInt("PAIRING_TTL_SEC", 300),
-		LogFile:           strings.TrimSpace(os.Getenv("LOG_FILE")),
+		LogFile:            strings.TrimSpace(os.Getenv("LOG_FILE")),
 	}, nil
 }
 

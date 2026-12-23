@@ -200,6 +200,13 @@ func (c *Coordinator) ResolveApproval(ctx context.Context, approvalID string, de
 // ExecuteTool runs a single tool call through policy grading, optional approval,
 // WSS dispatch, live chunk streaming, and audit persistence.
 func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, device *store.Device, sessionID, tool string, args json.RawMessage) (*store.ToolCallRecord, error) {
+	return c.ExecuteToolWithID(parentCtx, user, device, sessionID, tool, args, "")
+}
+
+// ExecuteToolWithID is ExecuteTool with an optional caller-supplied callID (so
+// UI callers such as the file manager can render a Cancel button before the
+// synchronous run request returns).
+func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.User, device *store.Device, sessionID, tool string, args json.RawMessage, callID string) (*store.ToolCallRecord, error) {
 	if !proto.IsValidTool(tool) {
 		return nil, fmt.Errorf("unsupported tool: %s", tool)
 	}
@@ -207,10 +214,15 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 	if latest, err := c.store.GetDeviceByID(parentCtx, device.ID); err == nil && latest != nil {
 		device = latest
 	}
+	if user == nil {
+		return nil, errors.New("user is required")
+	}
 	if len(args) == 0 {
 		args = json.RawMessage("{}")
 	}
-	callID := auth.NewID("call")
+	if callID == "" {
+		callID = auth.NewID("call")
+	}
 	argsHash, err := proto.ComputeArgsHash(callID, device.ID, tool, args)
 	if err != nil {
 		return nil, err
@@ -219,7 +231,46 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 	risk, reason := guard.ClassifyRisk(tool, args)
 	needsApproval, requireLocal := guard.NeedsApproval(tool, risk, device.Policy)
 
-	callCtx, cancel := context.WithCancel(parentCtx)
+	// Hard policy gates (cannot be bypassed by FullControl or approval tokens).
+	policyDeny := ""
+	switch tool {
+	case proto.ToolScreenCapture:
+		if device.Policy.BlockScreenCapture {
+			policyDeny = "screen capture is blocked by device policy (block_screen_capture)"
+		} else if device.Policy.ScreenCaptureOwnerOnly && user.ID != device.OwnerID && user.Role != "admin" {
+			policyDeny = "screen capture is restricted to the device owner only (screen_capture_owner_only)"
+		}
+	case proto.ToolInputControl:
+		if !device.Policy.AllowRemoteInput {
+			policyDeny = "remote mouse/keyboard control is disabled by device policy (allow_remote_input)"
+		} else if !c.hub.HasValidInputGrant(device.ID, user.ID) {
+			policyDeny = "no active remote input control grant for this operator; start control from screen preview first"
+		} else {
+			// Holding a valid time-boxed grant replaces per-event approval; local
+			// daemon still independently verifies its own grant and policy.
+			needsApproval = false
+			requireLocal = false
+		}
+	}
+
+	// Hard execution deadline so a wedged connection or agent can never hang a
+	// caller forever on context.Background(). Approval wait has its own TTL below.
+	maxSec := device.Policy.Normalize().MaxCommandTimeoutSec
+	hardTimeout := time.Duration(maxSec)*time.Second + 45*time.Second
+	switch tool {
+	case proto.ToolScreenCapture:
+		hardTimeout = 60 * time.Second
+	case proto.ToolInputControl:
+		hardTimeout = 30 * time.Second
+	}
+	if needsApproval {
+		approvalBudget := time.Duration(device.Policy.Normalize().ApprovalTTLSec)*time.Second + hardTimeout + 15*time.Second
+		if approvalBudget > hardTimeout {
+			hardTimeout = approvalBudget
+		}
+	}
+
+	callCtx, cancel := context.WithTimeout(parentCtx, hardTimeout)
 	c.mu.Lock()
 	c.cancels[callID] = cancel
 	c.mu.Unlock()
@@ -234,6 +285,7 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 	if needsApproval {
 		initialStatus = proto.CallStatusPendingApproval
 	}
+	auditArgs := compactAuditArgs(tool, args)
 	rec := &store.ToolCallRecord{
 		ID:         callID,
 		SessionID:  sessionID,
@@ -242,7 +294,7 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 		UserID:     user.ID,
 		Username:   user.Username,
 		Tool:       tool,
-		Args:       args,
+		Args:       auditArgs,
 		ArgsHash:   argsHash,
 		RiskLevel:  risk,
 		Status:     initialStatus,
@@ -252,6 +304,15 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 		return nil, err
 	}
 	c.broker.PublishSession(sessionID, "tool_created", rec)
+	if policyDeny != "" {
+		now := time.Now().UnixMilli()
+		rec.Status = proto.CallStatusDenied
+		rec.ErrorText = policyDeny
+		rec.FinishedAt = now
+		_ = c.store.UpdateToolCallStatus(context.Background(), callID, proto.CallStatusDenied, "", policyDeny, nil, now, now)
+		c.broker.PublishSession(sessionID, "tool_done", rec)
+		return rec, nil
+	}
 
 	var approvalID, approvalToken string
 	if needsApproval {
@@ -267,7 +328,7 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 			RequestedBy:   user.ID,
 			RequesterName: user.Username,
 			Tool:          tool,
-			Args:          args,
+			Args:          auditArgs,
 			ArgsHash:      argsHash,
 			RiskLevel:     risk,
 			Reason:        reason,
@@ -301,7 +362,7 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 			DeviceName:   device.Name,
 			RequestedBy:  user.Username,
 			Tool:         tool,
-			Args:         args,
+			Args:         auditArgs,
 			ArgsHash:     argsHash,
 			RiskLevel:    risk,
 			Reason:       reason,
@@ -361,6 +422,12 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 	}
 
 	timeoutMS := device.Policy.Normalize().MaxCommandTimeoutSec * 1000
+	if tool == proto.ToolScreenCapture && timeoutMS > 55000 {
+		timeoutMS = 55000
+	}
+	if tool == proto.ToolInputControl && timeoutMS > 25000 {
+		timeoutMS = 25000
+	}
 	outcome, err := c.hub.CallTool(callCtx, device.ID, proto.ToolCallPayload{
 		CallID:        callID,
 		Tool:          tool,
@@ -376,6 +443,11 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 	finishedAt := time.Now().UnixMilli()
 	if err != nil {
 		rec.Status = proto.CallStatusFailed
+		if errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			rec.Status = proto.CallStatusTimeout
+		} else if errors.Is(callCtx.Err(), context.Canceled) {
+			rec.Status = proto.CallStatusCancelled
+		}
 		rec.ErrorText = err.Error()
 		rec.FinishedAt = finishedAt
 		_ = c.store.UpdateToolCallStatus(context.Background(), callID, rec.Status, liveOut.String(), rec.ErrorText, nil, startedAt, finishedAt)
@@ -390,7 +462,7 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 			status = proto.CallStatusCancelled
 		case "timeout":
 			status = proto.CallStatusTimeout
-		case "denied", "path_denied", "paused":
+		case "denied", "path_denied", "paused", "screen_locked":
 			status = proto.CallStatusDenied
 		}
 		rec.Status = status
@@ -403,6 +475,7 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 		return rec, nil
 	}
 
+	rec.RawOutput = outcome.Result.Output
 	outputStr := string(outcome.Result.Output)
 	if c.OutputSink != nil {
 		if summary, sinkErr := c.OutputSink(user, device, sessionID, tool, outcome.Result.Output); sinkErr == nil && summary != "" {
@@ -415,9 +488,45 @@ func (c *Coordinator) ExecuteTool(parentCtx context.Context, user *store.User, d
 	rec.OutputText = outputStr
 	rec.ExitCode = outcome.Result.ExitCode
 	rec.FinishedAt = finishedAt
+
+	// Unchanged screen frames: drop the audit row so periodic auto-refresh does
+	// not flood the audit log with identical "screen unchanged" entries.
+	if tool == proto.ToolScreenCapture && isUnchangedScreenOutput(outcome.Result.Output) {
+		_ = c.store.DeleteToolCall(context.Background(), callID)
+		c.broker.PublishSession(sessionID, "tool_done", rec)
+		return rec, nil
+	}
+
 	_ = c.store.UpdateToolCallStatus(context.Background(), callID, rec.Status, outputStr, "", rec.ExitCode, startedAt, finishedAt)
 	c.broker.PublishSession(sessionID, "tool_done", rec)
 	return rec, nil
+}
+
+// compactAuditArgs strips bulky base64 file bodies from audit DB rows, approval
+// records, and SSE events while preserving hashes computed over the real args.
+func compactAuditArgs(tool string, args json.RawMessage) json.RawMessage {
+	if tool != proto.ToolFSWriteBase64 {
+		return args
+	}
+	var m map[string]any
+	if err := json.Unmarshal(args, &m); err != nil {
+		return args
+	}
+	if b64, ok := m["content_base64"].(string); ok && len(b64) > 64 {
+		m["content_base64"] = fmt.Sprintf("<omitted base64 payload: %d chars>", len(b64))
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return args
+	}
+	return b
+}
+
+func isUnchangedScreenOutput(raw json.RawMessage) bool {
+	var probe struct {
+		Unchanged bool `json:"unchanged"`
+	}
+	return json.Unmarshal(raw, &probe) == nil && probe.Unchanged
 }
 
 // ---------- OpenAI / vLLM-compatible Agent Loop ----------

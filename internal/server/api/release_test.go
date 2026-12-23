@@ -115,10 +115,10 @@ func TestAgentReleasePublishAndSign(t *testing.T) {
 		t.Fatalf("releases: %d %s", code, data)
 	}
 	var relInfo struct {
-		SigningKeyConfigured bool                      `json:"signing_key_configured"`
-		PublicKey            string                    `json:"public_key"`
-		Releases             []map[string]any          `json:"releases"`
-		ServerVersion        string                    `json:"server_version"`
+		SigningKeyConfigured bool             `json:"signing_key_configured"`
+		PublicKey            string           `json:"public_key"`
+		Releases             []map[string]any `json:"releases"`
+		ServerVersion        string           `json:"server_version"`
 	}
 	_ = json.Unmarshal(data, &relInfo)
 	if relInfo.SigningKeyConfigured || relInfo.PublicKey != "" || len(relInfo.Releases) != 0 || relInfo.ServerVersion != "test-1.3.2" {

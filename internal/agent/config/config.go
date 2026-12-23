@@ -15,6 +15,13 @@ type Config struct {
 	AllowedRoots  []string `json:"allowed_roots"`
 	UpdatePubKey  string   `json:"update_pubkey,omitempty"`
 	LastUpdateSHA string   `json:"last_update_sha256,omitempty"` // digest of the last self-update applied; breaks mislabeled-release loops
+	// DirectIP optionally pins the server host IP (TCP connect target while
+	// keeping TLS SNI/verification on ServerURL's hostname). Useful to bypass
+	// fake-IP DNS interception on routers; when empty the daemon automatically
+	// falls back to DoH when system DNS returns a fake-IP (198.18.0.0/15).
+	DirectIP string `json:"direct_ip,omitempty"`
+	// DisableDirectIP turns off automatic fake-IP / DoH direct dialing.
+	DisableDirectIP bool `json:"disable_direct_ip,omitempty"`
 }
 
 func DefaultPath() (string, error) {

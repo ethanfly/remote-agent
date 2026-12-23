@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -25,20 +26,24 @@ import (
 // Only the most recent frame per device is kept (overwritten in place), so
 // auto-refresh never grows server storage.
 type ScreenPreview struct {
-	DeviceID   string `json:"device_id"`
-	DeviceName string `json:"device_name"`
-	Width      int    `json:"width"`      // native screen width in px
-	Height     int    `json:"height"`     // native screen height in px
-	OutWidth   int    `json:"out_width"`  // stored JPEG width
-	OutHeight  int    `json:"out_height"` // stored JPEG height
-	Monitors   int    `json:"monitors"`
-	Bytes      int    `json:"bytes"`
-	CapturedAt int64  `json:"captured_at"`
-	CapturedBy string `json:"captured_by"`
-	DurationMS int64  `json:"duration_ms,omitempty"`
-	CallID     string `json:"call_id,omitempty"`
-	URL        string `json:"url"`
-	ThumbURL   string `json:"thumb_url,omitempty"`
+	DeviceID     string `json:"device_id"`
+	DeviceName   string `json:"device_name"`
+	Width        int    `json:"width"`      // native screen width in px
+	Height       int    `json:"height"`     // native screen height in px
+	OutWidth     int    `json:"out_width"`  // stored JPEG width
+	OutHeight    int    `json:"out_height"` // stored JPEG height
+	Monitors     int    `json:"monitors"`
+	Bytes        int    `json:"bytes"`
+	CapturedAt   int64  `json:"captured_at"`
+	CapturedBy   string `json:"captured_by"`
+	DurationMS   int64  `json:"duration_ms,omitempty"`
+	CallID       string `json:"call_id,omitempty"`
+	URL          string `json:"url"`
+	ThumbURL     string `json:"thumb_url,omitempty"`
+	MonitorIndex int    `json:"monitor_index,omitempty"`
+	OriginX      int    `json:"origin_x"`
+	OriginY      int    `json:"origin_y"`
+	Unchanged    bool   `json:"unchanged,omitempty"`
 }
 
 const (
@@ -68,12 +73,42 @@ func (s *Server) screenDir(deviceID string) (string, error) {
 // from screen.capture results, stores the frame on disk, and returns a compact
 // JSON summary that becomes the audit row output and the SSE payload.
 func (s *Server) persistToolOutput(user *store.User, device *store.Device, sessionID, tool string, output json.RawMessage) (string, error) {
-	if tool != proto.ToolScreenCapture || device == nil {
+	if device == nil {
+		return "", nil
+	}
+	if tool == proto.ToolFSReadBase64 {
+		var rr proto.FSReadBase64Result
+		if err := json.Unmarshal(output, &rr); err != nil {
+			return "", nil
+		}
+		summary := map[string]any{
+			"path": rr.Path, "size": rr.Size, "offset": rr.Offset, "bytes": rr.Bytes,
+			"eof": rr.EOF, "binary_preview": true,
+		}
+		b, _ := json.Marshal(summary)
+		return string(b), nil
+	}
+	if tool != proto.ToolScreenCapture {
 		return "", nil
 	}
 	var res proto.ScreenCaptureResult
 	if err := json.Unmarshal(output, &res); err != nil {
 		return "", err
+	}
+	if res.Unchanged {
+		pv, err := s.loadScreenPreview(device)
+		if err != nil {
+			return "", errors.New("no previous screen preview to reuse for unchanged frame")
+		}
+		pv.Unchanged = true
+		if user != nil {
+			pv.CapturedBy = user.DisplayName
+			if pv.CapturedBy == "" {
+				pv.CapturedBy = user.Username
+			}
+		}
+		b, _ := json.Marshal(pv.withURLs())
+		return string(b), nil
 	}
 	raw, err := decodeBase64Flexible(res.DataBase64)
 	if err != nil {
@@ -105,34 +140,39 @@ func (s *Server) saveScreenPreview(device *store.Device, by string, raw []byte, 
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "latest.jpg"), raw, 0o644); err != nil {
+	_ = os.Chmod(s.screenRootDir(), 0o700)
+	_ = os.Chmod(dir, 0o700)
+	if err := writeFileAtomic(filepath.Join(dir, "latest.jpg"), raw, 0o600); err != nil {
 		return nil, err
 	}
 	thumbPath := filepath.Join(dir, "latest_thumb.jpg")
 	if thumb := resizeJPEG(raw, screenThumbMaxDim); len(thumb) > 0 {
-		_ = writeFileAtomic(thumbPath, thumb, 0o644)
+		_ = writeFileAtomic(thumbPath, thumb, 0o600)
 	} else {
 		_ = os.Remove(thumbPath)
 	}
 
 	now := time.Now().UnixMilli()
 	pv := &ScreenPreview{
-		DeviceID:   device.ID,
-		DeviceName: device.Name,
-		Width:      res.Width,
-		Height:     res.Height,
-		OutWidth:   res.OutWidth,
-		OutHeight:  res.OutHeight,
-		Monitors:   res.Monitors,
-		Bytes:      len(raw),
-		CapturedAt: now,
-		CapturedBy: by,
+		DeviceID:     device.ID,
+		DeviceName:   device.Name,
+		Width:        res.Width,
+		Height:       res.Height,
+		OutWidth:     res.OutWidth,
+		OutHeight:    res.OutHeight,
+		Monitors:     res.Monitors,
+		MonitorIndex: res.MonitorIndex,
+		OriginX:      res.OriginX,
+		OriginY:      res.OriginY,
+		Bytes:        len(raw),
+		CapturedAt:   now,
+		CapturedBy:   by,
 	}
 	b, _ := json.Marshal(pv)
-	if err := writeFileAtomic(filepath.Join(dir, "latest.json"), b, 0o644); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, "latest.json"), b, 0o600); err != nil {
 		return nil, err
 	}
 	return pv, nil
@@ -154,6 +194,11 @@ func (s *Server) loadScreenPreview(device *store.Device) (*ScreenPreview, error)
 	if _, err := os.Stat(filepath.Join(dir, "latest.jpg")); err != nil {
 		return nil, err
 	}
+	// Tighten permissions on any pre-v1.4.0 files created with 0644.
+	_ = os.Chmod(dir, 0o700)
+	_ = os.Chmod(filepath.Join(dir, "latest.jpg"), 0o600)
+	_ = os.Chmod(filepath.Join(dir, "latest_thumb.jpg"), 0o600)
+	_ = os.Chmod(filepath.Join(dir, "latest.json"), 0o600)
 	return &pv, nil
 }
 
@@ -183,12 +228,26 @@ func (s *Server) handleScreenCapture(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if d.Policy.BlockScreenCapture {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "截屏已被设备策略禁用（block_screen_capture 已开启），请在「策略与共享」中关闭「禁止截屏」后再试",
+			"code":  "screen_blocked",
+		})
+		return
+	}
+	if d.Policy.ScreenCaptureOwnerOnly && user.ID != d.OwnerID && user.Role != "admin" {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "设备策略限制「仅设备所有者可截屏」（screen_capture_owner_only）",
+			"code":  "owner_only",
+		})
+		return
+	}
 	if !s.hub.IsOnline(d.ID) {
 		writeError(w, http.StatusConflict, "设备离线，无法截屏")
 		return
 	}
 	if !s.hub.SupportsTool(d.ID, proto.ToolScreenCapture) {
-		writeError(w, http.StatusConflict, "该设备的执行端不支持屏幕预览（需要 Windows 执行端 v1.3.2 及以上），请先推送更新")
+		writeError(w, http.StatusConflict, "该设备的执行端不支持屏幕预览（支持屏幕预览的执行端：Windows v1.3.2+ / Linux v1.4.0+），请先推送更新")
 		return
 	}
 	var req proto.ScreenCaptureArgs
@@ -202,11 +261,20 @@ func (s *Server) handleScreenCapture(w http.ResponseWriter, r *http.Request) {
 
 	risk, reason := guard.ClassifyRisk(proto.ToolScreenCapture, args)
 	if needsApproval, _ := guard.NeedsApproval(proto.ToolScreenCapture, risk, d.Policy); needsApproval {
-		writeError(w, http.StatusConflict, "该设备策略要求逐次审批截屏（"+reason+"）；请在「策略与共享」中开启「自动放行只读操作」或完全控制")
+		msg := "该设备策略要求逐次审批截屏（" + reason + "）"
+		if d.Policy.ScreenCaptureApproval {
+			msg = "已开启「每次截屏均需审批」（screen_capture_approval）：" + "截屏属于强制审批操作，完全控制也不会自动放行"
+		}
+		writeError(w, http.StatusConflict, msg)
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), screenCaptureTimeout)
+	// Give first-time captures (and large 4K frames) enough time while still bounded.
+	timeout := screenCaptureTimeout
+	if req.MaxWidth > 2000 || req.AllMonitors || req.MonitorIndex == -1 {
+		timeout = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 	rec, err := s.coord.ExecuteTool(ctx, user, d, "", proto.ToolScreenCapture, args)
 	if err != nil {
@@ -224,10 +292,18 @@ func (s *Server) handleScreenCapture(w http.ResponseWriter, r *http.Request) {
 		pv.DurationMS = rec.FinishedAt - rec.StartedAt
 		writeJSON(w, http.StatusOK, pv.withURLs())
 	case proto.CallStatusDenied:
+		if strings.Contains(rec.ErrorText, "screen_locked") || strings.Contains(rec.ErrorText, "交互桌面") || strings.Contains(rec.ErrorText, "锁屏") {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": rec.ErrorText, "code": "screen_locked"})
+			return
+		}
 		writeError(w, http.StatusForbidden, "设备拒绝了截屏请求："+rec.ErrorText)
 	case proto.CallStatusCancelled, proto.CallStatusTimeout:
 		writeError(w, http.StatusGatewayTimeout, "截屏超时或被取消："+rec.ErrorText)
 	default:
+		if strings.Contains(rec.ErrorText, "screen_locked") || strings.Contains(rec.ErrorText, "交互桌面") {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": rec.ErrorText, "code": "screen_locked"})
+			return
+		}
 		writeError(w, http.StatusBadGateway, "设备截屏失败："+rec.ErrorText)
 	}
 }

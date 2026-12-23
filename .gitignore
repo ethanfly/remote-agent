@@ -4,6 +4,10 @@ dist/
 *.exe
 *.exe~
 *.old
+*.old.*
+*.failed.*
+update-pending.json
+last-update-rollback.json
 *.dll
 *.so
 *.dylib

@@ -1,9 +1,9 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package executor
 
-import "image"
+import "github.com/ethanfly/remote-agent/proto"
 
-func captureScreen(allMonitors bool) (image.Image, int, error) {
-	return nil, 0, errScreenUnsupported
+func capturePlatformScreen(a proto.ScreenCaptureArgs) (*capturedRegion, error) {
+	return nil, errScreenUnsupported
 }

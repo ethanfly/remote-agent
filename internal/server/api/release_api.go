@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -38,6 +39,101 @@ var (
 type AgentRelease struct {
 	proto.UpdateManifest
 	Available bool `json:"available"`
+	Current   bool `json:"current"`
+}
+
+var releaseVersionRe = regexp.MustCompile(`^[0-9A-Za-z.\-]{1,32}$`)
+
+func validReleaseVersion(v string) bool {
+	return releaseVersionRe.MatchString(v) && !strings.Contains(v, "..")
+}
+
+func (s *Server) releaseHistoryDir(osName, arch, version string) string {
+	return filepath.Join(s.cfg.AgentUpdateDir, "history", osName+"-"+arch, version)
+}
+
+// readManifestVersion resolves the active manifest (version == "") or a specific
+// archived release version.
+func (s *Server) readManifestVersion(osName, arch, version string) (*proto.UpdateManifest, error) {
+	osName = strings.ToLower(strings.TrimSpace(osName))
+	arch = strings.ToLower(strings.TrimSpace(arch))
+	version = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(version)), "v")
+	if osName == "" {
+		osName = "windows"
+	}
+	if arch == "" {
+		arch = "amd64"
+	}
+	if !validAgentOS[osName] || !validAgentArch[arch] {
+		return nil, os.ErrNotExist
+	}
+	if version != "" {
+		if !validReleaseVersion(version) {
+			return nil, os.ErrNotExist
+		}
+		// Prefer current manifest if it already is this exact version (points to main download URL).
+		if cur, err := s.readManifest(osName, arch); err == nil && cur.Version == version {
+			cp := *cur
+			return &cp, nil
+		}
+		b, err := os.ReadFile(filepath.Join(s.releaseHistoryDir(osName, arch, version), "manifest.json"))
+		if err != nil {
+			return nil, err
+		}
+		var m proto.UpdateManifest
+		if err := json.Unmarshal(b, &m); err != nil {
+			return nil, err
+		}
+		return &m, nil
+	}
+	return s.readManifest(osName, arch)
+}
+
+func (s *Server) archiveRelease(m proto.UpdateManifest, data []byte) {
+	dir := s.releaseHistoryDir(m.OS, m.Arch, m.Version)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		s.logger.Warn("create release history dir failed", "dir", dir, "err", err)
+		return
+	}
+	hm := m
+	hm.DownloadURL = "/api/v1/agent/download-history/" + m.OS + "/" + m.Arch + "/" + m.Version
+	_ = writeFileAtomic(filepath.Join(dir, m.Filename), data, 0o755)
+	mb, _ := json.MarshalIndent(hm, "", "  ")
+	if err := writeFileAtomic(filepath.Join(dir, "manifest.json"), mb, 0o644); err != nil {
+		s.logger.Warn("write release history manifest failed", "err", err)
+	}
+	// Keep only the most recent 20 version folders per platform.
+	platDir := filepath.Join(s.cfg.AgentUpdateDir, "history", m.OS+"-"+m.Arch)
+	entries, err := os.ReadDir(platDir)
+	if err != nil {
+		return
+	}
+	type item struct {
+		name string
+		mod  int64
+	}
+	var dirs []item
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		dirs = append(dirs, item{e.Name(), fi.ModTime().UnixMilli()})
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].mod > dirs[j].mod })
+	for _, old := range dirs[minIntGo(20, len(dirs)):] {
+		_ = os.RemoveAll(filepath.Join(platDir, old.name))
+	}
+}
+
+func minIntGo(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func (s *Server) signingKeyPath() string {
@@ -106,36 +202,75 @@ func (s *Server) readManifest(osName, arch string) (*proto.UpdateManifest, error
 }
 
 func (s *Server) listReleases() []AgentRelease {
+	out := []AgentRelease{}
+	seenCurrent := map[string]string{} // "os/arch" -> current version
 	entries, err := os.ReadDir(s.cfg.AgentUpdateDir)
-	if err != nil {
-		return []AgentRelease{}
+	if err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || !strings.HasPrefix(name, "manifest-") || !strings.HasSuffix(name, ".json") {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(s.cfg.AgentUpdateDir, name))
+			if err != nil {
+				continue
+			}
+			var m proto.UpdateManifest
+			if err := json.Unmarshal(b, &m); err != nil || m.Version == "" {
+				continue
+			}
+			_, statErr := os.Stat(filepath.Join(s.cfg.AgentUpdateDir, filepath.Base(m.Filename)))
+			out = append(out, AgentRelease{UpdateManifest: m, Available: statErr == nil, Current: true})
+			seenCurrent[m.OS+"/"+m.Arch] = m.Version
+		}
 	}
-	var out []AgentRelease
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasPrefix(name, "manifest-") || !strings.HasSuffix(name, ".json") {
-			continue
+
+	// Include archived historical releases for rollback.
+	histRoot := filepath.Join(s.cfg.AgentUpdateDir, "history")
+	if plats, err := os.ReadDir(histRoot); err == nil {
+		for _, pe := range plats {
+			if !pe.IsDir() {
+				continue
+			}
+			vers, err := os.ReadDir(filepath.Join(histRoot, pe.Name()))
+			if err != nil {
+				continue
+			}
+			for _, ve := range vers {
+				if !ve.IsDir() {
+					continue
+				}
+				mb, err := os.ReadFile(filepath.Join(histRoot, pe.Name(), ve.Name(), "manifest.json"))
+				if err != nil {
+					continue
+				}
+				var m proto.UpdateManifest
+				if err := json.Unmarshal(mb, &m); err != nil || m.Version == "" {
+					continue
+				}
+				if cv, ok := seenCurrent[m.OS+"/"+m.Arch]; ok && cv == m.Version {
+					continue // already represented by the current release entry
+				}
+				binPath := filepath.Join(histRoot, pe.Name(), ve.Name(), filepath.Base(m.Filename))
+				_, statErr := os.Stat(binPath)
+				m.DownloadURL = "/api/v1/agent/download-history/" + m.OS + "/" + m.Arch + "/" + m.Version
+				out = append(out, AgentRelease{UpdateManifest: m, Available: statErr == nil, Current: false})
+			}
 		}
-		b, err := os.ReadFile(filepath.Join(s.cfg.AgentUpdateDir, name))
-		if err != nil {
-			continue
-		}
-		var m proto.UpdateManifest
-		if err := json.Unmarshal(b, &m); err != nil || m.Version == "" {
-			continue
-		}
-		_, statErr := os.Stat(filepath.Join(s.cfg.AgentUpdateDir, filepath.Base(m.Filename)))
-		out = append(out, AgentRelease{UpdateManifest: m, Available: statErr == nil})
 	}
+
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].OS != out[j].OS {
 			return out[i].OS < out[j].OS
 		}
-		return out[i].Arch < out[j].Arch
+		if out[i].Arch != out[j].Arch {
+			return out[i].Arch < out[j].Arch
+		}
+		if out[i].Current != out[j].Current {
+			return out[i].Current
+		}
+		return out[i].PublishedAt > out[j].PublishedAt
 	})
-	if out == nil {
-		out = []AgentRelease{}
-	}
 	return out
 }
 
@@ -300,6 +435,7 @@ func (s *Server) handlePublishAgent(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "写入 manifest 失败："+err.Error())
 		return
 	}
+	s.archiveRelease(manifest, data)
 	s.logger.Info("published agent release", "version", version, "os", osName, "arch", arch, "sha256", manifest.SHA256, "bytes", len(data), "by", user.Username)
 	s.broker.BroadcastUsers("agent_release_published", manifest)
 	writeJSON(w, http.StatusCreated, manifest)
@@ -312,9 +448,213 @@ func (s *Server) displayName(user *store.User) string {
 	return user.Username
 }
 
-// handlePushDeviceUpdate tells one online daemon to self-update to the
-// published build for its platform. The daemon verifies the signature locally,
-// swaps its binary, relaunches, and re-registers with the new version.
+// handleActivateAgentRelease promotes an archived release to the current latest
+// manifest without re-uploading, letting admins roll back the "latest" channel.
+func (s *Server) handleActivateAgentRelease(w http.ResponseWriter, r *http.Request) {
+	user := currentUser(r)
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	var req struct {
+		OS      string `json:"os"`
+		Arch    string `json:"arch"`
+		Version string `json:"version"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	version := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.Version)), "v")
+	osName := strings.ToLower(strings.TrimSpace(req.OS))
+	arch := strings.ToLower(strings.TrimSpace(req.Arch))
+	if !validReleaseVersion(version) || !validAgentOS[osName] || !validAgentArch[arch] {
+		writeError(w, http.StatusBadRequest, "无效的 os/arch/version 参数")
+		return
+	}
+	hm, err := s.readManifestVersion(osName, arch, version)
+	if err != nil || hm == nil {
+		writeError(w, http.StatusNotFound, "未找到该历史版本归档")
+		return
+	}
+	binPath := filepath.Join(s.releaseHistoryDir(osName, arch, version), filepath.Base(hm.Filename))
+	data, err := os.ReadFile(binPath)
+	if err != nil || !validAgentBinary(osName, data) {
+		writeError(w, http.StatusNotFound, "历史版本二进制文件不存在或损坏")
+		return
+	}
+	sum := sha256.Sum256(data)
+	if !strings.EqualFold(hex.EncodeToString(sum[:]), hm.SHA256) {
+		writeError(w, http.StatusConflict, "历史版本二进制 SHA-256 与签名清单不一致，拒绝切换")
+		return
+	}
+	name := proto.AgentBinaryName(osName, arch)
+	if err := writeFileAtomic(filepath.Join(s.cfg.AgentUpdateDir, name), data, 0o755); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	m := *hm
+	m.Filename = name
+	m.DownloadURL = "/api/v1/agent/download/" + name
+	m.PublishedBy = user.Username + " (rollback from history)"
+	mb, _ := json.MarshalIndent(m, "", "  ")
+	if err := writeFileAtomic(s.manifestPath(osName, arch), mb, 0o644); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.logger.Info("activated historical release as latest", "version", m.Version, "os", osName, "arch", arch, "by", user.Username)
+	s.broker.BroadcastUsers("agent_release_published", m)
+	writeJSON(w, http.StatusOK, m)
+}
+
+// handleAgentDownloadHistory serves an archived historical binary publicly
+// (matching /agent/download/{file}, for agent self-update downloads).
+func (s *Server) handleAgentDownloadHistory(w http.ResponseWriter, r *http.Request) {
+	osName := strings.ToLower(chi.URLParam(r, "os"))
+	arch := strings.ToLower(chi.URLParam(r, "arch"))
+	version := strings.TrimPrefix(strings.ToLower(chi.URLParam(r, "version")), "v")
+	if !validAgentOS[osName] || !validAgentArch[arch] || !validReleaseVersion(version) {
+		writeError(w, http.StatusBadRequest, "invalid platform or version")
+		return
+	}
+	m, err := s.readManifestVersion(osName, arch, version)
+	if err != nil || m == nil {
+		writeError(w, http.StatusNotFound, "release not found")
+		return
+	}
+	full := filepath.Join(s.releaseHistoryDir(osName, arch, version), filepath.Base(m.Filename))
+	if _, err := os.Stat(full); err != nil {
+		writeError(w, http.StatusNotFound, "binary not found")
+		return
+	}
+	http.ServeFile(w, r, full)
+}
+
+// pushOrQueueUpdate pushes update to one online device or queues it for offline
+// auto-delivery on next connect. targetManifest is already validated to exist.
+func (s *Server) pushOrQueueUpdate(r *http.Request, user *store.User, d *store.Device, m *proto.UpdateManifest) (status string, err error) {
+	if m.Version == d.Version {
+		if d.PendingUpdateVersion != "" {
+			_ = s.store.SetPendingUpdateVersion(r.Context(), d.ID, "")
+		}
+		return "already_current", nil
+	}
+	st := &proto.UpdateProgressPayload{
+		Version:   m.Version,
+		From:      d.Version,
+		UpdatedAt: time.Now().UnixMilli(),
+	}
+	if !s.hub.IsOnline(d.ID) {
+		_ = s.store.SetPendingUpdateVersion(r.Context(), d.ID, m.Version)
+		st.Phase = proto.UpdatePhaseQueued
+		st.Message = "设备当前离线，已加入上线自动更新队列"
+		_ = s.store.SetDeviceUpdateState(r.Context(), d.ID, st)
+		s.broadcastUpdateProgress(d, st)
+		s.logger.Info("queued agent update for offline device", "device_id", d.ID, "to", m.Version, "by", user.Username)
+		return "queued", nil
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), pushUpdateTimeout)
+	defer cancel()
+	if err := s.hub.NotifyUpdate(ctx, d.ID, proto.UpdateNotifyPayload{
+		Version: m.Version,
+		SHA256:  m.SHA256,
+		Notes:   m.Notes,
+		By:      s.displayName(user),
+	}); err != nil {
+		// If write failed concurrently with disconnect, queue for next connect.
+		_ = s.store.SetPendingUpdateVersion(r.Context(), d.ID, m.Version)
+		st.Phase = proto.UpdatePhaseQueued
+		st.Message = "推送时连接断开，已转为上线自动补推"
+		_ = s.store.SetDeviceUpdateState(r.Context(), d.ID, st)
+		s.broadcastUpdateProgress(d, st)
+		return "queued", nil
+	}
+	// Keep PendingUpdateVersion until daemon confirms done (so mid-update drops retry on reconnect).
+	_ = s.store.SetPendingUpdateVersion(r.Context(), d.ID, m.Version)
+	st.Phase = proto.UpdatePhasePushed
+	st.Progress = 1
+	st.Message = "已向在线执行端下发更新指令 v" + m.Version
+	_ = s.store.SetDeviceUpdateState(r.Context(), d.ID, st)
+	s.broadcastUpdateProgress(d, st)
+	s.logger.Info("pushed agent update to device", "device_id", d.ID, "from", d.Version, "to", m.Version, "by", user.Username)
+	return "pushed", nil
+}
+
+func (s *Server) broadcastUpdateProgress(d *store.Device, st *proto.UpdateProgressPayload) {
+	s.broker.BroadcastUsers("device_update_progress", map[string]any{
+		"device_id":   d.ID,
+		"device_name": d.Name,
+		"phase":       st.Phase,
+		"version":     st.Version,
+		"from":        st.From,
+		"message":     st.Message,
+		"progress":    st.Progress,
+		"updated_at":  st.UpdatedAt,
+	})
+}
+
+// onAgentRegisteredForUpdate auto-delivers any queued offline update once the
+// device comes online (and reconciles pending version after self-update).
+func (s *Server) onAgentRegisteredForUpdate(device *store.Device, reg proto.RegisterPayload) {
+	latest, err := s.store.GetDeviceByID(context.Background(), device.ID)
+	if err != nil {
+		return
+	}
+	if latest.PendingUpdateVersion == "" {
+		// Self-heal stale non-terminal progress (e.g. upgraded from a pre-1.4.0
+		// binary that never reported phase=done) once the agent is online on it.
+		if st := latest.UpdateState; st != nil && st.Phase != proto.UpdatePhaseDone && st.Phase != proto.UpdatePhaseFailed &&
+			st.Version != "" && st.Version == reg.AgentVersion && st.Version != st.From {
+			done := *st
+			done.Phase = proto.UpdatePhaseDone
+			done.Progress = 100
+			done.Message = "已成功更新并连接到服务器（v" + reg.AgentVersion + "）"
+			done.UpdatedAt = time.Now().UnixMilli()
+			_ = s.store.SetDeviceUpdateState(context.Background(), device.ID, &done)
+			s.broadcastUpdateProgress(latest, &done)
+		}
+		return
+	}
+	pending := latest.PendingUpdateVersion
+	if pending == reg.AgentVersion {
+		_ = s.store.SetPendingUpdateVersion(context.Background(), device.ID, "")
+		fromVer := latest.Version
+		if latest.UpdateState != nil && latest.UpdateState.From != "" {
+			fromVer = latest.UpdateState.From
+		}
+		st := &proto.UpdateProgressPayload{
+			Phase: proto.UpdatePhaseDone, Version: reg.AgentVersion, From: fromVer,
+			Message: "已成功更新并连接到服务器（v" + reg.AgentVersion + "）", Progress: 100,
+			UpdatedAt: time.Now().UnixMilli(),
+		}
+		_ = s.store.SetDeviceUpdateState(context.Background(), device.ID, st)
+		s.broadcastUpdateProgress(latest, st)
+		return
+	}
+	m, err := s.readManifestVersion(latest.OS, latest.Arch, pending)
+	if err != nil || m == nil {
+		s.logger.Warn("queued update version no longer exists; clearing pending", "device_id", device.ID, "version", pending)
+		_ = s.store.SetPendingUpdateVersion(context.Background(), device.ID, "")
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pushUpdateTimeout)
+	err = s.hub.NotifyUpdate(ctx, device.ID, proto.UpdateNotifyPayload{
+		Version: m.Version, SHA256: m.SHA256, Notes: m.Notes, By: "auto-queue (上线补推)",
+	})
+	cancel()
+	if err != nil {
+		s.logger.Warn("auto-push queued update failed; keeping pending", "device_id", device.ID, "err", err)
+		return
+	}
+	st := &proto.UpdateProgressPayload{
+		Phase: proto.UpdatePhasePushed, Version: m.Version, From: latest.Version,
+		Message: "设备上线，已自动补推排队版本 v" + m.Version, Progress: 1, UpdatedAt: time.Now().UnixMilli(),
+	}
+	_ = s.store.SetDeviceUpdateState(context.Background(), device.ID, st)
+	s.broadcastUpdateProgress(latest, st)
+	s.logger.Info("auto-pushed queued update on agent online", "device_id", device.ID, "to", m.Version)
+}
+
+// handlePushDeviceUpdate pushes an optional target version (default: latest) to
+// one device; offline devices are queued and return 200 {queued:true}.
 func (s *Server) handlePushDeviceUpdate(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	d, role, ok := s.loadDeviceWithRole(w, r, chi.URLParam(r, "id"))
@@ -325,109 +665,128 @@ func (s *Server) handlePushDeviceUpdate(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusForbidden, "需要 owner 权限才能向设备推送更新")
 		return
 	}
-	if !s.hub.IsOnline(d.ID) {
-		writeError(w, http.StatusConflict, "设备离线，无法推送；设备上线后会在 45 秒内自动检查更新")
+	var req struct {
+		Version string `json:"version"`
+	}
+	if r.ContentLength != 0 {
+		_ = decodeJSONAllowEmpty(r, &req)
+	}
+	m, err := s.readManifestVersion(d.OS, d.Arch, req.Version)
+	if err != nil || m == nil {
+		writeError(w, http.StatusConflict, "未找到指定的执行端版本（请先发布或检查历史版本归档）")
 		return
 	}
-	m, err := s.readManifest(d.OS, d.Arch)
+	status, err := s.pushOrQueueUpdate(r, user, d, m)
 	if err != nil {
-		writeError(w, http.StatusConflict, fmt.Sprintf("尚未发布 %s/%s 平台的执行端，请先上传发布", d.OS, d.Arch))
-		return
-	}
-	if m.Version == d.Version {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "device_id": d.ID, "from": d.Version, "to": m.Version, "already_current": true})
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), pushUpdateTimeout)
-	defer cancel()
-	if err := s.hub.NotifyUpdate(ctx, d.ID, proto.UpdateNotifyPayload{
-		Version: m.Version,
-		SHA256:  m.SHA256,
-		Notes:   m.Notes,
-		By:      s.displayName(user),
-	}); err != nil {
 		writeError(w, http.StatusBadGateway, "推送失败："+err.Error())
 		return
 	}
-	s.logger.Info("pushed agent update to device", "device_id", d.ID, "from", d.Version, "to", m.Version, "by", user.Username)
-	s.broker.BroadcastUsers("device_update_pushed", map[string]any{
+	resp := map[string]any{
+		"ok":        true,
 		"device_id": d.ID,
-		"device":    d.Name,
 		"from":      d.Version,
 		"to":        m.Version,
-		"by":        user.Username,
+	}
+	if status == "already_current" {
+		resp["already_current"] = true
+	} else if status == "queued" {
+		resp["queued"] = true
+	}
+	s.broker.BroadcastUsers("device_update_pushed", map[string]any{
+		"device_id": d.ID, "device": d.Name, "from": d.Version, "to": m.Version, "by": user.Username,
 	})
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "device_id": d.ID, "from": d.Version, "to": m.Version})
+	writeJSON(w, http.StatusOK, resp)
 }
 
-// handlePushUpdateAll pushes the latest published build to every online device
-// the caller owns, grouped by platform, and reports which devices were reached.
+// handlePushUpdateAll pushes latest (or body version) to devices the caller can
+// manage; optional body {device_ids: [...], version: "x.y.z"} filters/sets target.
+// Offline devices are queued rather than skipped.
 func (s *Server) handlePushUpdateAll(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
+	var req struct {
+		DeviceIDs []string `json:"device_ids"`
+		Version   string   `json:"version"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeJSONAllowEmpty(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+	}
+	filterIDs := map[string]bool{}
+	for _, id := range req.DeviceIDs {
+		filterIDs[id] = true
+	}
+
 	devices, err := s.store.ListDevicesForUser(r.Context(), user)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	manifests := map[string]*proto.UpdateManifest{}
-	var reached, skipped []string
+	var reached, queued, alreadyCurrent []string
 	var target string
 	for _, d := range devices {
-		if !s.hub.IsOnline(d.ID) {
+		if len(filterIDs) > 0 && !filterIDs[d.ID] {
 			continue
 		}
 		role, ok := s.store.GetUserDeviceRole(r.Context(), user, &d)
 		if !ok || !role.CanManage() {
 			continue
 		}
-		key := d.OS + "/" + d.Arch
-		m, okm := manifests[key]
-		if !okm {
-			m, err = s.readManifest(d.OS, d.Arch)
-			if err != nil {
-				manifests[key] = nil
-				continue
-			}
+		osName := d.OS
+		arch := d.Arch
+		if osName == "" {
+			osName = "windows"
+		}
+		if arch == "" {
+			arch = "amd64"
+		}
+		key := osName + "/" + arch
+		m, cached := manifests[key]
+		if !cached {
+			m, _ = s.readManifestVersion(osName, arch, req.Version)
 			manifests[key] = m
 		}
 		if m == nil {
 			continue
 		}
-		if m.Version == d.Version {
-			skipped = append(skipped, d.Name)
+		status, err := s.pushOrQueueUpdate(r, user, &d, m)
+		if err != nil {
 			continue
+		}
+		switch status {
+		case "already_current":
+			alreadyCurrent = append(alreadyCurrent, d.Name)
+		case "queued":
+			queued = append(queued, d.Name)
+		case "pushed":
+			reached = append(reached, d.Name)
 		}
 		target = m.Version
-		ctx, cancel := context.WithTimeout(r.Context(), pushUpdateTimeout)
-		err := s.hub.NotifyUpdate(ctx, d.ID, proto.UpdateNotifyPayload{
-			Version: m.Version,
-			SHA256:  m.SHA256,
-			Notes:   m.Notes,
-			By:      s.displayName(user),
-		})
-		cancel()
-		if err != nil {
-			s.logger.Warn("push update failed", "device_id", d.ID, "err", err)
-			continue
-		}
-		reached = append(reached, d.Name)
-		s.logger.Info("pushed agent update to device", "device_id", d.ID, "from", d.Version, "to", m.Version, "by", user.Username)
 	}
-	if len(reached) == 0 && len(skipped) == 0 {
-		writeError(w, http.StatusConflict, "没有可推送的在线设备：请确认已发布执行端且设备有更新可用")
-		return
-	}
+
 	if reached == nil {
 		reached = []string{}
 	}
-	if skipped == nil {
-		skipped = []string{}
+	if queued == nil {
+		queued = []string{}
+	}
+	if alreadyCurrent == nil {
+		alreadyCurrent = []string{}
+	}
+	if len(reached) == 0 && len(queued) == 0 && len(alreadyCurrent) == 0 {
+		writeError(w, http.StatusConflict, "没有可推送的设备：请确认目标版本已发布且你有设备 owner 权限")
+		return
 	}
 	s.broker.BroadcastUsers("device_update_pushed", map[string]any{
-		"to":     target,
-		"by":     user.Username,
-		"count":  len(reached),
-		"device": "all",
+		"to": target, "by": user.Username, "count": len(reached) + len(queued), "device": "all",
 	})
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "to": target, "reached": reached, "already_current": skipped})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"to":              target,
+		"reached":         reached,
+		"queued":          queued,
+		"already_current": alreadyCurrent,
+	})
 }

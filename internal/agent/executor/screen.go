@@ -2,14 +2,18 @@ package executor
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"runtime"
 
 	"golang.org/x/image/draw"
 
+	"github.com/ethanfly/remote-agent/internal/agent/guard"
 	"github.com/ethanfly/remote-agent/proto"
 )
 
@@ -21,20 +25,56 @@ const (
 	maxCaptureJPEGBytes = 1536 * 1024
 )
 
-var errScreenUnsupported = errors.New("screen.capture is not supported on this platform")
+var (
+	errScreenUnsupported = errors.New("screen.capture is not supported on this platform")
+	errInputUnsupported  = errors.New("input.control is not supported on this platform")
+)
+
+type capturedRegion struct {
+	img          image.Image
+	monitors     int // total active monitors on the device
+	monitorIndex int // 0 = virtual desktop / all monitors, otherwise 1-based selected monitor
+	originX      int // X offset of captured region in virtual-screen coordinates
+	originY      int // Y offset of captured region in virtual-screen coordinates
+}
+
+// capturePlatformScreen (implemented per-OS in screen_windows.go / screen_linux.go /
+// screen_other.go) grabs raw pixels for the requested monitor selection.
+
+// ScreenCaptureHook, when non-nil, replaces OS-level screen grabbing in tests so
+// frame dedup (skip_unchanged) can be verified deterministically regardless of
+// live desktop animation. Production leaves it nil.
+var ScreenCaptureHook func(a proto.ScreenCaptureArgs) (img image.Image, monitors, monitorIndex, originX, originY int, err error)
 
 // Capabilities lists the tools this daemon can actually execute on the current
 // platform; it is advertised in the register frame so the server never
-// dispatches screen.capture to a Linux daemon.
+// dispatches screen.capture or input.control to an unsupported daemon.
 func (e *Executor) Capabilities() []string {
 	return proto.ToolsForPlatform(runtime.GOOS)
 }
 
 func (e *Executor) screenCapture(a proto.ScreenCaptureArgs) (*proto.ScreenCaptureResult, error) {
-	img, monitors, err := captureScreen(a.AllMonitors)
-	if err != nil {
-		return nil, err
+	if !guard.CanScreenCapture(e.guard.Policy()) {
+		return nil, &ToolError{Code: "denied", Message: "screen capture is disabled by this device's policy (block_screen_capture)"}
 	}
+	if a.MonitorIndex < -1 {
+		return nil, &ToolError{Code: "invalid_args", Message: "invalid monitor_index (use 0 for primary, 1..N for a specific monitor, -1 for all monitors)"}
+	}
+	var region *capturedRegion
+	if ScreenCaptureHook != nil {
+		im, mons, mi, ox, oy, herr := ScreenCaptureHook(a)
+		if herr != nil {
+			return nil, herr
+		}
+		region = &capturedRegion{img: im, monitors: mons, monitorIndex: mi, originX: ox, originY: oy}
+	} else {
+		var err error
+		region, err = capturePlatformScreen(a)
+		if err != nil {
+			return nil, err
+		}
+	}
+	img := region.img
 
 	maxWidth := a.MaxWidth
 	if maxWidth <= 0 {
@@ -87,14 +127,36 @@ func (e *Executor) screenCapture(a proto.ScreenCaptureArgs) (*proto.ScreenCaptur
 	}
 
 	ob := out.Bounds()
-	return &proto.ScreenCaptureResult{
-		Width:      origW,
-		Height:     origH,
-		OutWidth:   ob.Dx(),
-		OutHeight:  ob.Dy(),
-		Monitors:   monitors,
-		MIME:       "image/jpeg",
-		Bytes:      buf.Len(),
-		DataBase64: base64.StdEncoding.EncodeToString(buf.Bytes()),
-	}, nil
+	raw := buf.Bytes()
+	sum := sha256.Sum256(raw)
+	shaHex := hex.EncodeToString(sum[:])
+
+	res := &proto.ScreenCaptureResult{
+		Width:        origW,
+		Height:       origH,
+		OutWidth:     ob.Dx(),
+		OutHeight:    ob.Dy(),
+		Monitors:     region.monitors,
+		MonitorIndex: region.monitorIndex,
+		OriginX:      region.originX,
+		OriginY:      region.originY,
+		SHA256:       shaHex,
+		MIME:         "image/jpeg",
+		Bytes:        len(raw),
+	}
+
+	e.screenMu.Lock()
+	cacheKey := fmt.Sprintf("%d|%v|%d|%d", res.MonitorIndex, a.AllMonitors, maxWidth, a.Quality)
+	unchanged := a.SkipUnchanged && e.lastScreenKey == cacheKey && e.lastScreenSHA == shaHex
+	e.lastScreenKey = cacheKey
+	e.lastScreenSHA = shaHex
+	e.screenMu.Unlock()
+
+	if unchanged {
+		res.Unchanged = true
+		res.Bytes = 0
+		return res, nil
+	}
+	res.DataBase64 = base64.StdEncoding.EncodeToString(raw)
+	return res, nil
 }

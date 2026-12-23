@@ -348,7 +348,7 @@ func IsSensitivePath(p string) bool {
 // Both server policy and local daemon guard share this logic.
 func ClassifyRisk(tool string, args json.RawMessage) (proto.RiskLevel, string) {
 	switch tool {
-	case proto.ToolFSRead, proto.ToolFSList, proto.ToolSearchGlob, proto.ToolSearchGrep:
+	case proto.ToolFSRead, proto.ToolFSList, proto.ToolSearchGlob, proto.ToolSearchGrep, proto.ToolFSReadBase64:
 		var p struct {
 			Path string `json:"path"`
 		}
@@ -358,15 +358,27 @@ func ClassifyRisk(tool string, args json.RawMessage) (proto.RiskLevel, string) {
 		}
 		return proto.RiskLow, "read-only workspace operation"
 
-	case proto.ToolFSWrite, proto.ToolFSEdit, proto.ToolFSWriteBase64:
+	case proto.ToolFSWrite, proto.ToolFSEdit, proto.ToolFSWriteBase64, proto.ToolFSMkdir, proto.ToolFSRename:
 		var p struct {
-			Path string `json:"path"`
+			Path    string `json:"path"`
+			NewPath string `json:"new_path"`
 		}
 		_ = json.Unmarshal(args, &p)
-		if IsSensitivePath(p.Path) {
+		if IsSensitivePath(p.Path) || (p.NewPath != "" && IsSensitivePath(p.NewPath)) {
 			return proto.RiskHigh, "modifies potentially sensitive file/directory"
 		}
 		return proto.RiskMedium, "modifies file in workspace"
+
+	case proto.ToolFSRemove:
+		var p proto.FSRemoveArgs
+		_ = json.Unmarshal(args, &p)
+		if p.Recursive {
+			return proto.RiskCritical, "recursively deletes a directory and its contents"
+		}
+		return proto.RiskHigh, "permanently deletes a file or empty directory"
+
+	case proto.ToolInputControl:
+		return proto.RiskHigh, "controls mouse and keyboard input on the remote desktop"
 
 	case proto.ToolShellExec:
 		var p proto.ShellExecArgs
@@ -395,6 +407,10 @@ func ClassifyRisk(tool string, args json.RawMessage) (proto.RiskLevel, string) {
 // NeedsApproval determines whether a tool call requires human approval based on
 // risk level and device policy.
 func NeedsApproval(tool string, risk proto.RiskLevel, policy proto.DevicePolicy) (needsApproval bool, requireLocal bool) {
+	// Privacy override: explicit per-screen-approval requirement beats full_control.
+	if tool == proto.ToolScreenCapture && policy.ScreenCaptureApproval {
+		return true, policy.RequireLocalHighRisk
+	}
 	if policy.FullControl {
 		return false, false
 	}
@@ -405,16 +421,22 @@ func NeedsApproval(tool string, risk proto.RiskLevel, policy proto.DevicePolicy)
 		return true, policy.RequireLocalHighRisk
 	}
 	switch tool {
-	case proto.ToolFSRead, proto.ToolFSList, proto.ToolSearchGlob, proto.ToolSearchGrep:
+	case proto.ToolFSRead, proto.ToolFSList, proto.ToolSearchGlob, proto.ToolSearchGrep, proto.ToolFSReadBase64:
 		return !policy.AutoApproveRead, false
-	case proto.ToolFSWrite, proto.ToolFSEdit, proto.ToolFSWriteBase64:
+	case proto.ToolFSWrite, proto.ToolFSEdit, proto.ToolFSWriteBase64, proto.ToolFSMkdir, proto.ToolFSRename:
 		return !policy.AutoApproveWrite, false
 	case proto.ToolShellExec:
 		return !policy.AutoApproveShell, false
 	case proto.ToolScreenCapture:
-		// Privacy-sensitive but read-only: governed by the read-only auto-approve switch.
+		// Privacy-sensitive but read-only: governed by the read-only auto-approve switch
+		// unless ScreenCaptureApproval above overrides it.
 		return !policy.AutoApproveRead, false
 	default:
 		return true, policy.RequireLocalHighRisk
 	}
+}
+
+// CanScreenCapture reports whether the policy hard-allows screen capture at all.
+func CanScreenCapture(policy proto.DevicePolicy) bool {
+	return !policy.BlockScreenCapture
 }

@@ -14,6 +14,7 @@ import {
   IconExternal,
   IconEye,
   IconFile,
+  IconFolder,
   IconGrid,
   IconImage,
   IconKey,
@@ -21,6 +22,7 @@ import {
   IconLogout,
   IconMenu,
   IconMonitor,
+  IconMouse,
   IconMoon,
   IconPaperclip,
   IconPlug,
@@ -47,6 +49,11 @@ import {
 } from './Attachments'
 import { Markdown } from './Markdown'
 import { ModelsView } from './ModelsView'
+import { FilesView } from './FilesView'
+import { BatchExecModal, ReleaseHistoryModal } from './DeviceOps'
+import { ScreenControlModal } from './ScreenControlModal'
+import { AlertsSettings } from './AlertsSettings'
+import { saveBlobDownload } from './toolRunner'
 import type {
   AgentRelease,
   AgentReleases,
@@ -57,6 +64,7 @@ import type {
   DeviceGrant,
   DevicePolicy,
   DeviceRole,
+  InputGrant,
   Message,
   Meta,
   ModelProfile,
@@ -66,7 +74,7 @@ import type {
   User,
 } from './types'
 
-type Tab = 'console' | 'devices' | 'models' | 'agent' | 'approvals' | 'audit' | 'settings'
+type Tab = 'console' | 'files' | 'devices' | 'models' | 'agent' | 'approvals' | 'audit' | 'settings'
 type Theme = 'dark' | 'light'
 
 const formatTime = (ms: number) => (ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '—')
@@ -288,6 +296,7 @@ export default function App() {
   const [approvals, setApprovals] = useState<Approval[]>([])
   const [audit, setAudit] = useState<ToolCallRecord[]>([])
   const [toast, setToast] = useState<{ kind: 'ok' | 'err' | 'info'; text: string } | null>(null)
+  const [inputGrants, setInputGrants] = useState<Record<string, InputGrant | null>>({})
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
@@ -429,8 +438,66 @@ export default function App() {
     })
     es.addEventListener('approval_created', () => refreshApprovals().catch(() => {}))
     es.addEventListener('approval_resolved', () => refreshApprovals().catch(() => {}))
-    return () => es.close()
-  }, [user, refreshDevices, refreshModels, refreshApprovals])
+    let refreshTimer = 0
+    es.addEventListener('device_update_progress', (e) => {
+      const d = JSON.parse((e as MessageEvent).data) as {
+        device_id: string
+        phase: string
+        version?: string
+        message?: string
+        progress?: number
+        updated_at?: number
+      }
+      if (!d.device_id) return
+      setDevices((prev) =>
+        prev.map((item) =>
+          item.id === d.device_id
+            ? {
+                ...item,
+                update_state: {
+                  phase: d.phase,
+                  version: d.version,
+                  message: d.message,
+                  progress: d.progress,
+                  updated_at: d.updated_at || Date.now(),
+                },
+                pending_update_version:
+                  d.phase === 'done' || d.phase === 'failed' ? '' : d.version || item.pending_update_version,
+              }
+            : item
+        )
+      )
+      if (d.phase === 'done') {
+        window.clearTimeout(refreshTimer)
+        refreshTimer = window.setTimeout(() => refreshDevices().catch(() => {}), 1500)
+      }
+    })
+    es.addEventListener('device_input_control', (e) => {
+      const d = JSON.parse((e as MessageEvent).data) as { device_id: string; active?: boolean; grant?: InputGrant | null }
+      if (!d.device_id) return
+      setInputGrants((prev) => ({
+        ...prev,
+        [d.device_id]: d.active && d.grant ? d.grant : null,
+      }))
+    })
+    es.addEventListener('agent_release_published', () => {
+      window.dispatchEvent(new CustomEvent('ra:release-published'))
+    })
+    es.addEventListener('alert_event', (e) => {
+      try {
+        const ev = JSON.parse((e as MessageEvent).data) as { title?: string; device_name?: string; severity?: string }
+        if (ev && ev.title) {
+          flash(`告警：${ev.title}${ev.device_name ? '（' + ev.device_name + '）' : ''}`, ev.severity === 'critical' ? 'err' : 'info')
+        }
+      } catch {
+        // ignore
+      }
+    })
+    return () => {
+      window.clearTimeout(refreshTimer)
+      es.close()
+    }
+  }, [user, refreshDevices, refreshModels, refreshApprovals, flash])
 
   useEffect(() => {
     if (!user || !activeDeviceId) {
@@ -551,6 +618,7 @@ export default function App() {
   const sideItems: Array<{ key: Tab; label: string; icon: React.ReactNode; badge?: number }> = [
     { key: 'console', label: 'AI 对话', icon: <IconChat size={17} /> },
     { key: 'devices', label: '设备管理', icon: <IconMonitor size={17} /> },
+    { key: 'files', label: '文件管理', icon: <IconFolder size={17} /> },
     { key: 'models', label: '模型中心', icon: <IconCpu size={17} /> },
     { key: 'agent', label: 'Agent 扩展', icon: <IconPlug size={17} /> },
     { key: 'approvals', label: '审批中心', icon: <IconShield size={17} />, badge: pendingApprovals.length },
@@ -566,7 +634,7 @@ export default function App() {
     { key: 'more', label: '更多', icon: <IconGrid size={20} /> },
   ]
 
-  const isMoreTab = tab === 'models' || tab === 'agent' || tab === 'settings'
+  const isMoreTab = tab === 'models' || tab === 'agent' || tab === 'settings' || tab === 'files'
 
   const renderSidebarContent = () => (
     <>
@@ -729,7 +797,11 @@ export default function App() {
                 flash={flash}
                 userRole={user.role}
                 serverVersion={meta?.version || ''}
+                inputGrants={inputGrants}
               />
+            )}
+            {tab === 'files' && (
+              <FilesView devices={devices} initialDeviceId={activeDeviceId} flash={flash} />
             )}
             {tab === 'models' && (
               <ModelsView
@@ -780,6 +852,7 @@ export default function App() {
                   onLogout={async () => { await api.logout(); setUser(null) }}
                   flash={flash}
                 />
+                {user.role === 'admin' && <AlertsSettings flash={flash} />}
               </div>
             )}
           </main>
@@ -823,6 +896,9 @@ export default function App() {
                 <div className="muted">@{user.username} · v{meta?.version}</div>
               </div>
             </div>
+            <button className={`sheet-item ${tab === 'files' ? 'active' : ''}`} onClick={() => navigate('files')}>
+              <IconFolder size={18} /> 文件管理
+            </button>
             <button className={`sheet-item ${tab === 'models' ? 'active' : ''}`} onClick={() => navigate('models')}>
               <IconCpu size={18} /> 模型中心
             </button>
@@ -2003,6 +2079,7 @@ function DevicesView({
   flash,
   userRole,
   serverVersion,
+  inputGrants,
 }: {
   devices: Device[]
   refreshDevices: () => Promise<void>
@@ -2010,6 +2087,7 @@ function DevicesView({
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
   userRole: string
   serverVersion: string
+  inputGrants?: Record<string, InputGrant | null>
 }) {
   const [showPair, setShowPair] = useState(false)
   const [pairName, setPairName] = useState('我的 Windows 电脑')
@@ -2021,9 +2099,17 @@ function DevicesView({
   const [preview, setPreview] = useState<Device | null>(null)
   const [releases, setReleases] = useState<AgentReleases | null>(null)
   const [showPublish, setShowPublish] = useState(false)
+  const [showBatch, setShowBatch] = useState(false)
+  const [showReleasesModal, setShowReleasesModal] = useState(false)
+  const [releaseTargetIds, setReleaseTargetIds] = useState<string[]>([])
   const [pushing, setPushing] = useState<string>('')
   const [pushingAll, setPushingAll] = useState(false)
   const [generatingKey, setGeneratingKey] = useState(false)
+
+  const [search, setSearch] = useState('')
+  const [groupFilter, setGroupFilter] = useState('')
+  const [checkedIds, setCheckedIds] = useState<string[]>([])
+  const [tracking, setTracking] = useState<Record<string, string>>({})
 
   const isAdmin = userRole === 'admin'
 
@@ -2031,7 +2117,7 @@ function DevicesView({
     try {
       setReleases(await api.listReleases())
     } catch {
-      // non-fatal: version strip just stays empty
+      // non-fatal
     }
   }, [])
 
@@ -2039,7 +2125,14 @@ function DevicesView({
     loadReleases()
   }, [loadReleases, devices.length])
 
+  useEffect(() => {
+    const handler = () => { loadReleases().catch(() => {}) }
+    window.addEventListener('ra:release-published', handler)
+    return () => window.removeEventListener('ra:release-published', handler)
+  }, [loadReleases])
+
   const releaseFor = (osName: string, arch: string) =>
+    releases?.releases.find((r) => r.os === osName && r.arch === arch && r.available && r.current) ||
     releases?.releases.find((r) => r.os === osName && r.arch === arch && r.available)
 
   const latestWin = releaseFor('windows', 'amd64')
@@ -2047,7 +2140,24 @@ function DevicesView({
     const rel = releaseFor(d.os || 'windows', d.arch || 'amd64')
     return rel && rel.version !== d.version
   })
-  const outdatedOnline = outdated.filter((d) => d.status === 'online' && d.my_role === 'owner')
+
+  const allGroups = useMemo(() => {
+    const set = new Set<string>()
+    for (const d of devices) if (d.group_name) set.add(d.group_name)
+    return Array.from(set).sort()
+  }, [devices])
+
+  const filteredDevices = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return devices.filter((d) => {
+      if (groupFilter === '__ungrouped__' && d.group_name) return false
+      if (groupFilter && groupFilter !== '__ungrouped__' && d.group_name !== groupFilter) return false
+      if (!q) return true
+      const hay = [d.name, d.hostname, d.group_name || '', (d.tags || []).join(' '), d.os + '/' + d.arch, d.version].join(' ').toLowerCase()
+      return hay.includes(q)
+    })
+  }, [devices, search, groupFilter])
+
   const canCapture = (d: Device) =>
     d.status === 'online' && !d.paused && Boolean(d.capabilities?.includes('screen.capture'))
 
@@ -2081,37 +2191,54 @@ function DevicesView({
     }
   }
 
-  // Poll the device until it re-registers with the target version (daemon
-  // self-updates, relaunches, reconnects — typically 10-40s).
-  const waitForVersion = async (d: Device, target: string) => {
-    const deadline = Date.now() + 90_000
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 3000))
-      try {
-        const now = await api.getDevice(d.id)
-        if (now.version === target) {
-          flash(`${d.name} 已更新到 v${target}`, 'ok')
-          await refreshDevices()
-          return
-        }
-      } catch {
-        // device may be mid-restart
-      }
-    }
-    flash(`${d.name} 尚未回报 v${target}，稍后刷新列表查看`, 'info')
-    await refreshDevices()
-  }
-
-  const pushUpdate = async (d: Device) => {
-    setPushing(d.id)
-    try {
-      const res = await api.pushDeviceUpdate(d.id)
-      if (res.already_current) {
-        flash(`${d.name} 已是最新版本 v${res.to}`, 'info')
+  const trackUpdate = (id: string, name: string, target: string) => {
+    setTracking((prev) => ({ ...prev, [id]: target }))
+    const deadline = Date.now() + 100_000
+    const timer = window.setInterval(async () => {
+      if (Date.now() > deadline) {
+        window.clearInterval(timer)
+        setTracking((prev) => {
+          const next = { ...prev }
+          delete next[id]
+          return next
+        })
+        flash(`${name} 仍在更新中，可稍后在卡片进度或列表中查看`, 'info')
+        await refreshDevices().catch(() => {})
         return
       }
-      flash(`已向 ${d.name} 下发 v${res.to}，执行端将自动更新并重连…`, 'info')
-      await waitForVersion(d, String(res.to))
+      try {
+        const now = await api.getDevice(id)
+        if (now.version === target) {
+          window.clearInterval(timer)
+          setTracking((prev) => {
+            const next = { ...prev }
+            delete next[id]
+            return next
+          })
+          flash(`${name} 已成功更新到 v${target}`, 'ok')
+          await refreshDevices()
+        }
+      } catch {
+        // mid-restart connection errors are expected
+      }
+    }, 3500)
+  }
+
+  const pushUpdate = async (d: Device, version?: string) => {
+    setPushing(d.id)
+    try {
+      const res = await api.pushDeviceUpdate(d.id, version)
+      const target = String(res.to || version || '')
+      if (res.already_current) {
+        flash(`${d.name} 已经是目标版本 v${target}`, 'info')
+        await refreshDevices()
+      } else if (res.queued) {
+        flash(`${d.name} 当前离线，已加入上线自动更新队列（目标 v${target}）`, 'info')
+        await refreshDevices()
+      } else {
+        flash(`已向 ${d.name} 下发 v${target}，执行端将下载、校验签名并自动重启…`, 'info')
+        trackUpdate(d.id, d.name, target)
+      }
     } catch (err) {
       flash((err as Error).message, 'err')
     } finally {
@@ -2120,17 +2247,21 @@ function DevicesView({
   }
 
   const pushAll = async () => {
-    if (!latestWin) return
     setPushingAll(true)
     try {
-      const res = await api.pushUpdateAll()
+      const ids = outdated.filter((d) => d.my_role === 'owner').map((d) => d.id)
+      const res = await api.pushUpdateAll(ids.length ? { device_ids: ids } : {})
       const reached = res.reached || []
-      if (reached.length) {
-        flash(`已向 ${reached.length} 台在线设备下发 v${res.to}（${reached.join('、')}）`, 'info')
-        await new Promise((r) => setTimeout(r, 8000))
+      const queued = Array.isArray(res.queued) ? res.queued : []
+      const already = Array.isArray(res.already_current) ? res.already_current : []
+      if (reached.length || queued.length) {
+        flash(`更新已下发：在线下发 ${reached.length} 台，离线排队 ${queued.length} 台${already.length ? `，已是最新 ${already.length} 台` : ''}`, 'info')
+        for (const d of devices) {
+          if (reached.includes(d.name) && res.to) trackUpdate(d.id, d.name, String(res.to))
+        }
         await refreshDevices()
       } else {
-        flash('没有需要更新的在线设备', 'info')
+        flash('没有需要推送的可管理设备（请确认你有设备 owner 权限）', 'info')
       }
     } catch (err) {
       flash((err as Error).message, 'err')
@@ -2152,19 +2283,72 @@ function DevicesView({
     }
   }
 
+  const toggleCheck = (id: string) => {
+    setCheckedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  }
+
+  const operableFilteredIds = filteredDevices.filter((d) => d.my_role !== 'viewer').map((d) => d.id)
+  const allChecked = operableFilteredIds.length > 0 && operableFilteredIds.every((id) => checkedIds.includes(id))
+
+  const exportDevicesCsv = () => {
+    const list = checkedIds.length ? devices.filter((d) => checkedIds.includes(d.id)) : filteredDevices
+    if (!list.length) {
+      flash('当前没有可导出的设备', 'info')
+      return
+    }
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const header = ['名称', '主机名', '分组', '标签', '系统', '架构', '客户端版本', '状态', '急停中', '我的角色', '完全控制', '禁止截屏', '允许远程键鼠', '允许工作目录', '最后心跳']
+    const lines = [header.map(esc).join(',')]
+    for (const d of list) {
+      lines.push(
+        [
+          d.name, d.hostname, d.group_name || '', (d.tags || []).join(' '), d.os, d.arch, d.version,
+          d.status, d.paused ? '是' : '否', d.my_role || '', d.policy?.full_control ? '是' : '否',
+          d.policy?.block_screen_capture ? '是' : '否', d.policy?.allow_remote_input ? '是' : '否',
+          formatRoots(d.allowed_roots),
+          d.last_seen_at ? new Date(d.last_seen_at).toLocaleString('zh-CN', { hour12: false }) : '',
+        ].map(esc).join(',')
+      )
+    }
+    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19)
+    saveBlobDownload(new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }), `devices-${stamp}.csv`)
+    flash('设备列表 CSV 已导出')
+  }
+
+  const phaseLabel: Record<string, string> = {
+    queued: '排队等待上线',
+    pushed: '已下发指令',
+    downloading: '下载更新包',
+    verifying: '校验签名与替换',
+    restarting: '重启切换中',
+    done: '更新完成',
+    failed: '更新失败',
+  }
+
   return (
     <div className="page-container">
       <div className="page-head">
         <div>
           <h2 className="page-title"><IconMonitor size={21} /> 设备管理</h2>
-          <div className="page-desc">管理已配对的 Windows 执行端、目录权限、完全控制与多人共享</div>
+          <div className="page-desc">管理已配对的执行端、分组标签、批量命令、版本更新与回滚、远程屏幕和多人共享</div>
         </div>
-        <button
-          className="btn btn-primary"
-          onClick={() => { setPairRes(null); setAllowAll(true); setShowPair(true) }}
-        >
-          <IconPlus size={15} /> 添加设备
-        </button>
+        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+          <button className="btn" onClick={() => setShowBatch(true)}>
+            <IconTerminal size={14} /> 批量命令
+          </button>
+          <button
+            className="btn"
+            onClick={() => { setReleaseTargetIds(checkedIds); setShowReleasesModal(true) }}
+          >
+            <IconList size={14} /> 版本历史与回滚
+          </button>
+          <button
+            className="btn btn-primary"
+            onClick={() => { setPairRes(null); setAllowAll(true); setShowPair(true) }}
+          >
+            <IconPlus size={15} /> 添加设备
+          </button>
+        </div>
       </div>
 
       <div className="stat-grid stat-grid-4">
@@ -2193,7 +2377,7 @@ function DevicesView({
           <span className="muted">
             {latestWin
               ? `发布于 ${formatTime(Date.parse(latestWin.published_at || '') || 0)} · ${formatBytes(latestWin.size || 0)} · 服务端 v${serverVersion}`
-              : '尚未发布执行端；上传后可一键推送到在线设备，新配对安装包也会使用该版本'}
+              : '尚未发布执行端；上传后可推送到在线或离线排队设备'}
           </span>
           {outdated.length > 0 && <span className="pill pill-high">{outdated.length} 台待更新</span>}
         </div>
@@ -2209,33 +2393,101 @@ function DevicesView({
               <IconArrowUp size={14} /> 上传新版
             </button>
           )}
-          {outdatedOnline.length > 0 && (
-            <button className="btn btn-sm btn-primary" onClick={pushAll} disabled={pushingAll}>
-              <IconUpload size={14} /> {pushingAll ? '下发中…' : `推送到 ${outdatedOnline.length} 台在线设备`}
+          {outdated.some((d) => d.my_role === 'owner') && (
+            <button className="btn btn-sm btn-primary" onClick={() => void pushAll()} disabled={pushingAll} title="向所有可管理的待更新设备推送最新版本；离线设备自动排队，上线后补推">
+              <IconUpload size={14} /> {pushingAll ? '下发中…' : `推送更新到 ${outdated.filter((d) => d.my_role === 'owner').length} 台待更新设备`}
             </button>
           )}
         </div>
       </section>
 
+      <section className="batch-toolbar">
+        <div className="row" style={{ gap: 10, flexWrap: 'wrap', flex: 1 }}>
+          <label className="toggle-inline" title="勾选/取消当前筛选结果中的可操作设备">
+            <input
+              type="checkbox"
+              checked={allChecked}
+              onChange={() => {
+                if (allChecked) setCheckedIds((prev) => prev.filter((id) => !operableFilteredIds.includes(id)))
+                else setCheckedIds((prev) => Array.from(new Set([...prev, ...operableFilteredIds])))
+              }}
+            />
+            <span style={{ fontSize: 12 }}>全选</span>
+          </label>
+          <div className="search-box-inline" style={{ minWidth: 220, flex: 1, maxWidth: 360 }}>
+            <IconSearch size={13} />
+            <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="搜索名称、主机名、分组、标签…" />
+          </div>
+          <select className="select" style={{ width: 'auto', minWidth: 130, padding: '5px 10px', fontSize: 12.5 }} value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)}>
+            <option value="">全部分组</option>
+            <option value="__ungrouped__">未分组</option>
+            {allGroups.map((g) => (
+              <option key={g} value={g}>{g}</option>
+            ))}
+          </select>
+          {(search || groupFilter) && (
+            <button className="btn btn-sm btn-ghost" onClick={() => { setSearch(''); setGroupFilter('') }}>清除筛选</button>
+          )}
+        </div>
+        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+          {checkedIds.length > 0 && (
+            <span className="pill pill-accent mono">已选 {checkedIds.length}</span>
+          )}
+          <button className="btn btn-sm" onClick={() => setShowBatch(true)}>
+            <IconTerminal size={13} /> 批量命令
+          </button>
+          <button
+            className="btn btn-sm"
+            onClick={() => { setReleaseTargetIds(checkedIds); setShowReleasesModal(true) }}
+          >
+            <IconUpload size={13} /> 推送指定版本
+          </button>
+          <button className="btn btn-sm" onClick={exportDevicesCsv}>
+            <IconDownload size={13} /> 导出 CSV
+          </button>
+        </div>
+      </section>
+
+      {search || groupFilter ? (
+        <div className="muted" style={{ marginBottom: 10, fontSize: 12 }}>筛选结果：{filteredDevices.length} / {devices.length} 台设备</div>
+      ) : null}
+
       <div className="grid-2">
-        {devices.map((d) => {
+        {filteredDevices.map((d) => {
           const rel = releaseFor(d.os || 'windows', d.arch || 'amd64')
           const needsUpdate = Boolean(rel && rel.version !== d.version)
           const captureOk = canCapture(d)
+          const grant = inputGrants?.[d.id]
+          const grantLive = Boolean(grant && grant.expires_at > Date.now())
+          const st = d.update_state
+          const showUpdateTrack =
+            Boolean(tracking[d.id]) ||
+            Boolean(d.pending_update_version) ||
+            Boolean(st && st.phase !== 'done' && st.updated_at && Date.now() - st.updated_at < 30 * 60 * 1000) ||
+            Boolean(st && st.phase === 'done' && st.updated_at && Date.now() - st.updated_at < 60_000)
           return (
             <div key={d.id} className="card device-card">
               <div className="row-between" style={{ marginBottom: 12 }}>
-                <div className="row" style={{ flexWrap: 'nowrap', gap: 12 }}>
+                <div className="row" style={{ flexWrap: 'nowrap', gap: 10 }}>
+                  {d.my_role !== 'viewer' ? (
+                    <input
+                      type="checkbox"
+                      checked={checkedIds.includes(d.id)}
+                      onChange={() => toggleCheck(d.id)}
+                      title="加入批量操作"
+                      style={{ width: 15, height: 15, accentColor: 'var(--ink)', flexShrink: 0 }}
+                    />
+                  ) : null}
                   <div className="device-card-head-icon"><IconMonitor size={20} /></div>
                   <div>
-                    <div className="row" style={{ gap: 8 }}>
+                    <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                       <strong style={{ fontSize: 15.5 }}>{d.name}</strong>
                       {d.my_role && <span className="pill" style={{ fontSize: 10, padding: '1px 7px' }}>{d.my_role}</span>}
-                      {needsUpdate && d.status === 'online' && (
+                      {needsUpdate && (
                         <button
                           type="button"
                           className="pill pill-high ver-pill"
-                          title={`点击推送 v${rel?.version}`}
+                          title={`点击推送到最新 v${rel?.version}（离线自动排队），或在「策略与共享」外选择其他历史版本`}
                           onClick={() => pushUpdate(d)}
                         >
                           v{d.version} → v{rel?.version}
@@ -2251,13 +2503,21 @@ function DevicesView({
                 </span>
               </div>
 
+              {(d.group_name || (d.tags && d.tags.length > 0) || grantLive) && (
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+                  {d.group_name && <span className="pill pill-accent">{d.group_name}</span>}
+                  {(d.tags || []).map((t) => <span key={t} className="pill">{t}</span>)}
+                  {grantLive && grant && <span className="pill pill-high" title={`授权给 ${grant.by} 的远程键鼠控制正在进行`}>键鼠控制中：{grant.by}</span>}
+                </div>
+              )}
+
               <div className="device-meta-grid">
                 <div className="device-meta-item">
                   <span className="device-meta-k">Version / Shell</span>
                   <span className="device-meta-v">
                     v{d.version || '—'} · {d.shell || 'powershell'}
-                    {needsUpdate && d.status !== 'online' && (
-                      <span className="ver-next"> → v{rel?.version}（上线后自动更新）</span>
+                    {needsUpdate && d.status !== 'online' && !d.pending_update_version && (
+                      <span className="ver-next"> → v{rel?.version}（上线后自动检查）</span>
                     )}
                   </span>
                 </div>
@@ -2270,6 +2530,22 @@ function DevicesView({
                   <span className="device-meta-v wrap">{formatRoots(d.allowed_roots)}</span>
                 </div>
               </div>
+
+              {showUpdateTrack && st && (
+                <div className={`upd-track-box ${st.phase === 'failed' ? 'failed' : ''}`}>
+                  <div className="row-between" style={{ marginBottom: 5, fontSize: 11.5 }}>
+                    <span className="mono" style={{ fontWeight: 600 }}>
+                      {phaseLabel[st.phase] || st.phase}{st.version ? ` → v${st.version}` : ''}
+                    </span>
+                    {st.updated_at && <span className="mono muted">{new Date(st.updated_at).toLocaleTimeString('zh-CN', { hour12: false })}</span>}
+                  </div>
+                  {st.message && <div className="muted" style={{ fontSize: 11.5, marginBottom: 5, wordBreak: 'break-all' }}>{st.message}</div>}
+                  {st.phase !== 'failed' && st.phase !== 'done' && (
+                    <div className="progress" style={{ height: 4 }}><i style={{ width: `${Math.min(100, Math.max(4, (st.progress || (st.phase === 'pushed' ? 0.1 : 0)) * 100))}%` }} /></div>
+                  )}
+                </div>
+              )}
+
               {d.policy?.full_control && (
                 <div style={{ marginTop: 10 }}>
                   <span className="pill pill-critical">完全控制已开启 · 危险操作免授权</span>
@@ -2292,8 +2568,8 @@ function DevicesView({
                           : d.paused
                             ? '设备已急停'
                             : !captureOk
-                              ? `执行端 v${d.version || '—'} 不支持屏幕预览，请先更新到 v${rel?.version || '1.3.2'}`
-                              : '截取设备当前屏幕'
+                              ? `执行端 v${d.version || '—'} 不支持屏幕预览，请先更新到最新版本`
+                              : '屏幕预览与远程键鼠控制'
                       }
                     >
                       <IconEye size={13} /> 屏幕预览
@@ -2306,17 +2582,25 @@ function DevicesView({
                 <div className="row" style={{ gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                   {d.my_role === 'owner' && (
                     <>
-                      {needsUpdate && (
+                      {(needsUpdate || d.pending_update_version) && (
                         <button
                           type="button"
                           className="btn btn-sm btn-accent"
-                          disabled={pushing === d.id || d.status !== 'online'}
-                          title={d.status !== 'online' ? '设备离线；上线后 45 秒内会自动检查更新' : `推送 v${rel?.version} 到设备`}
+                          disabled={pushing === d.id}
+                          title={d.status !== 'online' ? '设备当前离线：点击后自动加入上线更新队列' : `推送 v${rel?.version} 到设备`}
                           onClick={() => pushUpdate(d)}
                         >
-                          <IconUpload size={13} /> {pushing === d.id ? '下发中…' : '推送更新'}
+                          <IconUpload size={13} /> {pushing === d.id ? '下发中…' : d.status !== 'online' ? '排队更新' : '推送更新'}
                         </button>
                       )}
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        title="选择指定历史版本推送（回滚）"
+                        onClick={() => { setReleaseTargetIds([d.id]); setShowReleasesModal(true) }}
+                      >
+                        选版本
+                      </button>
                       <button
                         type="button"
                         className={`btn btn-sm ${d.policy?.full_control ? 'btn-danger' : 'btn-ghost'}`}
@@ -2347,6 +2631,11 @@ function DevicesView({
           )
         })}
       </div>
+      {!filteredDevices.length && (
+        <div className="card muted" style={{ textAlign: 'center', padding: '32px 20px', marginTop: 12 }}>
+          {devices.length ? '没有符合搜索或分组筛选条件的设备' : '尚未添加任何设备，点击右上角「添加设备」生成一键安装包或配对码'}
+        </div>
+      )}
 
       {showPair && (
         <div className="modal-mask" onClick={() => setShowPair(false)}>
@@ -2423,6 +2712,7 @@ function DevicesView({
       {editing && (
         <DeviceSettingsModal
           device={editing}
+          groups={allGroups}
           onClose={() => setEditing(null)}
           onSaved={async () => { setEditing(null); await refreshDevices(); flash('设备配置已下发') }}
           flash={flash}
@@ -2430,8 +2720,9 @@ function DevicesView({
       )}
 
       {preview && (
-        <ScreenPreviewModal
+        <ScreenControlModal
           device={preview}
+          liveGrant={inputGrants?.[preview.id]}
           onClose={() => setPreview(null)}
         />
       )}
@@ -2443,126 +2734,35 @@ function DevicesView({
           onClose={() => setShowPublish(false)}
           onPublished={async (rel) => {
             setShowPublish(false)
-            flash(`已发布执行端 v${rel.version}（${rel.os}/${rel.arch}）`, 'ok')
+            flash(`已发布执行端 v${rel.version}（${rel.os}/${rel.arch}）并归档到版本历史`, 'ok')
             await loadReleases()
+            await refreshDevices()
           }}
           flash={flash}
         />
       )}
-    </div>
-  )
-}
 
-function ScreenPreviewModal({ device, onClose }: { device: Device; onClose: () => void }) {
-  const [preview, setPreview] = useState<ScreenPreview | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [imageLoading, setImageLoading] = useState(false)
-  const [error, setError] = useState('')
-  const [auto, setAuto] = useState(false)
-  const [allMonitors, setAllMonitors] = useState(false)
-  const inFlight = useRef(false)
+      {showBatch && (
+        <BatchExecModal
+          devices={devices}
+          initialDeviceIds={checkedIds}
+          onClose={() => setShowBatch(false)}
+          flash={flash}
+        />
+      )}
 
-  const capture = useCallback(async () => {
-    if (inFlight.current) return
-    inFlight.current = true
-    setLoading(true)
-    setError('')
-    try {
-      const res = await api.captureScreen(device.id, { all_monitors: allMonitors, max_width: 1920 })
-      setPreview(res)
-      setImageLoading(true)
-    } catch (err) {
-      setError((err as Error).message)
-    } finally {
-      setLoading(false)
-      inFlight.current = false
-    }
-  }, [device.id, allMonitors])
-
-  useEffect(() => {
-    api.getScreenPreview(device.id).then(setPreview).catch(() => {})
-    capture()
-  }, [capture])
-
-  useEffect(() => {
-    if (!auto) return
-    const timer = setInterval(capture, 5000)
-    return () => clearInterval(timer)
-  }, [auto, capture])
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
-
-  const busy = loading || imageLoading
-
-  return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal preview-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="preview-head">
-          <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
-            <span className={`dot ${loading ? 'dot-paused' : 'dot-online'}`} />
-            <strong style={{ fontSize: 15 }}>屏幕预览</strong>
-            <span className="muted">{device.name}</span>
-            {preview && (
-              <span className="mono muted" style={{ fontSize: 11.5 }}>
-                {preview.width}×{preview.height}{preview.monitors > 1 ? ` · ${preview.monitors} 屏` : ''}
-              </span>
-            )}
-          </div>
-          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-            <label className="toggle-inline" title="每 5 秒重新截屏">
-              <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> 自动刷新
-            </label>
-            <label className="toggle-inline" title="截取整个虚拟桌面（多显示器）">
-              <input type="checkbox" checked={allMonitors} onChange={(e) => setAllMonitors(e.target.checked)} /> 全部显示器
-            </label>
-            <button className="btn btn-sm" onClick={capture} disabled={loading}>
-              <IconRefresh size={13} className={loading ? 'spin' : undefined} /> 刷新
-            </button>
-            {preview && (
-              <a className="btn btn-sm" href={preview.url} target="_blank" rel="noreferrer" title="在新窗口查看原图">
-                <IconExternal size={13} /> 新窗口
-              </a>
-            )}
-            <button className="icon-btn" onClick={onClose} title="关闭 (Esc)"><IconX size={16} /></button>
-          </div>
-        </div>
-
-        <div className="preview-stage">
-          {preview && (
-            <img
-              key={preview.captured_at}
-              src={preview.url}
-              alt={`${device.name} 屏幕 ${formatTime(preview.captured_at)}`}
-              onLoad={() => setImageLoading(false)}
-              onError={() => setImageLoading(false)}
-            />
-          )}
-          {busy && (
-            <div className="preview-overlay">
-              <IconRefresh size={16} className="spin" /> {loading ? '正在向设备请求截屏…' : '载入图像…'}
-            </div>
-          )}
-          {!preview && error && <div className="preview-empty">{error}</div>}
-        </div>
-
-        <div className="preview-foot">
-          <span className="mono muted">
-            {preview
-              ? `更新于 ${formatTime(preview.captured_at)} · ${preview.captured_by} · ${formatBytes(preview.bytes)}${preview.duration_ms ? ` · ${preview.duration_ms} ms` : ''}`
-              : '尚无截图'}
-          </span>
-          <span className="muted">截屏走设备审批策略并记入操作审计；被控端托盘会收到提示。</span>
-        </div>
-        {preview && error && (
-          <div className="preview-error">{error}</div>
-        )}
-      </div>
+      {showReleasesModal && (
+        <ReleaseHistoryModal
+          releases={releases}
+          devices={devices}
+          selectedDeviceIds={releaseTargetIds}
+          isAdmin={isAdmin}
+          onClose={() => setShowReleasesModal(false)}
+          onRefreshReleases={loadReleases}
+          onDevicesRefresh={refreshDevices}
+          flash={flash}
+        />
+      )}
     </div>
   )
 }
@@ -2664,7 +2864,7 @@ function PublishAgentModal({
         <div className="row" style={{ gap: 10, marginTop: 14 }}>
           <div className="field" style={{ flex: 1, marginBottom: 0 }}>
             <label>版本号</label>
-            <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder="1.3.2" />
+            <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder={serverVersion ? serverVersion.replace(/^v/, '') : '1.4.0'} />
           </div>
           <div className="field" style={{ width: 120, marginBottom: 0 }}>
             <label>平台</label>
@@ -2705,21 +2905,26 @@ function PublishAgentModal({
 
 function DeviceSettingsModal({
   device,
+  groups = [],
   onClose,
   onSaved,
   flash,
 }: {
   device: Device
+  groups?: string[]
   onClose: () => void
   onSaved: () => void
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
 }) {
   const [name, setName] = useState(device.name)
+  const [groupName, setGroupName] = useState(device.group_name || '')
+  const [tagsText, setTagsText] = useState((device.tags || []).join(', '))
   const [rootsText, setRootsText] = useState((device.allowed_roots || ['*']).join('\n'))
   const [policy, setPolicy] = useState<DevicePolicy>({
     ...device.policy,
     full_control: Boolean(device.policy?.full_control),
   })
+  const [saving, setSaving] = useState(false)
   const [grants, setGrants] = useState<DeviceGrant[]>([])
   const [grantUser, setGrantUser] = useState('')
   const [grantRole, setGrantRole] = useState<DeviceRole>('operator')
@@ -2729,12 +2934,22 @@ function DeviceSettingsModal({
   }, [device.id])
 
   const save = async () => {
+    setSaving(true)
     try {
       const roots = rootsText.split('\n').map((s) => s.trim()).filter(Boolean)
-      await api.updateDevice(device.id, { name, allowed_roots: roots.length ? roots : ['*'], policy })
+      const tags = Array.from(new Set(tagsText.split(/[,，]/).map((s) => s.trim()).filter(Boolean)))
+      await api.updateDevice(device.id, {
+        name,
+        allowed_roots: roots.length ? roots : ['*'],
+        policy,
+        group_name: groupName.trim(),
+        tags,
+      })
       onSaved()
     } catch (err) {
       flash((err as Error).message, 'err')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -2752,7 +2967,7 @@ function DeviceSettingsModal({
 
   return (
     <div className="modal-mask" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
+      <div className="modal" style={{ maxWidth: 640 }} onClick={(e) => e.stopPropagation()}>
         <div className="row-between" style={{ marginBottom: 16 }}>
           <strong style={{ fontSize: 17 }}>设备策略与多人共享</strong>
           <button className="icon-btn" onClick={onClose}><IconX size={16} /></button>
@@ -2761,6 +2976,19 @@ function DeviceSettingsModal({
         <div className="field">
           <label>设备名称</label>
           <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
+        </div>
+        <div className="grid-2" style={{ gap: 12 }}>
+          <div className="field">
+            <label>设备分组（可选，用于设备管理页筛选）</label>
+            <input className="input" list={`dev-groups-${device.id}`} value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder="例如：研发部 / 生产环境" />
+            <datalist id={`dev-groups-${device.id}`}>
+              {groups.map((g) => <option key={g} value={g} />)}
+            </datalist>
+          </div>
+          <div className="field">
+            <label>标签（逗号分隔，例如：核心, 财务, 笔记本）</label>
+            <input className="input" value={tagsText} onChange={(e) => setTagsText(e.target.value)} placeholder="标签1, 标签2" />
+          </div>
         </div>
         <div className="field">
           <label>允许工作目录（每行一个，填 <code>*</code> 表示允许全部文件夹/盘符）</label>
@@ -2774,7 +3002,7 @@ function DeviceSettingsModal({
                 <IconAlert size={15} /> 完全控制模式（危险任务无需授权）
               </div>
               <div className="muted" style={{ color: 'var(--danger-text)', opacity: 0.85, marginTop: 4 }}>
-                开启后，包括删除、安装、强推、敏感文件等所有高危/致命操作都会直接执行，不再弹出远程或本机审批（暂停急停与目录白名单仍然生效）
+                开启后，高危/致命操作会直接执行，不再弹出远程或本机审批（暂停急停、目录白名单、禁止截屏与键鼠安全授权仍然生效）
               </div>
             </div>
             <input
@@ -2788,7 +3016,7 @@ function DeviceSettingsModal({
 
         <div className={`card ${policy.full_control ? 'dimmed' : ''}`} style={{ padding: '6px 14px' }}>
           <label className="toggle">
-            <span>自动放行只读操作（read / list / grep / glob / 截屏）</span>
+            <span>自动放行只读操作（read / list / grep / glob / 截屏，可被下方截屏策略单独约束）</span>
             <input type="checkbox" checked={policy.auto_approve_read} onChange={(e) => setPolicy({ ...policy, auto_approve_read: e.target.checked })} />
           </label>
           <label className="toggle">
@@ -2800,17 +3028,46 @@ function DeviceSettingsModal({
             <input type="checkbox" checked={policy.auto_approve_shell} onChange={(e) => setPolicy({ ...policy, auto_approve_shell: e.target.checked })} />
           </label>
           <label className="toggle">
-            <span>高危操作仅限 Windows 本机托盘确认</span>
+            <span>高危操作仅限本机弹窗确认</span>
             <input type="checkbox" checked={policy.require_local_high_risk} onChange={(e) => setPolicy({ ...policy, require_local_high_risk: e.target.checked })} />
           </label>
         </div>
-        {policy.full_control && (
-          <div className="muted" style={{ marginTop: -4, marginBottom: 12 }}>
-            完全控制已开启，上述分级审批策略将被跳过。
-          </div>
-        )}
 
-        <button className="btn btn-primary btn-block" onClick={save}>保存并实时推送到设备</button>
+        <div className="sub-card-head" style={{ marginTop: 14 }}>屏幕截取与远程键鼠安全策略</div>
+        <div className="card" style={{ padding: '6px 14px' }}>
+          <label className="toggle">
+            <div>
+              <div>禁止屏幕截取（block_screen_capture）</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>强制策略硬门禁：即使开启完全控制，也会拒绝任何屏幕截图请求</div>
+            </div>
+            <input type="checkbox" checked={Boolean(policy.block_screen_capture)} onChange={(e) => setPolicy({ ...policy, block_screen_capture: e.target.checked })} />
+          </label>
+          <label className="toggle">
+            <div>
+              <div>每次截屏均需审批（screen_capture_approval）</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>即使开启完全控制或自动放行只读，截屏也必须逐次审批（预览弹窗会提示）</div>
+            </div>
+            <input type="checkbox" checked={Boolean(policy.screen_capture_approval)} onChange={(e) => setPolicy({ ...policy, screen_capture_approval: e.target.checked })} />
+          </label>
+          <label className="toggle">
+            <div>
+              <div>仅设备所有者可截屏（screen_capture_owner_only）</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>除设备所有者与系统管理员外，其他被授权成员不可发起截屏</div>
+            </div>
+            <input type="checkbox" checked={Boolean(policy.screen_capture_owner_only)} onChange={(e) => setPolicy({ ...policy, screen_capture_owner_only: e.target.checked })} />
+          </label>
+          <label className="toggle">
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}><IconMouse size={14} /> 允许远程键鼠控制（allow_remote_input）</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>开启后，操作者可在屏幕预览中申请 5 分钟限时键鼠控制；需要单独授权且绝不开放给 AI 模型</div>
+            </div>
+            <input type="checkbox" checked={Boolean(policy.allow_remote_input)} onChange={(e) => setPolicy({ ...policy, allow_remote_input: e.target.checked })} />
+          </label>
+        </div>
+
+        <div style={{ marginTop: 16 }}>
+          <button className="btn btn-primary btn-block" onClick={save} disabled={saving}>{saving ? '保存中…' : '保存并实时推送到设备'}</button>
+        </div>
 
         <div style={{ marginTop: 20 }}>
           <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 10 }}>多人共享授权（device_grants）</div>

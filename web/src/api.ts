@@ -2,12 +2,19 @@ import type {
   AgentSkill,
   AgentReleases,
   AgentRelease,
+  AlertConfigView,
+  AlertEvent,
   Approval,
   ChatSession,
   Device,
   DeviceGrant,
   DevicePolicy,
   DeviceRole,
+  DeviceToolRunResult,
+  InputControlArgsPayload,
+  InputControlStatus,
+  InputGrant,
+  MaintenanceOverview,
   MCPServer,
   MCPToolInfo,
   MemoryConfig,
@@ -26,10 +33,12 @@ import type {
 export class ApiError extends Error {
   status: number
   mfaRequired?: boolean
-  constructor(message: string, status: number, mfaRequired?: boolean) {
+  code?: string
+  constructor(message: string, status: number, mfaRequired?: boolean, code?: string) {
     super(message)
     this.status = status
     this.mfaRequired = mfaRequired
+    this.code = code
   }
 }
 
@@ -55,7 +64,8 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(
       String(data.error || text || `HTTP ${res.status}`),
       res.status,
-      Boolean(data.mfa_required)
+      Boolean(data.mfa_required),
+      typeof data.code === 'string' ? data.code : undefined
     )
   }
   return data as unknown as T
@@ -131,8 +141,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ device_name, allowed_roots }),
     }),
-  updateDevice: (id: string, body: { name?: string; allowed_roots?: string[]; policy?: DevicePolicy }) =>
-    req<Device>(`/api/v1/devices/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  updateDevice: (
+    id: string,
+    body: {
+      name?: string
+      allowed_roots?: string[]
+      policy?: DevicePolicy
+      group_name?: string
+      tags?: string[]
+    }
+  ) => req<Device>(`/api/v1/devices/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   revokeDevice: (id: string) => req<{ ok: boolean }>(`/api/v1/devices/${id}`, { method: 'DELETE' }),
   listGrants: (deviceId: string) => req<DeviceGrant[]>(`/api/v1/devices/${deviceId}/grants`),
   upsertGrant: (deviceId: string, username: string, role: DeviceRole) =>
@@ -145,7 +163,16 @@ export const api = {
   getDevice: (id: string) => req<Device>(`/api/v1/devices/${id}`),
 
   // Screen preview (device management)
-  captureScreen: (id: string, opts?: { max_width?: number; quality?: number; all_monitors?: boolean }) =>
+  captureScreen: (
+    id: string,
+    opts?: {
+      max_width?: number
+      quality?: number
+      all_monitors?: boolean
+      monitor_index?: number
+      skip_unchanged?: boolean
+    }
+  ) =>
     req<ScreenPreview>(`/api/v1/devices/${id}/screen-capture`, {
       method: 'POST',
       body: JSON.stringify(opts || {}),
@@ -194,9 +221,88 @@ export const api = {
       xhr.onerror = () => reject(new ApiError('网络错误，上传失败', 0))
       xhr.send(fd)
     }),
-  pushDeviceUpdate: (id: string) =>
-    req<PushUpdateResult>(`/api/v1/devices/${id}/push-update`, { method: 'POST' }),
-  pushUpdateAll: () => req<PushUpdateResult>('/api/v1/agent/push-update', { method: 'POST' }),
+  pushDeviceUpdate: (id: string, version?: string) =>
+    req<PushUpdateResult>(`/api/v1/devices/${id}/push-update`, {
+      method: 'POST',
+      body: JSON.stringify(version ? { version } : {}),
+    }),
+  pushUpdateAll: (body?: { device_ids?: string[]; version?: string }) =>
+    req<PushUpdateResult>('/api/v1/agent/push-update', {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  activateRelease: (body: { os: string; arch: string; version: string }) =>
+    req<AgentRelease>('/api/v1/agent/releases/activate', { method: 'POST', body: JSON.stringify(body) }),
+
+  // Direct device tools (file manager / batch exec) & tool call polling
+  runDeviceTool: (
+    id: string,
+    body: { tool: string; args: Record<string, unknown>; call_id?: string; wait?: boolean }
+  ) =>
+    req<DeviceToolRunResult>(`/api/v1/devices/${id}/tools/run`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  getToolCall: (callId: string) => req<DeviceToolRunResult>(`/api/v1/tool-calls/${encodeURIComponent(callId)}`),
+  cancelToolCall: (callId: string) =>
+    req<{ ok: boolean; local_cancelled: boolean; agent_cancel_sent: boolean }>(
+      `/api/v1/tool-calls/${encodeURIComponent(callId)}/cancel`,
+      { method: 'POST' }
+    ),
+
+  // Remote mouse / keyboard control (time-boxed operator grant; never LLM-exposed)
+  getInputControl: (id: string) => req<InputControlStatus>(`/api/v1/devices/${id}/input-control`),
+  grantInputControl: (id: string, body?: { ttl_sec?: number; force?: boolean }) =>
+    req<{ ok: boolean; grant: InputGrant }>(`/api/v1/devices/${id}/input-control/grant`, {
+      method: 'POST',
+      body: JSON.stringify(body || {}),
+    }),
+  revokeInputControl: (id: string, reason?: string) =>
+    req<{ ok: boolean }>(`/api/v1/devices/${id}/input-control/revoke`, {
+      method: 'POST',
+      body: JSON.stringify(reason ? { reason } : {}),
+    }),
+  runInputControl: (id: string, args: InputControlArgsPayload) =>
+    req<{ ok: boolean; status: string; error?: string; result?: { ok: boolean; detail?: string } }>(
+      `/api/v1/devices/${id}/input-control/run`,
+      { method: 'POST', body: JSON.stringify(args) }
+    ),
+
+  // Alerts & system maintenance (admin only)
+  getAlertConfig: () => req<{ config: AlertConfigView }>('/api/v1/alerts/config'),
+  saveAlertConfig: (body: Record<string, unknown>) =>
+    req<{ config: AlertConfigView; ok: boolean }>('/api/v1/alerts/config', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  testAlert: (channel: 'all' | 'webhook' | 'email' | string) =>
+    req<{ ok: boolean; results: Record<string, string> }>('/api/v1/alerts/test', {
+      method: 'POST',
+      body: JSON.stringify({ channel }),
+    }),
+  listAlertEvents: () => req<AlertEvent[]>('/api/v1/alerts/events'),
+  getMaintenance: () => req<MaintenanceOverview>('/api/v1/system/maintenance'),
+  saveMaintenance: (body: { audit_retention_days?: number }) =>
+    req<MaintenanceOverview>('/api/v1/system/maintenance', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  runBackupNow: () =>
+    req<{ ok: boolean; file: string; overview: MaintenanceOverview }>('/api/v1/system/backup', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  cleanupAuditNow: (retentionDays?: number) =>
+    req<{
+      ok: boolean
+      tool_calls_deleted: number
+      approvals_deleted: number
+      attachments_deleted: number
+      overview: MaintenanceOverview
+    }>('/api/v1/system/cleanup-audit', {
+      method: 'POST',
+      body: JSON.stringify(retentionDays ? { retention_days: retentionDays } : {}),
+    }),
 
   listSessions: (deviceId?: string) =>
     req<ChatSession[]>(`/api/v1/sessions${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`),

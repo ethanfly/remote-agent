@@ -14,10 +14,10 @@ import (
 )
 
 const (
-	credTypeGeneric        = 1
-	credPersistLocalMach   = 2
-	targetPrefix           = "RemoteAgent/"
-	errNotFoundWin32       = syscall.Errno(1168) // ERROR_NOT_FOUND
+	credTypeGeneric      = 1
+	credPersistLocalMach = 2
+	targetPrefix         = "RemoteAgent/"
+	errNotFoundWin32     = syscall.Errno(1168) // ERROR_NOT_FOUND
 )
 
 var (

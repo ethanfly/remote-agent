@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -43,8 +44,11 @@ var ignoredDirs = map[string]bool{
 type ChunkCallback func(stream, data string)
 
 type Executor struct {
-	guard *guard.Guard
-	shell ShellInfo
+	guard         *guard.Guard
+	shell         ShellInfo
+	screenMu      sync.Mutex
+	lastScreenKey string
+	lastScreenSHA string
 }
 
 type ShellInfo struct {
@@ -132,6 +136,66 @@ func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk 
 		}
 		b, _ := json.Marshal(res)
 		return b, nil, res.Truncated, nil
+
+	case proto.ToolFSReadBase64:
+		var a proto.FSReadBase64Args
+		if err := json.Unmarshal(call.Args, &a); err != nil {
+			return nil, nil, false, &ToolError{Code: "invalid_args", Message: err.Error()}
+		}
+		res, err := e.fsReadBase64(a)
+		if err != nil {
+			return nil, nil, false, wrapErr(err)
+		}
+		b, _ := json.Marshal(res)
+		return b, nil, false, nil
+
+	case proto.ToolFSMkdir:
+		var a proto.FSMkdirArgs
+		if err := json.Unmarshal(call.Args, &a); err != nil {
+			return nil, nil, false, &ToolError{Code: "invalid_args", Message: err.Error()}
+		}
+		res, err := e.fsMkdir(a)
+		if err != nil {
+			return nil, nil, false, wrapErr(err)
+		}
+		b, _ := json.Marshal(res)
+		return b, nil, false, nil
+
+	case proto.ToolFSRename:
+		var a proto.FSRenameArgs
+		if err := json.Unmarshal(call.Args, &a); err != nil {
+			return nil, nil, false, &ToolError{Code: "invalid_args", Message: err.Error()}
+		}
+		res, err := e.fsRename(a)
+		if err != nil {
+			return nil, nil, false, wrapErr(err)
+		}
+		b, _ := json.Marshal(res)
+		return b, nil, false, nil
+
+	case proto.ToolFSRemove:
+		var a proto.FSRemoveArgs
+		if err := json.Unmarshal(call.Args, &a); err != nil {
+			return nil, nil, false, &ToolError{Code: "invalid_args", Message: err.Error()}
+		}
+		res, err := e.fsRemove(a)
+		if err != nil {
+			return nil, nil, false, wrapErr(err)
+		}
+		b, _ := json.Marshal(res)
+		return b, nil, false, nil
+
+	case proto.ToolInputControl:
+		var a proto.InputControlArgs
+		if err := json.Unmarshal(call.Args, &a); err != nil {
+			return nil, nil, false, &ToolError{Code: "invalid_args", Message: err.Error()}
+		}
+		res, err := e.inputControl(a)
+		if err != nil {
+			return nil, nil, false, wrapErr(err)
+		}
+		b, _ := json.Marshal(res)
+		return b, nil, false, nil
 
 	case proto.ToolSearchGlob:
 		var a proto.SearchGlobArgs
@@ -321,24 +385,44 @@ func (e *Executor) fsWriteBase64(a proto.FSWriteBase64Args) (*proto.FSWriteResul
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid content_base64: %v", guard.ErrBadPath, err)
 	}
-	if len(raw) > 32*1024*1024 {
-		return nil, fmt.Errorf("%w: file exceeds 32MB limit", guard.ErrBadPath)
+	limit := 32 * 1024 * 1024
+	if a.Append {
+		limit = 2 * 1024 * 1024 // 2MB raw -> ~2.8MB base64, safely under the 4MB WSS frame limit
+	}
+	if len(raw) > limit {
+		return nil, fmt.Errorf("%w: payload exceeds %dMB limit", guard.ErrBadPath, limit/(1024*1024))
 	}
 	p, err := e.guard.ResolvePath(a.Path)
 	if err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, err
+	}
 	created := true
-	if _, err := os.Stat(p); err == nil {
-		if !a.Overwrite {
+	if info, err := os.Stat(p); err == nil {
+		if info.IsDir() {
+			return nil, fmt.Errorf("path is a directory: %s", p)
+		}
+		if !a.Overwrite && !a.Append {
 			return nil, fmt.Errorf("file already exists: %s", p)
 		}
 		created = false
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return nil, err
-	}
-	if err := atomicWriteFile(p, raw); err != nil {
+	if a.Append {
+		f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		_, werr := f.Write(raw)
+		cerr := f.Close()
+		if werr != nil {
+			return nil, werr
+		}
+		if cerr != nil {
+			return nil, cerr
+		}
+	} else if err := atomicWriteFile(p, raw); err != nil {
 		return nil, err
 	}
 	return &proto.FSWriteResult{
@@ -454,6 +538,63 @@ func (e *Executor) fsList(a proto.FSListArgs) (*proto.FSListResult, error) {
 	if maxDepth > 6 {
 		maxDepth = 6
 	}
+	limit := a.Limit
+	if limit <= 0 {
+		limit = defaultListEntries
+	}
+	if limit > 2000 {
+		limit = 2000
+	}
+	parent := filepath.Dir(root)
+	if parent == root {
+		parent = ""
+	}
+
+	entryFromInfo := func(rel, name string, isDir bool, info os.FileInfo) proto.FSEntry {
+		ent := proto.FSEntry{
+			Path:  filepath.ToSlash(rel),
+			Name:  name,
+			IsDir: isDir,
+		}
+		if info != nil {
+			if !isDir {
+				ent.Size = info.Size()
+			}
+			ent.ModTime = info.ModTime().Format(time.RFC3339)
+		}
+		return ent
+	}
+
+	// Fast path: single-level listing (used by the file manager UI).
+	if maxDepth == 1 {
+		info, err := os.Stat(root)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("not a directory: %s", root)
+		}
+		dirEntries, err := os.ReadDir(root)
+		if err != nil {
+			return nil, err
+		}
+		entries := make([]proto.FSEntry, 0, len(dirEntries))
+		truncated := false
+		for _, de := range dirEntries {
+			if len(entries) >= limit {
+				truncated = true
+				break
+			}
+			fi, ierr := de.Info()
+			if ierr != nil {
+				continue
+			}
+			rel, _ := filepath.Rel(root, filepath.Join(root, de.Name()))
+			entries = append(entries, entryFromInfo(rel, de.Name(), de.IsDir(), fi))
+		}
+		return &proto.FSListResult{Root: root, Parent: parent, Entries: entries, Truncated: truncated}, nil
+	}
+
 	var entries []proto.FSEntry
 	truncated := false
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -468,7 +609,7 @@ func (e *Executor) fsList(a proto.FSListArgs) (*proto.FSListResult, error) {
 			return nil
 		}
 		depth := strings.Count(rel, string(filepath.Separator)) + 1
-		if d.IsDir() && ignoredDirs[d.Name()] {
+		if d.IsDir() && !a.All && ignoredDirs[d.Name()] {
 			return filepath.SkipDir
 		}
 		if depth > maxDepth {
@@ -477,28 +618,21 @@ func (e *Executor) fsList(a proto.FSListArgs) (*proto.FSListResult, error) {
 			}
 			return nil
 		}
-		if len(entries) >= defaultListEntries {
+		if len(entries) >= limit {
 			truncated = true
 			return fs.SkipAll
 		}
-		ent := proto.FSEntry{
-			Path:  filepath.ToSlash(rel),
-			Name:  d.Name(),
-			IsDir: d.IsDir(),
+		var info os.FileInfo
+		if fi, ierr := d.Info(); ierr == nil {
+			info = fi
 		}
-		if info, err := d.Info(); err == nil {
-			if !d.IsDir() {
-				ent.Size = info.Size()
-			}
-			ent.ModTime = info.ModTime().Format(time.RFC3339)
-		}
-		entries = append(entries, ent)
+		entries = append(entries, entryFromInfo(rel, d.Name(), d.IsDir(), info))
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &proto.FSListResult{Root: root, Entries: entries, Truncated: truncated}, nil
+	return &proto.FSListResult{Root: root, Parent: parent, Entries: entries, Truncated: truncated}, nil
 }
 
 func (e *Executor) searchGlob(a proto.SearchGlobArgs) (*proto.SearchGlobResult, error) {

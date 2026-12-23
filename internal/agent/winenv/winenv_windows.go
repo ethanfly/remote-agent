@@ -12,14 +12,14 @@ import (
 )
 
 var (
-	user32               = windows.NewLazySystemDLL("user32.dll")
-	procSendMessageTOW   = user32.NewProc("SendMessageTimeoutW")
+	user32             = windows.NewLazySystemDLL("user32.dll")
+	procSendMessageTOW = user32.NewProc("SendMessageTimeoutW")
 )
 
 const (
-	hwndBroadcast  = 0xffff
-	wmSettingChg   = 0x001A
-	smtoAbortHang  = 0x0002
+	hwndBroadcast = 0xffff
+	wmSettingChg  = 0x001A
+	smtoAbortHang = 0x0002
 )
 
 // EnsureUserPath appends dir to HKCU\Environment\Path if not already present

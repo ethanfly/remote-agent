@@ -197,8 +197,8 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 	if runtime.GOOS == "windows" && !h.SupportsTool(paired.DeviceID, proto.ToolScreenCapture) {
 		t.Fatalf("windows daemon must advertise screen.capture")
 	}
-	if runtime.GOOS != "windows" && h.SupportsTool(paired.DeviceID, proto.ToolScreenCapture) {
-		t.Fatalf("non-windows daemon must not advertise screen.capture")
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && h.SupportsTool(paired.DeviceID, proto.ToolScreenCapture) {
+		t.Fatalf("unsupported-platform daemon must not advertise screen.capture")
 	}
 	code, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/screen-capture", aliceAuth.Token, map[string]any{"max_width": 320})
 	if runtime.GOOS == "windows" {
@@ -233,6 +233,11 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 		if code != http.StatusOK || len(audit) == 0 || audit[0].Status != proto.CallStatusSucceeded || strings.Contains(audit[0].OutputText, "data_base64") {
 			t.Fatalf("unexpected audit trail for screen.capture: code=%d %+v", code, audit)
 		}
+	} else if runtime.GOOS == "linux" {
+		// On headless CI without X11, screen.capture is supported on Linux but fails to connect to X display (502) or lock (409).
+		if code != http.StatusBadGateway && code != http.StatusConflict {
+			t.Fatalf("expected linux screen.capture headless error (502/409), got %d %s", code, data)
+		}
 	} else if code != http.StatusBadGateway {
 		t.Fatalf("expected daemon to report screen.capture unsupported (502), got %d %s", code, data)
 	}
@@ -247,7 +252,7 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 		t.Fatalf("publish: %d %s", code, data)
 	}
 	code, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/push-update", aliceAuth.Token, nil)
-	if code != http.StatusAccepted {
+	if code != http.StatusOK {
 		t.Fatalf("push-update: %d %s", code, data)
 	}
 	var pushed struct {

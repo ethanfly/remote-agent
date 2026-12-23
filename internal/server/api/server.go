@@ -22,6 +22,7 @@ import (
 
 	"github.com/ethanfly/remote-agent/internal/agent/bootstrap"
 	"github.com/ethanfly/remote-agent/internal/server/agent"
+	"github.com/ethanfly/remote-agent/internal/server/alert"
 	"github.com/ethanfly/remote-agent/internal/server/auth"
 	"github.com/ethanfly/remote-agent/internal/server/config"
 	"github.com/ethanfly/remote-agent/internal/server/hub"
@@ -49,6 +50,7 @@ type Server struct {
 	logger  *slog.Logger
 	spaFS   fs.FS
 	router  chi.Router
+	alerts  *alert.Manager
 }
 
 func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, coord *agent.Coordinator, version string, spaFS fs.FS, logger *slog.Logger) *Server {
@@ -65,6 +67,7 @@ func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, co
 		logger:  logger,
 		spaFS:   spaFS,
 	}
+	s.alerts = alert.New(st, broker, cfg, logger)
 
 	h.SetHandlers(
 		func(device *store.Device, dec proto.ApprovalDecisionPayload) {
@@ -79,8 +82,40 @@ func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, co
 				"paused":       paused,
 				"last_seen_at": time.Now().UnixMilli(),
 			})
+			if status == "online" || status == "offline" {
+				s.alerts.HandleStatusChange(deviceID, "", status)
+			}
 		},
 	)
+	h.SetEventHooks(hub.EventHooks{
+		OnAgentRegistered: func(d *store.Device, reg proto.RegisterPayload) {
+			s.onAgentRegisteredForUpdate(d, reg)
+		},
+		OnUpdateProgress: func(d *store.Device, p proto.UpdateProgressPayload) {
+			s.broadcastUpdateProgress(d, &p)
+			if p.Phase == proto.UpdatePhaseFailed {
+				s.alerts.Notify(d.ID, d.Name, "update_failed", "warning", "执行端版本更新失败",
+					fmt.Sprintf("设备 %s 从 v%s 更新到 v%s 失败：%s", d.Name, p.From, p.Version, p.Message))
+			}
+		},
+		OnInputControlChange: func(d *store.Device, g *hub.InputGrant) {
+			payload := map[string]any{
+				"device_id": d.ID, "device_name": d.Name, "active": g != nil, "grant": g,
+			}
+			if g != nil {
+				payload["by"] = g.By
+				payload["user_id"] = g.UserID
+				payload["expires_at"] = g.ExpiresAt
+			}
+			broker.BroadcastUsers("device_input_control", payload)
+		},
+		OnPauseChanged: func(d *store.Device, paused bool) {
+			if paused {
+				s.alerts.Notify(d.ID, d.Name, "estop", "warning", "设备本机急停已触发",
+					"设备 "+d.Name+" 在本地触发了急停/暂停，所有远程工具调用与远程键鼠控制已被停止。")
+			}
+		},
+	})
 	coord.OutputSink = s.persistToolOutput
 	h.SetUpdatePubKey(s.updatePublicKey())
 
@@ -124,6 +159,7 @@ func (s *Server) buildRouter() chi.Router {
 		// Signed agent update endpoints.
 		api.Get("/agent/latest", s.handleAgentLatest)
 		api.Get("/agent/download/{file}", s.handleAgentDownload)
+		api.Get("/agent/download-history/{os}/{arch}/{version}", s.handleAgentDownloadHistory)
 
 		// Authenticated user endpoints.
 		api.Group(func(pr chi.Router) {
@@ -172,16 +208,34 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Get("/devices/{id}/grants", s.handleListGrants)
 			pr.Post("/devices/{id}/grants", s.handleUpsertGrant)
 			pr.Delete("/devices/{id}/grants/{userID}", s.handleDeleteGrant)
-		pr.Post("/devices/{id}/screen-capture", s.handleScreenCapture)
-		pr.Get("/devices/{id}/screen-preview", s.handleGetScreenPreview)
-		pr.Get("/devices/{id}/screen-preview/image", s.handleScreenPreviewImage)
-		pr.Post("/devices/{id}/push-update", s.handlePushDeviceUpdate)
+			pr.Post("/devices/{id}/screen-capture", s.handleScreenCapture)
+			pr.Get("/devices/{id}/screen-preview", s.handleGetScreenPreview)
+			pr.Get("/devices/{id}/screen-preview/image", s.handleScreenPreviewImage)
+			pr.Post("/devices/{id}/push-update", s.handlePushDeviceUpdate)
+			pr.Post("/devices/{id}/tools/run", s.handleRunDeviceTool)
+			pr.Post("/devices/{id}/tool-calls/run", s.handleRunDeviceTool)
+			pr.Get("/devices/{id}/input-control", s.handleGetInputControl)
+			pr.Post("/devices/{id}/input-control/grant", s.handleGrantInputControl)
+			pr.Post("/devices/{id}/input-control/revoke", s.handleRevokeInputControl)
+			pr.Post("/devices/{id}/input-control/run", s.handleRunInputControl)
+			pr.Get("/tool-calls/{callID}", s.handleGetToolCall)
+			pr.Post("/tool-calls/{callID}/cancel", s.handleCancelToolCall)
+			pr.Get("/alerts/config", s.handleGetAlertConfig)
+			pr.Put("/alerts/config", s.handleSaveAlertConfig)
+			pr.Post("/alerts/test", s.handleTestAlert)
+			pr.Get("/alerts/events", s.handleListAlertEvents)
+			pr.Get("/system/maintenance", s.handleGetMaintenance)
+			pr.Put("/system/maintenance", s.handleSaveMaintenance)
+			pr.Post("/system/backup", s.handleRunBackupNow)
+			pr.Post("/system/cleanup-audit", s.handleCleanupAuditNow)
+			pr.Get("/system/backup/download/{file}", s.handleDownloadBackup)
 
-		// Signed agent release management (admin) and fleet-wide push.
-		pr.Get("/agent/releases", s.handleListReleases)
-		pr.Post("/agent/publish", s.handlePublishAgent)
-		pr.Post("/agent/signing-key", s.handleCreateSigningKey)
-		pr.Post("/agent/push-update", s.handlePushUpdateAll)
+			// Signed agent release management (admin) and fleet-wide push.
+			pr.Get("/agent/releases", s.handleListReleases)
+			pr.Post("/agent/publish", s.handlePublishAgent)
+			pr.Post("/agent/signing-key", s.handleCreateSigningKey)
+			pr.Post("/agent/push-update", s.handlePushUpdateAll)
+			pr.Post("/agent/releases/activate", s.handleActivateAgentRelease)
 
 			pr.Get("/sessions", s.handleListSessions)
 			pr.Post("/sessions", s.handleCreateSession)
@@ -851,7 +905,7 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		if s.hub.IsOnline(list[i].ID) {
 			list[i].Status = "online"
 			list[i].Capabilities = s.hub.Capabilities(list[i].ID)
-		} else if list[i].RevokedAt == 0 {
+		} else if list[i].RevokedAt == 0 && list[i].Status != "online" {
 			list[i].Status = "offline"
 		}
 	}
@@ -870,7 +924,7 @@ func (s *Server) handleGetDevice(w http.ResponseWriter, r *http.Request) {
 	if s.hub.IsOnline(d.ID) {
 		d.Status = "online"
 		d.Capabilities = s.hub.Capabilities(d.ID)
-	} else if d.RevokedAt == 0 {
+	} else if d.RevokedAt == 0 && d.Status != "online" {
 		d.Status = "offline"
 	}
 	writeJSON(w, http.StatusOK, d)
@@ -889,6 +943,8 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		Name         *string             `json:"name"`
 		AllowedRoots []string            `json:"allowed_roots"`
 		Policy       *proto.DevicePolicy `json:"policy"`
+		GroupName    *string             `json:"group_name"`
+		Tags         *[]string           `json:"tags"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -910,9 +966,29 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.hub.PushPolicy(r.Context(), d.ID, roots, policy)
+	if !policy.AllowRemoteInput {
+		s.hub.RevokeInputControl(r.Context(), d.ID, "policy", "allow_remote_input disabled by device policy")
+	}
 	d.Name = name
 	d.AllowedRoots = roots
 	d.Policy = policy
+	if req.GroupName != nil || req.Tags != nil {
+		gname := d.GroupName
+		if req.GroupName != nil {
+			gname = *req.GroupName
+		}
+		tags := d.Tags
+		if req.Tags != nil {
+			tags = *req.Tags
+		}
+		if err := s.store.SetDeviceGroupTags(r.Context(), d.ID, gname, tags); err == nil {
+			updated, _ := s.store.GetDeviceByID(r.Context(), d.ID)
+			if updated != nil {
+				d.GroupName = updated.GroupName
+				d.Tags = updated.Tags
+			}
+		}
+	}
 	d.MyRole = role
 	writeJSON(w, http.StatusOK, d)
 }
@@ -1339,11 +1415,18 @@ func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAgentLatest(w http.ResponseWriter, r *http.Request) {
 	osName := r.URL.Query().Get("os")
 	arch := r.URL.Query().Get("arch")
-	if osName == "" {
-		osName = "windows"
-	}
-	if arch == "" {
-		arch = "amd64"
+	version := strings.TrimSpace(r.URL.Query().Get("version"))
+	if version != "" {
+		m, err := s.readManifestVersion(osName, arch, version)
+		if err != nil || m == nil {
+			writeError(w, http.StatusNotFound, "no update manifest published for requested version")
+			return
+		}
+		b, _ := json.Marshal(m)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b)
+		return
 	}
 	manifestPath := filepath.Join(s.cfg.AgentUpdateDir, fmt.Sprintf("manifest-%s-%s.json", filepath.Base(osName), filepath.Base(arch)))
 	b, err := os.ReadFile(manifestPath)
