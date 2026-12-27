@@ -22,3 +22,12 @@
 1.8c 模型监控面板：按用户/模型/时间聚合首字、成功/超时率、阶段耗时、Token/缓存/可配置价格成本，未知用量明确标注；最终全链路回归、迁移升级与回退文档。
 ## 全程约束
 每项既有RBAC/审批/审计/本地策略不降级，租户隔离、输入限制、密钥脱敏、出站网络防SSRF；SQLite/Postgres迁移兼容；不可使用真实凭据、生产服务、外发数据、发布、推送、打标签、部署或修改本机运行环境。只在本工作树开发，禁破坏性Git操作。新增真实测试含错误路径、权限、取消、重连和幂等；npm --prefix web run build、go test ./...、go vet ./...、前端测试、git diff --check，Linux交叉编译；记录无法执行的真实环境项。不要改测试削弱断言。无证据不得标为通过。
+
+## 1.7 扩展：每台电脑的本地 Agent 中心（用户追加，1.8 交付前必验）
+以下六项各自独立调度。复用 internal/agent/localagents 的目录，实际能力探测优先，设备详情增加手机可操作入口。每项必须做 UI→API→授权设备→响应闭环，不是对 Remote Agent 自己的普通聊天进行改名。禁止以演示数据、通用shell命令框、单纯文档和跳转链接代替；真实外部条件不足逐项说明。不要在开发机安装或调用真实Agent消费额度，测试用临时HOME、只读样例库和假CLI。
+1.7agents 设备详情「Agent 中心」：Pi、Codex、Claude Code、OpenCode、Antigravity CLI、Valimart Harness 六个独立卡片，Windows/Linux 探测可信固定位置/受信PATH，区分桌面版与CLI、版本、就绪状态、登录未知、会话读写能力、离线/旧端降级、刷新、按设备隔离缓存。复用权限审批审计与协议，设备所有者显式启用，非所有者默认拒绝。敏感记录不经通用工具输出落库，设备端再鉴权。新增接口不暴露给模型直接批量读取。
+1.7history 按电脑和Agent查看真实历史会话。Pi/Codex/Claude JSONL（含Codex archived_sessions），OpenCode标准SQLite session/message/part及新版；Valimart Harness .local/share/valimart-harness/opencode.db 与 opencode-local.db 独立库，实测 session_v2(id,directory,title,time_created,time_updated),session_message(id,session_id,type,seq),session_part(message_id,session_id,ordinal,type,data)，仅user/assistant的text；Antigravity CLI .gemini/antigravity-cli/conversation_summaries.db 的 conversation_summaries(conversation_id,title,preview,workspace_uris,last_modified_time,step_count)，会话正文仅有官方可靠记录时展示，不推测顺序。SQLite只读、忙超时、JSONL流式有界解析、分页/懒加载；列表标题项目时间状态消息摘要、搜索筛选、详情，授权项目隔离，拒绝路径穿越/软链/跨设备ID和超授权目录；不读凭据、隐藏推理、系统、工具内容，展示文本脱敏。测试六套格式。
+1.7chat 新建及继续原生会话，首批Codex exec --json / exec resume 指定UUID、Claude Code -p --resume、Pi CLI真实适配；按设备选工作区、模型及Agent，安全stdin/结构化参数，逐段显示回答、停止、状态、断线重连、原生会话ID关联、同会话锁和幂等。设备本地明确授权，保留原生审批，不使用绕过权限标志；无法约束的运行须本机确认，无法审批则拒绝。严禁将继续伪装为新对话。确保新建后能继续，测试参数、取消与越权。
+1.7connect 延续上项支持OpenCode、Antigravity CLI(agy)、Valimart Harness的原生新建和指定会话续聊，按实际版本--help/官方接口能力检测，不猜命令或错误复用OpenCode库。本机Valimart Harness旧版Programs/Valimart Harness/opencode-cli.exe、5版Programs/Valimart Harness 5/valimart.exe，桌面启动器不等同CLI。可通过明确配置且本机授权的官方接口/ACP接入。缺能力说明具体原因和受支持回退方式。六个均支持本系统内别名、置顶、归档/恢复、按项目过滤，不回写第三方库；仅官方支持时才提供原生管理。测试同名会话和跨设备隔离。
+1.7install 每台电脑各Agent一键安装：六个卡片提供安装/升级、依赖检查、版本渠道说明、审批、进度日志脱敏、超时取消、安装后复检、已有安装不覆盖。仅可信固定官方分发源和锁定版本/完整性校验；无可信公开包的支持设备管理员本地预置受信签名/锁定SHA256的安装清单，浏览器不准传任意地址/命令。用户级优先，不自动提权，不跳过本机审批或登录，不执行下载脚本。每个Agent给出可验证安装路径或明确标注待配置。假安装器验证成功/失败/篡改/防重入。
+1.7accept 逐一审查以上6种Agent和Windows/Linux每项能力，补齐UI和服务端缺口，测试新建→继续原生ID→停止→重新打开、会话历史、权限隔离及一键安装。docs/AGENT-MATRIX.md 列每个Agent的检测/历史/新建/继续/管理/安装实测、模拟、不可用及依赖，禁止把不可用项写成支持。1.7-review及final-review再次核对矩阵。禁止读取开发机真实历史或凭证。
