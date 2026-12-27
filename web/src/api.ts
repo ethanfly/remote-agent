@@ -365,8 +365,8 @@ export const api = {
   cancelCall: (sessionId: string, callId: string) =>
     req<{ ok: boolean }>(`/api/v1/sessions/${sessionId}/calls/${callId}/cancel`, { method: 'POST' }),
 
-  listApprovals: (state?: string) =>
-    req<Approval[]>(`/api/v1/approvals${state ? `?state=${encodeURIComponent(state)}` : ''}`),
+  listApprovals: (state = '', target = '') =>
+    req<Approval[]>('/api/v1/approvals?' + new URLSearchParams({ state, target })),
   decideApproval: (id: string, decision: 'approved' | 'denied') =>
     req<Approval>(`/api/v1/approvals/${id}/decide`, {
       method: 'POST',

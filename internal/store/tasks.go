@@ -10,7 +10,19 @@ const taskSchema = `CREATE TABLE IF NOT EXISTS background_tasks (
  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, state TEXT NOT NULL,
  created BIGINT NOT NULL, revision BIGINT NOT NULL, details TEXT NOT NULL, payload TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS task_queue_idx ON background_tasks(state,created);
- CREATE INDEX IF NOT EXISTS task_owner_idx ON background_tasks(owner_id,created)`
+ CREATE INDEX IF NOT EXISTS task_owner_idx ON background_tasks(owner_id,created);
+ CREATE TABLE IF NOT EXISTS notification_claims(event_id TEXT PRIMARY KEY, created BIGINT NOT NULL)`
+
+func (s *Store) ClaimNotification(id string) bool {
+	now := time.Now()
+	_, _ = s.db.Exec(s.q("DELETE FROM notification_claims WHERE created < ?"), now.AddDate(0, -1, 0).UnixMilli())
+	result, err := s.db.Exec(s.q("INSERT INTO notification_claims(event_id,created) VALUES(?,?) ON CONFLICT(event_id) DO NOTHING"), id, now.UnixMilli())
+	if err != nil {
+		return false
+	}
+	count, err := result.RowsAffected()
+	return err == nil && count == 1
+}
 
 type TaskInput struct {
 	Steps               []string

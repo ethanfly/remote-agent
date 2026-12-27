@@ -121,7 +121,13 @@ func (s *Server) runTask(ctx context.Context, finish func(), t *store.Task) {
 	q := &s.tasks
 	q.Lock()
 	snapshot := *t
+	var elapsed int64
+	for _, step := range t.Plan {
+		elapsed += step.Elapsed
+	}
+	elapsed += time.Now().UnixMilli() - t.Plan[t.Done].Started
 	q.Unlock()
+	go s.watchLong(ctx, snapshot.Owner, snapshot.ID, elapsed)
 	reason := s.executeStep(ctx, snapshot)
 	q.Lock()
 	next := *t
@@ -149,6 +155,8 @@ func (s *Server) runTask(ctx context.Context, finish func(), t *store.Task) {
 	if err := s.store.SaveTask(&next, state, reason); err != nil {
 		q.recovering = true
 		slog.Error("task checkpoint failed", "task", t.ID, "err", err)
+	} else {
+		s.taskNotice(next)
 	}
 	delete(q.active, t.ID)
 	q.Unlock()
@@ -190,7 +198,7 @@ func taskTransition(state, action string) string {
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	owner := currentUser(r).ID
 	if r.Method == http.MethodGet {
-		list, err := s.store.Tasks(owner, r.URL.Query().Get("state"), "")
+		list, err := s.store.Tasks(owner, r.URL.Query().Get("state"), r.URL.Query().Get("id"))
 		if err != nil {
 			writeError(w, 500, "读取任务失败")
 			return
@@ -351,6 +359,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			s.coord.StopTurn(t.Session)
 		}
 	}
+	s.taskNotice(t)
 	writeJSON(w, 200, t)
 	go s.dispatchTasks()
 }

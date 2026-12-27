@@ -1,5 +1,6 @@
 ﻿import { useEffect, useRef, useState } from 'react'
 import { req } from './api'
+import { Notifications } from './Notifications'
 
 import { stepView, type Step } from './taskPlan'
 
@@ -21,6 +22,10 @@ const labels: Record<string, string> = { pause: '暂停', resume: '继续', canc
 export function TaskCenter({ session, model }: { session: string; model: string }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const [open, setOpen] = useState(false)
+  const [target, setTarget] = useState(() => new URLSearchParams(location.hash.slice(1)).get('task') || '')
+  useEffect(() => {
+    if (target) { dialog.current?.showModal(); setOpen(true) }
+  }, [target])
   const [filter, setFilter] = useState('')
   const [tasks, setTasks] = useState<Task[]>([])
   const [draft, setDraft] = useState('')
@@ -37,7 +42,7 @@ export function TaskCenter({ session, model }: { session: string; model: string 
     let timer: number
     async function load() {
       try {
-        const rows = await req<Task[]>('/api/v1/tasks?state=' + filter, { signal: controller.signal })
+        const rows = await req<Task[]>('/api/v1/tasks?state=' + filter + '&id=' + encodeURIComponent(target), { signal: controller.signal })
         if (!controller.signal.aborted) {
           setTasks(rows)
           setOffline(false)
@@ -49,7 +54,7 @@ export function TaskCenter({ session, model }: { session: string; model: string 
     }
     void load()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [open, filter, refresh])
+  }, [open, filter, refresh, target])
 
   async function submit(Action: string, task?: Task, Index?: number, Text?: string) {
     if (['retry', 'confirm'].includes(Action) && !window.confirm('当前步骤可能已执行部分操作。请核查会话，确认允许重新执行此步骤？')) return
@@ -84,6 +89,8 @@ export function TaskCenter({ session, model }: { session: string; model: string 
     <dialog ref={dialog} onClose={() => setOpen(false)} style={{ width: 'min(94vw, 480px)', maxHeight: '85dvh', overflow: 'auto', borderRadius: 14, border: '1px solid #8886', padding: 16, background: 'var(--surface)', color: 'var(--ink)' }}>
       <button className="btn btn-ghost" style={{ float: 'right' }} onClick={() => dialog.current?.close()}>关闭</button>
       <h3>后台任务</h3>
+      {target ? <button className="btn btn-ghost" onClick={() => { setTarget(''); history.replaceState(null, '', location.pathname + location.search) }}>查看全部任务</button> : <>
+      {open && <Notifications />}
       {session ? <>
         <textarea style={{ width: '100%' }} rows={4} disabled={busy} value={draft} onChange={e => { key.current = ''; setPlan([]); setDraft(e.target.value) }} placeholder="使用当前会话与主模型，每行一步，最多 20 步" />
         <button className="btn btn-ghost" disabled={busy || !draft.trim()} onClick={() => submit('plan')}>AI 生成计划</button>
@@ -106,6 +113,8 @@ export function TaskCenter({ session, model }: { session: string; model: string 
         <option value="">全部状态</option>
         {Object.entries(states).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
       </select> 最近 100 条
+      </>}
+      {target && !tasks.length && !offline && <p>正在查找任务，仅可查看本人任务</p>}
       {offline && <p role="alert">读取失败，正在重连</p>}
       {error && <p role="alert">{error}</p>}
       {tasks.map(t => <article key={t.ID} style={{ paddingBlock: 12, borderBottom: '1px solid #8885', overflowWrap: 'anywhere' }}>

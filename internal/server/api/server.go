@@ -14,7 +14,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/coder/websocket"
 	"github.com/go-chi/chi/v5"
@@ -41,17 +43,19 @@ const (
 )
 
 type Server struct {
-	cfg     *config.Config
-	store   *store.Store
-	hub     *hub.Hub
-	broker  *sse.Broker
-	tasks   taskQueue
-	coord   *agent.Coordinator
-	version string
-	logger  *slog.Logger
-	spaFS   fs.FS
-	router  chi.Router
-	alerts  *alert.Manager
+	notifyMu      sync.Mutex
+	notifications *http.Client
+	cfg           *config.Config
+	store         *store.Store
+	hub           *hub.Hub
+	broker        *sse.Broker
+	tasks         taskQueue
+	coord         *agent.Coordinator
+	version       string
+	logger        *slog.Logger
+	spaFS         fs.FS
+	router        chi.Router
+	alerts        *alert.Manager
 }
 
 func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, coord *agent.Coordinator, version string, spaFS fs.FS, logger *slog.Logger) *Server {
@@ -59,14 +63,15 @@ func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, co
 		logger = slog.Default()
 	}
 	s := &Server{
-		cfg:     cfg,
-		store:   st,
-		hub:     h,
-		broker:  broker,
-		coord:   coord,
-		version: version,
-		logger:  logger,
-		spaFS:   spaFS,
+		notifications: noticeClient,
+		cfg:           cfg,
+		store:         st,
+		hub:           h,
+		broker:        broker,
+		coord:         coord,
+		version:       version,
+		logger:        logger,
+		spaFS:         spaFS,
 	}
 	s.alerts = alert.New(st, broker, cfg, logger)
 
@@ -118,6 +123,7 @@ func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, co
 		},
 	})
 	coord.OutputSink = s.persistToolOutput
+	coord.ApprovalNotice = func(owner, id string) { go s.notify(owner, id, "approval", 0) }
 	h.SetUpdatePubKey(s.updatePublicKey())
 
 	s.router = s.buildRouter()
@@ -246,6 +252,8 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Post("/attachments", s.handleUploadAttachment)
 			pr.Get("/attachments/{id}", s.handleDownloadAttachment)
 			pr.Get("/tasks", s.handleTasks)
+			pr.Get("/notifications", s.handleNotifications)
+			pr.Post("/notifications", s.handleNotifications)
 			pr.Post("/tasks", s.handleTasks)
 			pr.Post("/sessions/{id}/messages", s.handlePostMessage)
 			pr.Post("/sessions/{id}/tool-run", s.handleToolRun)
@@ -1371,7 +1379,7 @@ func (s *Server) handleCancelCall(w http.ResponseWriter, r *http.Request) {
 // ---------- Approvals & Audit ----------
 
 func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.ListApprovalsForUser(r.Context(), currentUser(r), r.URL.Query().Get("state"))
+	list, err := s.store.ApprovalsWithTarget(r.Context(), currentUser(r), r.URL.Query().Get("state"), r.URL.Query().Get("target"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

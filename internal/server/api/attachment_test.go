@@ -541,6 +541,28 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			t.Fatal(status)
 		}
 	})
+	t.Run("Notifications", func(t *testing.T) {
+		endpoint := ts.URL + "/api/v1/notifications"
+		for _, tc := range []struct {
+			token, addr string
+			want        int
+		}{{tok, "https://127.0.0.1/a", 400}, {tok, "https://example.invalid/private-hook", 200}, {bobTok, "", 200}, {tok, "", 200}} {
+			method := "GET"
+			var body any
+			if tc.addr != "" {
+				method = "POST"
+				body = map[string]any{"Zone": "Asia/Singapore", "Minutes": 3, "Channels": map[string]string{"webhook": tc.addr}}
+			}
+			code, data := doJSON(t, hc, method, endpoint, tc.token, body)
+			if code != tc.want || bytes.Contains(data, []byte("private-hook")) || bytes.Contains(data, []byte("webhook")) != (tc.token == tok && code == 200) {
+				t.Fatalf("%d %s", code, data)
+			}
+		}
+		code, _ := doJSON(t, hc, "POST", endpoint, tok, map[string]any{"Zone": "UTC", "Minutes": 10, "Channels": map[string]string{"webhook": ""}})
+		if code != 200 {
+			t.Fatal(code)
+		}
+	})
 	t.Run("BackgroundTasks", func(t *testing.T) {
 		url := ts.URL + "/api/v1/tasks"
 		postTask := func(token string, body any, want int) store.Task {

@@ -284,7 +284,8 @@ export default function App() {
   const [meta, setMeta] = useState<Meta | null>(null)
   const [user, setUser] = useState<User | null>(null)
   const [booting, setBooting] = useState(true)
-  const [tab, setTab] = useState<Tab>('console')
+  const [approvalTarget, setApprovalTarget] = useState(() => new URLSearchParams(location.hash.slice(1)).get('approval'))
+  const [tab, setTab] = useState<Tab>(approvalTarget ? 'approvals' : 'console')
   const [theme, setTheme] = useState<Theme>(readInitialTheme)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
@@ -342,9 +343,9 @@ export default function App() {
   }, [])
 
   const refreshApprovals = useCallback(async () => {
-    const list = await api.listApprovals()
+    const list = await api.listApprovals('', approvalTarget || '')
     setApprovals(list)
-  }, [])
+  }, [approvalTarget])
 
   const refreshSessions = useCallback(async (devId?: string) => {
     const list = await api.listSessions(devId)
@@ -774,7 +775,8 @@ export default function App() {
                     <div className="page-desc">审查并批准需要授权的高风险远程操作</div>
                   </div>
                 </div>
-                <ApprovalsView approvals={approvals} onDecide={handleDecide} />
+                {approvalTarget && <button className="btn btn-ghost" onClick={() => { setApprovalTarget(null); window.history.replaceState(null, '', location.pathname + location.search) }}>查看全部审批</button>}
+                <ApprovalsView approvals={approvalTarget ? approvals.filter(a => a.id === approvalTarget) : approvals} onDecide={handleDecide} />
               </div>
             )}
             {tab === 'audit' && (

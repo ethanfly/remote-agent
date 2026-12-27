@@ -1046,6 +1046,10 @@ func (s *Store) GetApproval(ctx context.Context, id string) (*Approval, error) {
 }
 
 func (s *Store) ListApprovalsForUser(ctx context.Context, user *User, state string) ([]Approval, error) {
+	return s.ApprovalsWithTarget(ctx, user, state, "")
+}
+
+func (s *Store) ApprovalsWithTarget(ctx context.Context, user *User, state, target string) ([]Approval, error) {
 	var conds []string
 	var args []any
 	if user.Role != "admin" {
@@ -1067,7 +1071,12 @@ func (s *Store) ListApprovalsForUser(ctx context.Context, user *User, state stri
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
-	query += " ORDER BY a.created_at DESC LIMIT 100"
+	if target != "" {
+		query += " ORDER BY CASE WHEN a.id = ? THEN 0 ELSE 1 END, a.created_at DESC LIMIT 101"
+		args = append(args, target)
+	} else {
+		query += " ORDER BY a.created_at DESC LIMIT 100"
+	}
 
 	rows, err := s.db.QueryContext(ctx, s.q(query), args...)
 	if err != nil {

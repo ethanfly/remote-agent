@@ -47,14 +47,15 @@ type ResolvedLLM struct {
 }
 
 type Coordinator struct {
-	skills       map[string]skillEntry
-	recallHealth map[string]circuit
-	health       map[string]circuit
-	cfg          *config.Config
-	store        *store.Store
-	hub          *hub.Hub
-	broker       *sse.Broker
-	httpC        *http.Client
+	ApprovalNotice func(owner, id string)
+	skills         map[string]skillEntry
+	recallHealth   map[string]circuit
+	health         map[string]circuit
+	cfg            *config.Config
+	store          *store.Store
+	hub            *hub.Hub
+	broker         *sse.Broker
+	httpC          *http.Client
 
 	// OutputSink lets the API layer take ownership of bulky binary tool outputs
 	// (e.g. screen.capture JPEG payloads) and replace what gets persisted in the
@@ -376,6 +377,9 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 		}()
 
 		c.broker.PublishSession(sessionID, "approval_created", ap)
+		if c.ApprovalNotice != nil {
+			c.ApprovalNotice(user.ID, approvalID)
+		}
 		c.broker.BroadcastUsers("approval_created", ap)
 		_ = c.hub.NotifyApproval(context.Background(), device.ID, proto.ApprovalNotifyPayload{
 			ApprovalID:   ap.ID,

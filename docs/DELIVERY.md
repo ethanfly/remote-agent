@@ -1,5 +1,25 @@
 # Remote Agent 交付记录
 
+## 1.6d 任务与审批通知 · 2026-12-28（本地模拟通过）
+
+登录后进入控制台 → 任务 → 任务与审批通知。设置 PUBLIC_URL 为用户可访问的 HTTPS 站点根地址，保持服务端 SecretKey 稳定。internal/server/api/notifications.go 提供 GET/POST /api/v1/notifications，web/src/Notifications.tsx 支持逐项替换或移除。system_settings 按用户加密保存，密钥轮换前需迁移配置，否则原配置无法解密。启动时 internal/store/tasks.go 为 SQLite 和 PostgreSQL 增建 notification_claims 表，旧版回退可保留。版本号随 1.6 里程碑更新。
+
+| 能力 | 操作与实现 | 本地验证和边界 |
+| --- | --- | --- |
+| Web Push | 点订阅本机并保存，允许浏览器通知。api/webpush.go 使用 VAPID、aes128gcm，web/public/sw.js 处理显示与点击 | TestNotificationDelivery 检查加密信封和认证头，web/notifications.test.mjs 验证同源点击及非法片段。每用户保存一个订阅，移除停止服务端投递。浏览器实收待验 |
+| 企微 | 填群机器人完整 URL，发送 text.content | 本地 RoundTripper 验证目标和 errcode=0 |
+| 飞书 | 填无签名自定义机器人 URL，发送 content.text | 同测 code=0，签名机器人未支持 |
+| Telegram | 填 Bot Token、空格、Chat ID，通过 sendMessage 投递 | 同测 ok=true，TestNoticeLimits 验证业务拒绝 |
+| Bark | 填 api.day.app 设备 Key，POST /push 携带 url | 同测 code=200 |
+| Webhook | 填公网 HTTPS 443，接收 JSON 字段 Title、URL | 同测 2xx。连接时校验实际 IP，禁代理与重定向，TestNoticeLimits 覆盖回环、私网及非标准端口 |
+| 完成、失败 | api/tasks.go 在保存终态后通知任务所有者。分别完成任务、触发模型失败，查看通用标题与详情链接 | TestNotificationDelivery 模拟两种事件，BackgroundTasks 覆盖队列。取消不触发失败 |
+| 审批 | agent/runner.go 创建审批后通知请求人，链接进入 App.tsx 审批中心。按 ID 定位，store.go 保留设备授权过滤和原审批操作 | 模拟验证审批链接，真实设备审批与点击联调待验 |
+| 长任务 | 设置 1–1440 分钟，默认 10。每步开始读取阈值，按累计执行时长计时 | 模拟已超时、取消。执行中改阈值于下一步生效 |
+| 免打扰、去重 | 设置 Asia/Singapore 22:00 到 07:00，时段内丢弃。按用户、对象、事件和终态版本先占位，长任务每任务一次，记录保留一个月 | TestNoticeLimits 验证跨午夜边界，SQLite 重复事件仅投递一次。异步尽力发送，失败记日志，无自动补发 |
+| 授权、脱敏 | TaskCenter.tsx 按链接 ID 查询本人任务，审批复用登录用户权限。链接仅带对象 ID。配置 GET 只返回渠道状态和公钥等公开设置 | attachment_test.go 的 Notifications 验证两用户隔离、私网拒绝、隐藏密钥和移除。真机登录跳转待验 |
+
+go test ./internal/server/api -run 'TestNotice|TestNotification|TestAttachmentUploadAndMultimodalTurn/(Notifications|BackgroundTasks)' -count=2 通过。npm.cmd --prefix web run build、node --test web/notifications.test.mjs web/stream.test.mjs web/performance.test.mjs web/taskPlan.test.mjs（9 项）、go vet ./...、git diff --check 通过。GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入被拒。go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 BitBlt 截屏失败和 HTTP 502 未通过，见 bin/test16d-all.log。仅排除这两项后通过，见 bin/test16d-rest.log。待验交互 Windows 桌面、PostgreSQL、Linux 实机和手机。全部渠道使用本地模拟，未向外部服务发消息。
+
 ## 1.5-review · 2026-12-28
 
 以下为本轮复核结果，各小节保留原始验收步骤、条件和历史数据。服务端和执行端 main.Version、Makefile、scripts/build.ps1、scripts/release.ps1、Web 包及锁文件和上传版本占位值统一为 1.5.0。README 补充升级、回退及操作说明。沿用启动时的 messages.trace_json 增量迁移。
