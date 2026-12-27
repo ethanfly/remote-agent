@@ -1,5 +1,21 @@
 # Remote Agent 交付记录
 
+## 1.5-review · 2026-12-28
+
+以下为本轮复核结果，各小节保留原始验收步骤、条件和历史数据。服务端和执行端 main.Version、Makefile、scripts/build.ps1、scripts/release.ps1、Web 包及锁文件和上传版本占位值统一为 1.5.0。README 补充升级、回退及操作说明。沿用启动时的 messages.trace_json 增量迁移。
+
+| 项目 | 本轮核对与修复 | 实测与边界 |
+| --- | --- | --- |
+| 1.5a | agent/stream.go 按非流 JSON 的每次读取进度重置空闲时限，拒绝流式非函数工具。 | TestNonStreamIdleProgress、TestStreamFragments、TestModelTimeouts、TestModelFallback 通过。附件集成覆盖停止、权限和部分文本。真实供应商待测。 |
+| 1.5b | 核对 App.tsx 单次确认、server.go 备用配置匹配、recovery.go 尝试记录与退避、runner.go 续写工具限制。 | TestRecovery 和附件集成通过，含取消退避、熔断探测、缓存用量。手机确认和多实例待测。 |
+| 1.5c | 复核 context.go 预算、摘要和成组裁剪，runner.go 记忆降级、依赖缓存和命令路径。 | TestContextPacking、TestContextBatch、TestContextIsolation 及本地 MCP 集成通过。外部记忆和真实设备并发待测。 |
+| 1.5d | store/history.go 保留空正文用户消息。useHistory.ts 在历史返回前收到 tool_start 时按 ID 插入或更新。events.ts 保留最近有效游标。 | History 新增纯图片分页校验通过。stream.test.mjs 覆盖无 ID 事件后恢复，SSE 重放、拥塞测试通过。工具启动与分页交错、虚拟滚动待浏览器实测。 |
+| 1.5e | 按下文 Performance 命令复跑，Windows 回环每项 20 次，见 bin/review15-perf.log。 | P95 毫秒为确认 1.033、准备 2.168、转发 0.527、全量 31.466、分页 3.022、快照 3.201、重放 1.504。Node 3.002 秒输入 193 次，刷新 32 次即 10.66 Hz。手机绘制、内网首屏、弱网恢复待测。 |
+
+本轮 npm.cmd --prefix web run build、node --test web/stream.test.mjs web/performance.test.mjs（6 项）、node --check web/measure-paint.js、go vet ./...、git diff --check 通过。GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./... 退出 0，Go 提示用户目录模块版本缓存写入被拒绝。PostgreSQL、Linux 实机和反向代理待验。
+
+go test ./... 退出 1，见 bin/review15.log。TestScreenCapturePrimary 在 BitBlt 失败，TestEndToEndControlPlaneAndDaemon 同一原因返回 HTTP 502，后续步骤未执行。仅排除这两项的 go test ./... -skip '^(TestScreenCapturePrimary|TestEndToEndControlPlaneAndDaemon)$' 退出 0，见 bin/review15-rest.log。需在可交互 Windows 桌面复测这两项。
+
 ## 1.5a 模型流式响应与整轮停止 · 2026-12-28
 
 本单元代码和本地专项验证完成。沿用现有消息表和最终 message 事件，SQLite 和 PostgreSQL 均无需迁移。版本元数据随 1.5 里程碑统一更新。

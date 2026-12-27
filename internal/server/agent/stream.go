@@ -213,8 +213,23 @@ func (c *Coordinator) requestModel(parent context.Context, llm *ResolvedLLM, bod
 	}
 	idle()
 	var parsed chatCompletionResp
-	raw, err := io.ReadAll(reader)
-	if err != nil || json.Unmarshal(raw, &parsed) != nil {
+	var payload bytes.Buffer
+	buf := make([]byte, 32768)
+	for {
+		n, readErr := reader.Read(buf)
+		if n > 0 {
+			idle()
+			payload.Write(buf[:n])
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return errIncomplete
+		}
+	}
+	raw := payload.Bytes()
+	if json.Unmarshal(raw, &parsed) != nil {
 		return errIncomplete
 	}
 	if parsed.Error != nil {
@@ -311,7 +326,7 @@ func readStream(reader io.Reader, result *chatMsg, emit func(string), idle func(
 				emit(delta)
 			}
 			for _, part := range choice.Delta.Calls {
-				if part.Index < 0 || part.Index >= 128 {
+				if part.Index < 0 || part.Index >= 128 || (part.Type != "" && part.Type != "function") {
 					return errIncomplete
 				}
 				for len(result.ToolCalls) <= part.Index {

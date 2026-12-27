@@ -80,6 +80,8 @@ test('断网、后台恢复携带游标，去重并释放监听', async t => {
   assert.equal(streams[1].url, '/events?after=1')
   send(streams[1], '1')
   send(streams[1], '2')
+  assert.deepEqual(received, ['1', '2'])
+  send(streams[1], '')
   page.hidden = true
   page.dispatchEvent(new Event('visibilitychange'))
   page.hidden = false
@@ -89,5 +91,5 @@ test('断网、后台恢复携带游标，去重并释放监听', async t => {
   browser.dispatchEvent(new Event('online'))
   send(streams[2], '3')
   assert.equal(streams.length, 3)
-  assert.deepEqual(received, ['1', '2'])
+  assert.deepEqual(received, ['1', '2', ''])
 })

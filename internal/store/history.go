@@ -9,7 +9,8 @@ import (
 // Select only keys before fetching payloads. Tool messages duplicate call output.
 func (s *Store) History(ctx context.Context, id string, ts int64, before string, limit int) ([]Message, []ToolCallRecord, string, error) {
 	rows, err := s.db.QueryContext(ctx, s.q(`SELECT id, created_at, kind FROM (
- SELECT id, created_at, 'm' AS kind FROM messages WHERE session_id=? AND role IN ('user','assistant') AND (content<>'' OR trace_json<>'')
+ SELECT id, created_at, 'm' AS kind FROM messages WHERE session_id=? AND
+ (role='user' OR (role='assistant' AND (content<>'' OR trace_json<>'')))
  UNION ALL SELECT id, created_at, 't' AS kind FROM tool_calls WHERE session_id=?
  ) AS timeline WHERE created_at < ? OR (created_at = ? AND id < ?) ORDER BY created_at DESC,id DESC LIMIT ?`), id, id, ts, ts, before, limit+1)
 	if err != nil {

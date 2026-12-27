@@ -440,6 +440,14 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 		if status != 200 || !bytes.Contains(data, []byte("same-time")) || bytes.Contains(data, []byte("z-call")) {
 			t.Fatalf("second page %s", data)
 		}
+		imageOnly := store.Message{ID: "image-only", SessionID: cs.ID, Role: "user", Attachments: []store.Attachment{imgAtt}, CreatedAt: stamp + 1}
+		if err := st.AppendMessage(ctx, &imageOnly); err != nil {
+			t.Fatal(err)
+		}
+		status, data = doJSON(t, hc, "GET", endpoint+"?limit=1", tok, nil)
+		if status != 200 || !bytes.Contains(data, []byte(imageOnly.ID)) || !bytes.Contains(data, []byte(imgAtt.ID)) {
+			t.Fatalf("image-only page %d %s", status, data)
+		}
 		status, data = doJSON(t, hc, "GET", endpoint+"?output=z-call", tok, nil)
 		if status != 200 || !bytes.Contains(data, []byte("lazy-output")) {
 			t.Fatal(status, string(data))

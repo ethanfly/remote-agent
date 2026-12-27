@@ -123,7 +123,7 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
     })
     es.addEventListener('tool_start', (e) => {
       const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
-      setCalls((prev) => prev.map((c) => (c.id === tc.id ? { ...c, ...tc, output_text: '' } : c)))
+      setCalls(prev => combineRows(prev, [{ ...tc, output_text: '' }]))
     })
     es.addEventListener('tool_chunk', (e) => {
       const ch = JSON.parse((e as MessageEvent).data) as { call_id: string; data: string }

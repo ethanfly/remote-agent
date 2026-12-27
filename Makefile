@@ -1,6 +1,6 @@
 .PHONY: web test build-windows build-linux build-all clean
 
-VERSION ?= 1.0.0
+VERSION ?= 1.5.0
 
 web:
 	cd web && npm install && npm run build

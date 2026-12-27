@@ -35,7 +35,7 @@ export function connectEvents(path: string, status: (value: string) => void = ()
       const frame = event as MessageEvent
       if (source !== stream || (frame.lastEventId && cursor === frame.lastEventId)) return
       handler(frame)
-      cursor = frame.lastEventId
+      if (frame.lastEventId) cursor = frame.lastEventId
     }))
   }
   document.addEventListener('visibilitychange', start)

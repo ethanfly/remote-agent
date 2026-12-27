@@ -26,6 +26,7 @@ data: [DONE]
 		body  string
 		valid bool
 	}{
+		{strings.Replace(input, `"index":1`, `"index":1,"type":"custom"`, 1), false},
 		{input, true}, {firstEvent, false}, {strings.Replace(input, "1}", "1", 1), false}, {strings.Replace(input, "tool_calls\"}]}", "length\"}]}", 1), false},
 	} {
 		var result chatMsg
@@ -58,6 +59,22 @@ func TestModelFallback(t *testing.T) {
 	}
 	if !errors.Is(modelError(429, []byte("image not supported")), errLimited) || !errors.Is(modelError(400, []byte("image not supported")), errVision) {
 		t.Fatal("classification")
+	}
+}
+
+func TestNonStreamIdleProgress(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, part := range []string{`{"choices":[`, `{"message":`, `{"content":`, `"完成"}}]}`} {
+			fmt.Fprint(w, part)
+			w.(http.Flusher).Flush()
+			time.Sleep(60 * time.Millisecond)
+		}
+	}))
+	defer server.Close()
+	c := NewCoordinator(&config.Config{LLMIdleTimeout: 160 * time.Millisecond}, nil, nil, nil)
+	result, err := c.callLLM(context.Background(), &ResolvedLLM{BaseURL: server.URL}, nil, nil, func(string) {})
+	if err != nil || result.Content != "完成" {
+		t.Fatal(result, err)
 	}
 }
 

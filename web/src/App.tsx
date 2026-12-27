@@ -2852,7 +2852,7 @@ function PublishAgentModal({
         <div className="row" style={{ gap: 10, marginTop: 14 }}>
           <div className="field" style={{ flex: 1, marginBottom: 0 }}>
             <label>版本号</label>
-            <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder={serverVersion ? serverVersion.replace(/^v/, '') : '1.4.0'} />
+            <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder={serverVersion ? serverVersion.replace(/^v/, '') : '1.5.0'} />
           </div>
           <div className="field" style={{ width: 120, marginBottom: 0 }}>
             <label>平台</label>
