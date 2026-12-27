@@ -92,3 +92,29 @@ Windows 本地使用工作树 bin 下的 Go 构建缓存和临时目录，关闭
 - go test ./... 失败，bin/test15d.log 记录 TestScreenCapturePrimary 的 Windows BitBlt 失败及 TestEndToEndControlPlaneAndDaemon 截屏 HTTP 502。go test ./... -skip "^(TestScreenCapturePrimary|TestEndToEndControlPlaneAndDaemon)$" 通过。两项待交互桌面复验。
 - npm.cmd --prefix web run build、node --test web/stream.test.mjs（5 项）、go vet ./...、git diff --check 通过。GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./... 退出码 0，Go 提示用户目录模块版本缓存写入拒绝访问。
 - 沿用既有表及配置，无数据库迁移，版本元数据随 1.5 里程碑统一更新。重启或跨实例超出重放窗口时重新取持久状态，尚未落库的分片只在原进程保留。未实测 PostgreSQL、Linux 实机、多实例、反向代理、真实弱网及手机后台恢复。性能指标留待 1.5e 实测。
+
+## 1.5e 可复现性能基准 · 2026-12-28
+
+Windows amd64，Go 1.27.4，Node 24.19.0。internal/server/api/attachment_test.go 和 performance_test.go 复用鉴权 HTTP、实际 Coordinator、内存 SQLite、SSE 和回环模型。单会话串行 20 轮，沿用附件测试已有历史，模型解码请求后立即写首段，延迟 120 ms 结束。随后追加 2000 条每条 1020 字节的中文正文，串行测 20 组历史与恢复。每项按升序取第 10、19、20 个值，单位 ms。计时器报告的 0 表示低于可辨精度。同版本路径对照，未运行旧版本，未采集线上数据。
+
+| 目标 | 本地验收路径与对照 | P50 / P95 / 最大值 | 状态 |
+| --- | --- | --- | --- |
+| 反馈 <100 ms | POST messages 到收到 202，整轮到 agent_done 对照为 122.254 / 122.848 / 123.375 | 0.524 / 1.033 / 1.057 | 接口通过，点击反馈待测 |
+| 本地预处理 P95 <300 ms | 同一起点到本地模型写首段前，含回环传输和请求解码，外部依赖无等待 | 2.058 / 2.582 / 2.598 | 通过，长历史追加前测量 |
+| 首段转发 <100 ms | 模型写入前到客户端读到含首段正文的 assistant_delta | 0 / 0.512 / 0.517 | 通过 |
+| 长会话内网首屏 <1 s | 全量 GET 并解码 20.158 / 32.510 / 51.661，limit=50 为 2.506 / 3.044 / 3.085，检查最新 ID。右栏含建立 SSE 和快照 | 3.031 / 3.545 / 4.034 | 回环通过，内网绘制待测 |
+| 重连恢复 <3 s | 断开后发布事件，带有效游标重新请求到收到新 ID 和数据。失效游标走上一行快照恢复 | 0 / 1.503 / 1.504 | 回环通过，浏览器退避与弱网待测 |
+| 输出 10–20 Hz | web/performance.test.mjs 调用 src/stream.ts 的 batchChunks，每次请求等待 5 ms。单次 3.010 s 实际 195 次输入，逐片更新对应 64.78 Hz，合并后 32 次，末次手动刷新另计并核对全文 | 10.63 Hz，首次回调 85.79 ms | Node 通过，屏幕帧率待测 |
+
+在工作树根目录用 PowerShell 运行，性能阈值测试单独执行以降低负载干扰。Go 基准超限会失败，快照恢复按更严格的首屏阈值验收。
+
+~~~powershell
+$env:REMOTE_AGENT_PERF15 = '1'
+go test ./internal/server/api -run 'TestAttachmentUploadAndMultimodalTurn/Performance' -count=1 -v
+Remove-Item Env:REMOTE_AGENT_PERF15
+node --test web/stream.test.mjs web/performance.test.mjs
+~~~
+
+浏览器复测入口为 web/measure-paint.js，在隔离的测试页面 DevTools Snippets 运行。保持前台，用有效输入点击发送，记录提交至按钮禁用或停止按钮出现后的双动画帧。切换到末条可见正文含 PERF-LAST 的 2000 条测试会话，记录点击到标记进入视口。将该标签离线，在另一测试客户端追加含 PERF-REPLAY 的消息，再上线，记录 online 到新标记进入视口。每组使用新的测试会话，重复 20 次，记录设备、浏览器、网络延迟、最大值及超时。双帧为绘制近似，实际帧用 Performance 时间线核对。调用 window.stopAgentPaintProbe() 结束。脚本仅完成 node --check，未实测手机、内网、代理、真实模型、PostgreSQL 和 Linux 实机。
+
+本地使用 bin/go-cache 和 bin 临时目录、GOPROXY=off、进程 PATH 排除 WindowsApps。专项通过，前端 6 项通过，npm.cmd --prefix web run build、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入提示拒绝访问。go test ./... 失败，bin/test15e.log 中 TestScreenCapturePrimary 报 BitBlt 失败，TestEndToEndControlPlaneAndDaemon 截屏 HTTP 502，待交互桌面复测。仅排除上述两项后回归通过，见 bin/test15e-rest.log。基准无需数据库迁移，版本元数据随 1.5 里程碑统一更新。

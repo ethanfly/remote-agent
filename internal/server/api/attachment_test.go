@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,7 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 
 	blockTool := make(chan struct{}, 1)
 	stopStream := make(chan struct{})
+	firstChunk := make(chan time.Time, 1)
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Tools    []json.RawMessage
@@ -44,6 +46,19 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if n := len(body.Messages); n > 0 && containsAll(string(body.Messages[n-1].Content), "perf15-probe") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			select {
+			case firstChunk <- time.Now():
+			default:
+				t.Error("unexpected repeated model request")
+			}
+			io.WriteString(w, "data: "+`{"choices":[{"delta":{"content":"首段"}}]}`+"\n\n")
+			w.(http.Flusher).Flush()
+			time.Sleep(120 * time.Millisecond)
+			io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
 		if len(body.Messages) > 0 && containsAll(string(body.Messages[len(body.Messages)-1].Content), "仅输出文字") {
 			if len(body.Tools) > 0 {
 				t.Error("resume exposed tools")
@@ -440,6 +455,11 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			}
 		}
 	})
+	if os.Getenv("REMOTE_AGENT_PERF15") == "1" {
+		t.Run("Performance", func(t *testing.T) {
+			measurePerformance(t, hc, endpoint, tok, st, cs.ID, broker, coord, firstChunk)
+		})
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if !llmSawImageURL || !llmSawFileText {
