@@ -1,0 +1,312 @@
+package agent
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptrace"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Keep explicitly configured local model servers usable. Check the resolved
+// address at dial time so DNS cannot redirect a model request to metadata.
+func modelClient() *http.Client {
+	dialer := &net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return err
+		}
+		ip := net.ParseIP(strings.Split(host, "%")[0])
+		if ip == nil || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return errors.New("禁止访问此模型地址")
+		}
+		return nil
+	}}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = dialer.DialContext
+	transport.TLSHandshakeTimeout = 0 // the connection phase includes TLS
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func (c *Coordinator) BeginTurn(id string) (context.Context, func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.turns[id] != nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.turns[id] = cancel
+	return ctx, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.turns, id)
+		cancel()
+	}
+}
+func (c *Coordinator) StopTurn(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cancel := c.turns[id]
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
+}
+func (c *Coordinator) TurnActive(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.turns[id] != nil
+}
+
+var (
+	errVision     = errors.New("模型不支持图片输入")
+	errStopped    = errors.New("已停止本轮执行")
+	errStream     = errors.New("模型不支持流式请求")
+	errIncomplete = errors.New("模型响应中断或格式不完整")
+	errLimited    = errors.New("模型请求受限，请稍后再试")
+)
+
+func modelError(status int, raw []byte) error {
+	msg := strings.ToLower(string(raw))
+	if status == 429 || strings.Contains(msg, "rate_limit") || strings.Contains(msg, "rate limit") {
+		return errLimited
+	}
+	if status == 408 || status == 504 {
+		return fmt.Errorf("模型服务超时 (HTTP %d)", status)
+	}
+	if status == 401 || status == 403 {
+		return fmt.Errorf("模型访问被拒绝 (HTTP %d)", status)
+	}
+	if status == 400 || status == 422 || status == 200 {
+		unsupported := strings.Contains(msg, "support") || strings.Contains(msg, "not allowed") || strings.Contains(msg, "unknown parameter") || strings.Contains(msg, "only text")
+		if (unsupported || strings.Contains(msg, "does not accept")) && (strings.Contains(msg, "vision") || strings.Contains(msg, "image") || strings.Contains(msg, "multimodal")) {
+			return errVision
+		}
+		if (unsupported || strings.Contains(msg, "must be false")) && strings.Contains(msg, "stream") {
+			return errStream
+		}
+	}
+	return fmt.Errorf("模型服务错误 (HTTP %d)", status)
+}
+
+func timeoutOr(value time.Duration, seconds int) time.Duration {
+	if value > 0 {
+		return value
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func (c *Coordinator) callLLM(parent context.Context, llm *ResolvedLLM, msgs []chatMsg, tools []map[string]any, emit func(string)) (*chatMsg, error) {
+	ctx, stop := context.WithTimeoutCause(parent, timeoutOr(c.cfg.LLMTotalTimeout, 600), errors.New("模型总时限超时"))
+	defer stop()
+	body := chatCompletionReq{Model: llm.Model, Messages: msgs, Tools: tools, Stream: true}
+	if llm.Temperature > 0 {
+		body.Temperature = &llm.Temperature
+	}
+	if llm.MaxTokens > 0 {
+		body.MaxTokens = llm.MaxTokens
+	}
+	result := &chatMsg{Role: "assistant", Content: ""}
+	err := c.requestModel(ctx, llm, body, result, emit)
+	if errors.Is(err, errStream) && result.Content == "" && len(result.ToolCalls) == 0 && ctx.Err() == nil {
+		body.Stream = false
+		err = c.requestModel(ctx, llm, body, result, emit)
+	}
+	if parent.Err() != nil {
+		return result, errStopped
+	}
+	return result, err
+}
+
+func (c *Coordinator) requestModel(parent context.Context, llm *ResolvedLLM, body chatCompletionReq, result *chatMsg, emit func(string)) (err error) {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	var mu sync.Mutex
+	var timer *time.Timer
+	var generation int
+	arm := func(d time.Duration, label string) {
+		mu.Lock()
+		defer mu.Unlock()
+		generation++
+		current := generation
+		if timer != nil {
+			timer.Stop()
+		}
+		if d == 0 {
+			return
+		}
+		timer = time.AfterFunc(d, func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if generation == current {
+				cancel(errors.New(label))
+			}
+		})
+	}
+	defer func() {
+		arm(0, "")
+		if ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+	}()
+	arm(timeoutOr(c.cfg.LLMConnectTimeout, 10), "模型连接超时")
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		arm(timeoutOr(c.cfg.LLMFirstTimeout, 180), "模型首响应超时")
+	}}
+	endpoint := strings.TrimRight(llm.BaseURL, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), "POST", endpoint, bytes.NewReader(data))
+	if err != nil || req.URL.User != nil || req.URL.Hostname() == "" || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return errors.New("模型地址无效")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key := strings.TrimSpace(llm.APIKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := c.httpC.Do(req)
+	if err != nil {
+		return errors.New("模型连接失败")
+	}
+	defer resp.Body.Close()
+	reader := bufio.NewReader(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return errLimited
+	}
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(reader, 65536))
+		return modelError(resp.StatusCode, raw)
+	}
+	idle := func() { arm(timeoutOr(c.cfg.LLMIdleTimeout, 90), "模型流空闲超时") }
+	first, err := reader.Peek(1)
+	if err != nil {
+		return errIncomplete
+	}
+	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") || first[0] == 'd' || first[0] == ':' {
+		return readStream(reader, result, emit, idle)
+	}
+	idle()
+	var parsed chatCompletionResp
+	raw, err := io.ReadAll(reader)
+	if err != nil || json.Unmarshal(raw, &parsed) != nil {
+		return errIncomplete
+	}
+	if parsed.Error != nil {
+		return modelError(200, raw)
+	}
+	if len(parsed.Choices) == 0 {
+		return errIncomplete
+	}
+	choice := parsed.Choices[0]
+	*result = choice.Message
+	result.Role = "assistant"
+	return validateCalls(result, choice.FinishReason)
+}
+
+func validateCalls(msg *chatMsg, finish string) error {
+	if finish == "length" {
+		return errors.New("模型输出达到长度上限")
+	}
+	if finish == "content_filter" {
+		return errors.New("模型输出被内容过滤器拦截")
+	}
+	if finish != "" && finish != "stop" && finish != "tool_calls" {
+		return errIncomplete
+	}
+	seen := map[string]bool{}
+	for _, call := range msg.ToolCalls {
+		args := strings.TrimSpace(call.Function.Arguments)
+		if (call.Type != "" && call.Type != "function") || call.ID == "" || seen[call.ID] || call.Function.Name == "" || !strings.HasPrefix(args, "{") || !json.Valid([]byte(args)) {
+			return errIncomplete
+		}
+		seen[call.ID] = true
+	}
+	if len(msg.ToolCalls) == 0 && (msg.Content == nil || msg.Content == "" || finish == "tool_calls") {
+		return errIncomplete
+	}
+	return nil
+}
+
+type streamFrame struct {
+	Error   json.RawMessage
+	Choices []struct {
+		Index  int
+		Finish string `json:"finish_reason"`
+		Delta  struct {
+			Content string
+			Calls   []struct {
+				Index int
+				toolCall
+			} `json:"tool_calls"`
+		}
+	}
+}
+
+func readStream(reader io.Reader, result *chatMsg, emit func(string), idle func()) error {
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(nil, 4<<20)
+	var text strings.Builder
+	defer func() { result.Content = text.String() }()
+	finish := ""
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(line[5:])
+		if data == "[DONE]" {
+			result.Content = text.String()
+			return validateCalls(result, finish)
+		}
+		var frame streamFrame
+		if json.Unmarshal([]byte(data), &frame) != nil {
+			return errIncomplete
+		}
+		if len(frame.Error) > 0 && string(frame.Error) != "null" {
+			return modelError(200, frame.Error)
+		}
+		for _, choice := range frame.Choices {
+			if choice.Index != 0 {
+				continue
+			}
+			if finish != "" {
+				return errIncomplete
+			}
+			idle()
+			if delta := choice.Delta.Content; delta != "" {
+				text.WriteString(delta)
+				emit(delta)
+			}
+			for _, part := range choice.Delta.Calls {
+				if part.Index < 0 || part.Index >= 128 {
+					return errIncomplete
+				}
+				for len(result.ToolCalls) <= part.Index {
+					result.ToolCalls = append(result.ToolCalls, toolCall{Type: "function"})
+				}
+				call := &result.ToolCalls[part.Index]
+				call.ID += part.ID
+				call.Function.Name += part.Function.Name
+				call.Function.Arguments += part.Function.Arguments
+			}
+			finish = choice.Finish
+		}
+	}
+	if scanner.Err() == nil && finish != "" {
+		result.Content = text.String()
+		return validateCalls(result, finish)
+	}
+	return errIncomplete
+}

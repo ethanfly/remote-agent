@@ -309,7 +309,7 @@ export const api = {
   createSession: (device_id: string, title?: string) =>
     req<ChatSession>('/api/v1/sessions', { method: 'POST', body: JSON.stringify({ device_id, title }) }),
   getSession: (id: string) =>
-    req<{ session: ChatSession; device: Device; messages: Message[]; tool_calls: ToolCallRecord[] }>(
+    req<{ session: ChatSession; device: Device; turn_active?: boolean; messages: Message[]; tool_calls: ToolCallRecord[] }>(
       `/api/v1/sessions/${id}`
     ),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/v1/sessions/${id}`, { method: 'DELETE' }),
@@ -355,6 +355,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ tool, args }),
     }),
+  stopTurn: (sessionId: string) =>
+    req<{ cancelled: boolean }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' }),
+
   cancelCall: (sessionId: string, callId: string) =>
     req<{ ok: boolean }>(`/api/v1/sessions/${sessionId}/calls/${callId}/cancel`, { method: 'POST' }),
 

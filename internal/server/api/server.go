@@ -245,6 +245,7 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Get("/attachments/{id}", s.handleDownloadAttachment)
 			pr.Post("/sessions/{id}/messages", s.handlePostMessage)
 			pr.Post("/sessions/{id}/tool-run", s.handleToolRun)
+			pr.Post("/sessions/{id}/stop", s.handleStopTurn)
 			pr.Post("/sessions/{id}/calls/{callID}/cancel", s.handleCancelCall)
 			pr.Get("/sessions/{id}/events", s.handleSessionSSE)
 
@@ -1160,10 +1161,11 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		d.Status = "offline"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session":    cs,
-		"device":     d,
-		"messages":   msgs,
-		"tool_calls": calls,
+		"session":     cs,
+		"device":      d,
+		"turn_active": s.coord.TurnActive(cs.ID),
+		"messages":    msgs,
+		"tool_calls":  calls,
 	})
 }
 
@@ -1245,9 +1247,17 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	ctx, finish := s.coord.BeginTurn(cs.ID)
+	if finish == nil {
+		writeError(w, http.StatusConflict, "当前会话正在执行，请先停止")
+		return
+	}
 	_ = s.store.BindAttachmentsToMessage(r.Context(), user.ID, req.AttachmentIDs, cs.ID)
 
-	go s.coord.RunAgentTurnWithAttachments(context.Background(), user, d, cs, content, req.ModelID, atts)
+	go func() {
+		defer finish()
+		s.coord.RunAgentTurnWithAttachments(ctx, user, d, cs, content, req.ModelID, atts)
+	}()
 	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
 }
 
@@ -1276,6 +1286,18 @@ func (s *Server) handleToolRun(w http.ResponseWriter, r *http.Request) {
 		_, _ = s.coord.ExecuteTool(context.Background(), user, d, cs.ID, req.Tool, req.Args)
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+}
+
+func (s *Server) handleStopTurn(w http.ResponseWriter, r *http.Request) {
+	cs, _, role, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if !role.CanOperate() {
+		writeError(w, http.StatusForbidden, "operator role required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": s.coord.StopTurn(cs.ID)})
 }
 
 func (s *Server) handleCancelCall(w http.ResponseWriter, r *http.Request) {

@@ -1,3 +1,4 @@
+import { mergeAssistant } from './stream'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import {
@@ -372,22 +373,6 @@ export default function App() {
     [activeSessionId, activeDeviceId, refreshSessions, flash]
   )
 
-  const loadSessionDetail = useCallback(async (sid: string) => {
-    if (!sid) {
-      setMessages([])
-      setCalls([])
-      return
-    }
-    const detail = await api.getSession(sid)
-    setMessages((prev) => {
-      const pendingOpt = prev.filter(
-        (m) => m.id.startsWith('opt-') && !detail.messages.some((dm) => dm.role === 'user' && dm.content === m.content)
-      )
-      return pendingOpt.length ? [...detail.messages, ...pendingOpt] : detail.messages
-    })
-    setCalls(detail.tool_calls)
-  }, [])
-
   const autoCreatedSessionRef = useRef<string>('')
   useEffect(() => {
     const handler = (e: Event) => {
@@ -516,10 +501,38 @@ export default function App() {
     } else {
       setAgentBusy({ active: false, label: '' })
       setMemoryHint('')
-      loadSessionDetail(activeSessionId).catch(() => {})
+      setMessages([])
+      setCalls([])
     }
     const es = new EventSource(`/api/v1/sessions/${activeSessionId}/events`, { withCredentials: true })
+    let revision = 0
+    let requestNumber = 0
+    const refreshDetail = async () => {
+      const request = ++requestNumber
+      const current = revision
+      const detail = await api.getSession(activeSessionId)
+      if (request !== requestNumber || es.readyState === EventSource.CLOSED) return
+      if (current === revision && detail.turn_active !== undefined) {
+        setAgentBusy({ active: detail.turn_active, label: 'Agent' })
+      }
+      setMessages(prev => {
+        const ids = new Set(detail.messages.map(m => m.id))
+        const pending = prev.filter(m => m.session_id === activeSessionId && !ids.has(m.id) &&
+          (!m.id.startsWith('opt-') || !detail.messages.some(dm => dm.role === 'user' && dm.content === m.content)))
+        return [...detail.messages, ...pending]
+      })
+      setCalls(prev => current === revision ? detail.tool_calls : prev)
+    }
+    if (!isAutoCreated) void refreshDetail().catch(() => {})
+    es.onopen = () => { void refreshDetail().catch(() => {}) }
+    es.addEventListener('assistant_delta', event => {
+      revision++
+      setAgentBusy(cur => cur.active ? cur : { active: true, label: 'Agent' })
+      const part = JSON.parse((event as MessageEvent).data) as Message
+      setMessages(prev => mergeAssistant(prev, part, true))
+    })
     es.addEventListener('agent_start', (e) => {
+      revision++
       const d = JSON.parse((e as MessageEvent).data) as { model_name?: string; model?: string }
       setAgentBusy({ active: true, label: d.model_name || d.model || 'Agent' })
       setMemoryHint('')
@@ -529,6 +542,7 @@ export default function App() {
       if (d.count) setMemoryHint(`已召回 ${d.count} 条 OpenViking 记忆`)
     })
     es.addEventListener('agent_done', () => {
+      revision++
       setAgentBusy({ active: false, label: '' })
       refreshSessions(activeDeviceId).catch(() => {})
     })
@@ -538,6 +552,7 @@ export default function App() {
     es.addEventListener('message', (e) => {
       const msg = JSON.parse((e as MessageEvent).data) as Message
       setMessages((prev) => {
+        if (msg.role === 'assistant') return mergeAssistant(prev, msg, false)
         if (prev.some((m) => m.id === msg.id)) return prev
         if (msg.role === 'user') {
           const optIdx = prev.findIndex((m) => m.id.startsWith('opt-') && m.content === msg.content)
@@ -569,7 +584,7 @@ export default function App() {
       setCalls((prev) => prev.map((c) => (c.id === tc.id ? tc : c)))
     })
     return () => es.close()
-  }, [user, activeSessionId, activeDeviceId, loadSessionDetail, refreshSessions])
+  }, [user, activeSessionId, activeDeviceId, refreshSessions])
 
   const pendingApprovals = useMemo(() => approvals.filter((a) => a.state === 'pending'), [approvals])
   const activeDevice = useMemo(() => devices.find((d) => d.id === activeDeviceId) || null, [devices, activeDeviceId])
@@ -1403,7 +1418,7 @@ function ConsoleView({
 
   const submitChat = async (text: string) => {
     const clean = text.trim()
-    if (sending) return
+    if (sending || agentBusy.active) return
     if (uploadingCount > 0) {
       flash('附件仍在上传中，请稍候...', 'info')
       return
@@ -1421,11 +1436,12 @@ function ConsoleView({
     setSending(true)
     const attIds = readyAtts.map((p) => p.attachment!.id)
     const attMeta: Attachment[] = readyAtts.map((p) => p.attachment!)
+    const optimisticId = `opt-${Date.now()}`
     const displayText = clean || (attMeta.some((a) => a.kind === 'image') ? '请查看我上传的图片。' : '请查看我上传的文件。')
     try {
       const sid = await ensureSession()
       const optMsg: Message = {
-        id: `opt-${Date.now()}`,
+        id: optimisticId,
         session_id: sid,
         role: 'user',
         content: displayText,
@@ -1440,11 +1456,9 @@ function ConsoleView({
       setPendingAtts([])
       rawFilesRef.current.clear()
       setPrompt('')
-      await refreshSessions()
-      window.setTimeout(() => {
-        setAgentBusy((cur) => (cur.active ? { active: false, label: '' } : cur))
-      }, 90000)
+      await refreshSessions().catch(() => {})
     } catch (err) {
+      setMessages(prev => prev.filter(m => m.id !== optimisticId))
       setAgentBusy({ active: false, label: '' })
       flash((err as Error).message, 'err')
     } finally {
@@ -1492,7 +1506,7 @@ function ConsoleView({
     { title: '代码搜索与分析', sub: '全局查找 TODO 或指定关键字并汇总', icon: <IconSearch size={15} />, q: '搜索当前工作目录里所有 TODO 注释并整理成清单' },
   ]
 
-  const canSend = !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && device.status === 'online'
+  const canSend = !agentBusy.active && !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && device.status === 'online'
 
   return (
     <div
@@ -1952,6 +1966,14 @@ function ConsoleView({
                   )}
                 </div>
 
+                {agentBusy.active ? (
+                  <button type="button" className="btn btn-danger" disabled={sending || !activeSessionId}
+                    onClick={() => api.stopTurn(activeSessionId).then(({ cancelled }) => {
+                      if (!cancelled) setAgentBusy({ active: false, label: '' })
+                    }).catch(err => flash(err.message, 'err'))}>
+                    停止
+                  </button>
+                ) : (
                 <button
                   type="submit"
                   className={`send-btn ${canSend ? 'ready' : ''}`}
@@ -1960,6 +1982,7 @@ function ConsoleView({
                 >
                   {uploadingCount > 0 ? <IconRefresh size={17} className="spin" /> : <IconArrowUp size={19} />}
                 </button>
+                )}
               </div>
             </form>
           ) : (

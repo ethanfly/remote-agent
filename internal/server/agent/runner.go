@@ -12,7 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+
 	"net/http"
 	"os"
 	"regexp"
@@ -61,6 +61,7 @@ type Coordinator struct {
 
 	mu       sync.Mutex
 	waiters  map[string]chan approvalResult
+	turns    map[string]context.CancelFunc
 	cancels  map[string]context.CancelFunc
 	mcpCache map[string]mcpCacheEntry
 }
@@ -82,7 +83,8 @@ func NewCoordinator(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse
 		store:    st,
 		hub:      h,
 		broker:   broker,
-		httpC:    &http.Client{Timeout: 180 * time.Second},
+		httpC:    modelClient(),
+		turns:    make(map[string]context.CancelFunc),
 		waiters:  make(map[string]chan approvalResult),
 		cancels:  make(map[string]context.CancelFunc),
 		mcpCache: make(map[string]mcpCacheEntry),
@@ -394,6 +396,7 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 			c.broker.PublishSession(sessionID, "tool_done", rec)
 			return rec, nil
 		case <-callCtx.Done():
+			_, _ = c.ResolveApproval(context.Background(), ap.ID, proto.ApprovalDenied, "system", "cancelled")
 			now := time.Now().UnixMilli()
 			_ = c.store.UpdateToolCallStatus(context.Background(), callID, proto.CallStatusCancelled, "", "cancelled while awaiting approval", nil, 0, now)
 			rec.Status = proto.CallStatusCancelled
@@ -586,6 +589,7 @@ type toolCall struct {
 }
 
 type chatCompletionReq struct {
+	Stream      bool             `json:"stream,omitempty"`
 	Model       string           `json:"model"`
 	Messages    []chatMsg        `json:"messages"`
 	Tools       []map[string]any `json:"tools,omitempty"`
@@ -861,7 +865,11 @@ func (c *Coordinator) executeMCPTool(ctx context.Context, user *store.User, devi
 	out, isErr, err := mcp.CallTool(tCtx, target.cfg, target.toolName, args)
 	finishedAt := time.Now().UnixMilli()
 	rec.FinishedAt = finishedAt
-	if err != nil {
+	if ctx.Err() != nil {
+		rec.Status = proto.CallStatusCancelled
+		rec.ErrorText = errStopped.Error()
+		rec.OutputText = out
+	} else if err != nil {
 		rec.Status = proto.CallStatusFailed
 		rec.ErrorText = err.Error()
 		rec.OutputText = out
@@ -959,7 +967,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		Attachments: attachments,
 		CreatedAt:   time.Now().UnixMilli(),
 	}
-	_ = c.store.AppendMessage(ctx, uMsg)
+	_ = c.store.AppendMessage(context.WithoutCancel(ctx), uMsg)
 	c.broker.PublishSession(session.ID, "message", uMsg)
 
 	// Auto-title placeholder sessions from the first real instruction.
@@ -994,6 +1002,10 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	}
 
 	llm, err := c.ResolveModel(ctx, modelID)
+	if ctx.Err() != nil {
+		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+		return
+	}
 	if err != nil || llm == nil {
 		text := "尚未配置大模型。请前往「模型」页面添加你的 vLLM 或 OpenAI 兼容模型地址（支持无 Key 的本地 vLLM），也可以在输入框上方切换到「直连工具」直接执行命令。"
 		if err != nil {
@@ -1105,31 +1117,29 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 
 	visionFallbackNote := false
 	for step := 0; step < maxSteps; step++ {
-		respMsg, err := c.callLLM(ctx, llm, msgs, tools)
-		if err != nil && step == 0 && hasImageParts(msgs) {
-			// Retry once without inline image parts in case the selected model does not support vision.
-			stripped := stripImagePartsForRetry(msgs)
-			if r2, err2 := c.callLLM(ctx, llm, stripped, tools); err2 == nil {
-				msgs = stripped
-				respMsg = r2
-				err = nil
-				visionFallbackNote = true
-			}
+		if ctx.Err() != nil {
+			c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+			return
+		}
+		messageID := auth.NewID("msg")
+		created := time.Now().UnixMilli()
+		emit := func(delta string) {
+			c.broker.PublishSession(session.ID, "assistant_delta", &store.Message{ID: messageID, SessionID: session.ID, Role: "assistant", Content: delta, CreatedAt: created})
+		}
+		respMsg, err := c.callLLM(ctx, llm, msgs, tools, emit)
+		if errors.Is(err, errVision) && step == 0 && hasImageParts(msgs) && respMsg.Content == "" && ctx.Err() == nil {
+			msgs = stripImagePartsForRetry(msgs)
+			respMsg, err = c.callLLM(ctx, llm, msgs, tools, emit)
+			visionFallbackNote = true
 		}
 		if err != nil {
-			errMsg := &store.Message{
-				ID:        auth.NewID("msg"),
-				SessionID: session.ID,
-				Role:      "assistant",
-				Content:   fmt.Sprintf("调用模型 **%s** (`%s`) 失败：%s\n\n> 如果你发送了图片，可能是当前模型不支持视觉（图片）输入。可以尝试在输入框左下角切换到支持图片的模型（如 gpt-4o、claude 系列、qwen-vl 等）。", llm.Name, llm.Model, err.Error()),
-				CreatedAt: time.Now().UnixMilli(),
-			}
-			_ = c.store.AppendMessage(ctx, errMsg)
+			partial, _ := respMsg.Content.(string)
+			errMsg := &store.Message{ID: messageID, SessionID: session.ID, Role: "assistant", Content: partial + "\n\n> " + err.Error(), CreatedAt: created}
+			_ = c.store.AppendMessage(context.WithoutCancel(ctx), errMsg)
 			c.broker.PublishSession(session.ID, "message", errMsg)
 			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-
 		tcJSON, _ := json.Marshal(respMsg.ToolCalls)
 		if len(respMsg.ToolCalls) == 0 {
 			tcJSON = nil
@@ -1139,18 +1149,22 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			respText += "\n\n> 💡 当前模型不支持直接读取图片内容，已自动转为文字/文件路径模式回答。如需直接看图分析，请切换支持视觉的模型。"
 		}
 		aMsg := &store.Message{
-			ID:        auth.NewID("msg"),
+			ID:        messageID,
 			SessionID: session.ID,
 			Role:      "assistant",
 			Content:   respText,
 			ToolCalls: tcJSON,
-			CreatedAt: time.Now().UnixMilli(),
+			CreatedAt: created,
 		}
-		_ = c.store.AppendMessage(ctx, aMsg)
+		_ = c.store.AppendMessage(context.WithoutCancel(ctx), aMsg)
 		c.broker.PublishSession(session.ID, "message", aMsg)
 		msgs = append(msgs, *respMsg)
 
 		if len(respMsg.ToolCalls) == 0 {
+			if ctx.Err() != nil {
+				c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+				return
+			}
 			if memClient != nil && memCfg.AutoSave && strings.TrimSpace(respText) != "" {
 				go func(sid, uText, aText string) {
 					sCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1171,7 +1185,9 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			}
 			var rec *store.ToolCallRecord
 			var execErr error
-			if builtin, ok := builtinToolMap[tc.Function.Name]; ok {
+			if ctx.Err() != nil {
+				execErr = errStopped
+			} else if builtin, ok := builtinToolMap[tc.Function.Name]; ok {
 				rec, execErr = c.ExecuteTool(ctx, user, device, session.ID, builtin, argsRaw)
 			} else if target, ok := mcpDispatch[tc.Function.Name]; ok {
 				rec, execErr = c.executeMCPTool(ctx, user, device, session.ID, target, argsRaw)
@@ -1196,64 +1212,12 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 				ToolCallID: tc.ID,
 				CreatedAt:  time.Now().UnixMilli(),
 			}
-			_ = c.store.AppendMessage(ctx, tMsg)
+			_ = c.store.AppendMessage(context.WithoutCancel(ctx), tMsg)
 			c.broker.PublishSession(session.ID, "message", tMsg)
 			msgs = append(msgs, chatMsg{Role: "tool", Content: resultStr, ToolCallID: tc.ID})
 		}
 	}
-	c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": true, "max_steps_reached": true})
-}
-
-func (c *Coordinator) callLLM(ctx context.Context, llm *ResolvedLLM, msgs []chatMsg, tools []map[string]any) (*chatMsg, error) {
-	reqBody := chatCompletionReq{
-		Model:    llm.Model,
-		Messages: msgs,
-		Tools:    tools,
-	}
-	if llm.Temperature > 0 {
-		t := llm.Temperature
-		reqBody.Temperature = &t
-	}
-	if llm.MaxTokens > 0 {
-		reqBody.MaxTokens = llm.MaxTokens
-	}
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, err
-	}
-	endpoint := strings.TrimRight(llm.BaseURL, "/") + "/chat/completions"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(llm.APIKey) != "" {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(llm.APIKey))
-	}
-	resp, err := c.httpC.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if err != nil {
-		return nil, err
-	}
-	var parsed chatCompletionResp
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, truncateStr(string(raw), 300))
-	}
-	if parsed.Error != nil {
-		return nil, errors.New(parsed.Error.Message)
-	}
-	if resp.StatusCode >= 300 || len(parsed.Choices) == 0 {
-		if parsed.Detail != nil {
-			return nil, fmt.Errorf("LLM HTTP %d: %v", resp.StatusCode, parsed.Detail)
-		}
-		return nil, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, truncateStr(string(raw), 300))
-	}
-	m := parsed.Choices[0].Message
-	return &m, nil
+	c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": ctx.Err() == nil, "cancelled": ctx.Err() != nil, "max_steps_reached": ctx.Err() == nil})
 }
 
 func hasImageParts(msgs []chatMsg) bool {

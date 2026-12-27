@@ -19,6 +19,10 @@ import (
 )
 
 func TestAgentExtensionsAndOpenVikingIntegration(t *testing.T) {
+	t.Run("json", func(t *testing.T) { runExtensionsTurn(t, false) })
+	t.Run("stream", func(t *testing.T) { runExtensionsTurn(t, true) })
+}
+func runExtensionsTurn(t *testing.T, stream bool) {
 	ctx := context.Background()
 
 	// Mock MCP Streamable HTTP server.
@@ -187,6 +191,19 @@ func TestAgentExtensionsAndOpenVikingIntegration(t *testing.T) {
 		}
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if step == 1 && stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Write([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"mcp__echo__echo_msg","arguments":"{\"text\":\"hello-"}}]}}]}
+
+`))
+			w.(http.Flusher).Flush()
+			w.Write([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"mcp\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+`))
+			return
+		}
 		if step == 1 {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{

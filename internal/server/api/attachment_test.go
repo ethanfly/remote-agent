@@ -30,6 +30,7 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 	var mu sync.Mutex
 	var llmSawImageURL, llmSawFileText bool
 
+	stopStream := make(chan struct{})
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Messages []struct {
@@ -38,6 +39,17 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && containsAll(string(body.Messages[len(body.Messages)-1].Content), "cancel-test") {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, "data: "+`{"choices":[{"delta":{"content":"已生成部分"}}]}`+"\n\n")
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				close(stopStream)
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
 		mu.Lock()
 		for _, m := range body.Messages {
 			var s string
@@ -251,6 +263,54 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 		t.Fatalf("session detail missing attachment URLs/metadata: %s", detail)
 	}
 
+	events, unsubscribe := broker.SubscribeSession(cs.ID)
+	defer unsubscribe()
+	endpoint := ts.URL + "/api/v1/sessions/" + cs.ID
+	code, body = doJSON(t, hc, http.MethodPost, endpoint+"/messages", tok, map[string]any{"content": "cancel-test"})
+	if code != http.StatusAccepted {
+		t.Fatal(code, string(body))
+	}
+	timeout := time.After(3 * time.Second)
+	waitEvent := func(kind string) {
+		t.Helper()
+		for {
+			select {
+			case event := <-events:
+				if event.Type == kind {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("missing event %s", kind)
+			}
+		}
+	}
+	waitEvent("assistant_delta")
+	code, _ = doJSON(t, hc, http.MethodPost, endpoint+"/stop", bobTok, nil)
+	if code != http.StatusForbidden {
+		t.Fatalf("unrelated user stop %d", code)
+	}
+	code, _ = doJSON(t, hc, http.MethodPost, endpoint+"/messages", tok, map[string]any{"content": "duplicate"})
+	if code != http.StatusConflict {
+		t.Fatalf("concurrent turn %d", code)
+	}
+	code, _ = doJSON(t, hc, http.MethodPost, endpoint+"/stop", tok, nil)
+	if code != http.StatusOK {
+		t.Fatal(code)
+	}
+	waitEvent("agent_done")
+	select {
+	case <-stopStream:
+	case <-timeout:
+		t.Fatal("upstream still running")
+	}
+	_, detail = doJSON(t, hc, http.MethodGet, endpoint, tok, nil)
+	if bytes.Count(detail, []byte("已生成部分")) != 1 || !containsAll(string(detail), "已停止") {
+		t.Fatal(string(detail))
+	}
+	code, _ = doJSON(t, hc, http.MethodPost, endpoint+"/stop", tok, nil)
+	if code != http.StatusOK {
+		t.Fatal(code)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if !llmSawImageURL || !llmSawFileText {
