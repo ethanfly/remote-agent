@@ -160,3 +160,15 @@ node --test web/stream.test.mjs web/performance.test.mjs
 | 工具 cwd | 直连与 AI 共用 ExecuteToolWithID，审批哈希前绑定 shell cwd、文件与搜索路径。用 pwd 或 Get-Location 核对 | 单测验证覆盖外部 cwd、相对文件路径与搜索默认目录，HTTP 越界读取 400。命令内部访问范围仍由设备策略、审批和操作系统权限决定，真实设备执行待验 |
 
 专项 go test ./internal/server/api ./internal/store -run 'TestAttachmentUploadAndMultimodalTurn/Projects|TestProjectDirectory' -count=2 通过。npm.cmd --prefix web run build、node --test web/stream.test.mjs web/performance.test.mjs（既有 6 项）、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入提示拒绝访问。go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 Windows BitBlt 截屏失败及 HTTP 502 未通过，见 bin/test16b-final.log。排除这两项后通过，见 bin/test16b-rest.log。交互桌面、真实模型、PostgreSQL 和 Linux 实机待验。
+
+
+## 1.6c AI 计划与执行中调整（本地专项通过）
+
+| 能力 | 实现与验收 | 证据与限制 |
+| --- | --- | --- |
+| AI 计划 | web/src/TaskCenter.tsx 输入目标，点 AI 生成计划，检查并编辑文字、标记可选或移除可选项，再加入队列。internal/server/agent/plan.go 使用当前或项目模型，仅发送目标，无工具 | internal/server/api/attachment_test.go 的 BackgroundTasks 用 HTTP 模型生成草案，跨用户请求 403。草案只在页面内保存，切换会话或模型清空 |
+| 步骤耗时进度 | internal/store/tasks.go 在现有 JSON 保存步骤状态和毫秒数，旧任务缺省为必选。任务列表每两秒刷新，查看步骤内容需重新授权。web/src/taskPlan.ts 展示累计执行耗时 | SQLite 回读验证耗时和跳过状态，Node 验证重试累加和中断冻结。异常中断未结算的时间、历史旧步骤耗时无法还原。完成进度含跳过项 |
+| 调整和跳过 | internal/server/api/tasks.go 在排队、运行或暂停时查看步骤内容，调整未开始步骤，跳过可选项。版本冲突后刷新 | HTTP 验证当前步修改和必选跳过返回 409，跨用户查看与调整返回 404，检查实际模型调用和更新后详情 |
+| 补充指令 | 在运行中点补充指令，当前步结束后按提交顺序独立执行，暂停时等继续。每个任务含补充最多 20 步 | 阻塞模型验证补充先于修改后步骤，跳过项无调用，旧版本重复提交 409。沿用任务权限、审批与中断确认 |
+
+专项 go test ./internal/server/api -run TestAttachmentUploadAndMultimodalTurn/BackgroundTasks -count=2、npm.cmd --prefix web run build、node --test web/taskPlan.test.mjs web/stream.test.mjs web/performance.test.mjs（8 项）、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入被拒。Go 缓存及临时目录使用 bin/go-cache 和 bin/tmp16c，测试进程 PATH 排除不可访问的 WindowsApps。go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 BitBlt 与截屏 502 失败（bin/test16c-all.log）。排除上述两项的结果见 bin/test16c-rest.log。交互桌面、手机浏览器、真实模型、PostgreSQL 和 Linux 实机待验。沿用现有表，无 DDL，版本号留至 1.6 里程碑。

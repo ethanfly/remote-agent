@@ -1,9 +1,12 @@
 ﻿import { useEffect, useRef, useState } from 'react'
 import { req } from './api'
 
+import { stepView, type Step } from './taskPlan'
+
+type Draft = { Text: string; Optional: boolean }
 type Task = {
   ID: string; Session: string; Title: string; State: string; Created: number; Revision: number
-  Done: number; Total: number; Log: string[]
+  Done: number; Total: number; Log: string[]; Plan?: Step[]
 }
 const states: Record<string, string> = {
   queued: '排队中', running: '执行中', pausing: '本步结束后暂停', paused: '已暂停',
@@ -21,6 +24,8 @@ export function TaskCenter({ session, model }: { session: string; model: string 
   const [filter, setFilter] = useState('')
   const [tasks, setTasks] = useState<Task[]>([])
   const [draft, setDraft] = useState('')
+  const [plan, setPlan] = useState<Draft[]>([])
+  const [detail, setDetail] = useState<{ id: string; revision: number; steps: string[] }>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [offline, setOffline] = useState(false)
@@ -46,17 +51,30 @@ export function TaskCenter({ session, model }: { session: string; model: string 
     return () => { controller.abort(); clearTimeout(timer) }
   }, [open, filter, refresh])
 
-  async function submit(Action: string, task?: Task) {
+  async function submit(Action: string, task?: Task, Index?: number, Text?: string) {
     if (['retry', 'confirm'].includes(Action) && !window.confirm('当前步骤可能已执行部分操作。请核查会话，确认允许重新执行此步骤？')) return
     setBusy(true)
     setError('')
     try {
       key.current ||= Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
-      const body = task ? { Action, ID: task.ID, Revision: task.Revision } : {
-        Action, Session: session, ModelID: model, Key: key.current, Steps: draft.trim().split(/\n+/).filter(s => s.trim()),
+      const post = <T,>(body: object) => req<T>('/api/v1/tasks', { method: 'POST', body: JSON.stringify(body) })
+      if (task) {
+        const steps = await post<string[]>({ Action, ID: task.ID, Revision: task.Revision, Index, Text })
+        if (Action === 'inspect') setDetail({ id: task.ID, revision: task.Revision, steps })
+        return
       }
-      await req('/api/v1/tasks', { method: 'POST', body: JSON.stringify(body) })
-      if (!task) { setDraft(''); key.current = ''; setFilter('') }
+      const base = { Action, Session: session, ModelID: model }
+      if (Action === 'plan') {
+        setPlan(await post<Draft[]>({ ...base, Text: draft }))
+        key.current = ''
+        return
+      }
+      const rows = plan.length ? plan : draft.split(/\n+/).filter(s => s.trim()).map(Text => ({ Text, Optional: false }))
+      await post({ ...base, Key: key.current, Steps: rows.map(s => s.Text), Optional: rows.map(s => s.Optional) })
+      setPlan([])
+      setDraft('')
+      key.current = ''
+      setFilter('')
     } catch (e) { setError(String(e)) }
     finally { setBusy(false); setRefresh(v => v + 1) }
   }
@@ -67,8 +85,21 @@ export function TaskCenter({ session, model }: { session: string; model: string 
       <button className="btn btn-ghost" style={{ float: 'right' }} onClick={() => dialog.current?.close()}>关闭</button>
       <h3>后台任务</h3>
       {session ? <>
-        <textarea style={{ width: '100%' }} rows={4} disabled={busy} value={draft} onChange={e => { key.current = ''; setDraft(e.target.value) }} placeholder="使用当前会话与主模型，每行一步，最多 20 步" />
-        <button className="btn btn-primary" disabled={busy || !draft.trim()} onClick={() => submit('create')}>加入队列</button>
+        <textarea style={{ width: '100%' }} rows={4} disabled={busy} value={draft} onChange={e => { key.current = ''; setPlan([]); setDraft(e.target.value) }} placeholder="使用当前会话与主模型，每行一步，最多 20 步" />
+        <button className="btn btn-ghost" disabled={busy || !draft.trim()} onClick={() => submit('plan')}>AI 生成计划</button>
+        {plan.map((row, i) => {
+          function update(change: Partial<Draft>) {
+            key.current = ''
+            setPlan(plan.map((item, j) => i === j ? { ...item, ...change } : item))
+          }
+          return <fieldset key={i} disabled={busy} style={{ minWidth: 0 }}>
+            <legend>第 {i + 1} 步</legend>
+            <textarea style={{ width: '100%' }} value={row.Text} onChange={e => update({ Text: e.target.value })} />
+            <label><input type="checkbox" checked={row.Optional} onChange={e => update({ Optional: e.target.checked })} />可选</label>
+            {row.Optional && plan.length > 1 && <button className="btn btn-ghost" onClick={() => { key.current = ''; setPlan(plan.filter((_, j) => j !== i)) }}>移除</button>}
+          </fieldset>
+        })}
+        <button className="btn btn-primary" disabled={busy || !draft.trim() || plan.some(s => !s.Text.trim())} onClick={() => submit('create')}>加入队列</button>
       </> : <p>新建或选择会话后可提交任务</p>}
       <p>后台最多同时执行 2 个任务。暂停将在当前步骤结束后生效。</p>
       <select aria-label="状态过滤" value={filter} onChange={e => setFilter(e.target.value)}>
@@ -81,6 +112,24 @@ export function TaskCenter({ session, model }: { session: string; model: string 
         <strong>{states[t.State]} · {t.Done}/{t.Total}</strong> {t.Session === session ? '当前会话' : t.Title || t.Session}
         <div>{new Date(t.Created).toLocaleString()} · {t.ID.slice(-8)}</div>
         <progress style={{ width: '100%' }} max={t.Total} value={t.Done} />
+        <button className="btn btn-ghost" disabled={busy} onClick={() => submit('inspect', t)}>查看步骤内容</button>
+        {t.Plan?.map((step, i) => {
+          const view = stepView(t.State, t.Done, i, step, Date.now())
+          const text = detail?.id === t.ID && detail.revision === t.Revision ? detail.steps[i] : undefined
+          return <div key={i}>
+            {i + 1}. {step.Supplement ? '补充' : step.Optional ? '可选' : '必选'} · {view.status} · {(view.elapsed / 1000).toFixed(2)} 秒
+            {text && <div style={{ whiteSpace: 'pre-wrap' }}>{text}</div>}
+            {view.editable && text && <button disabled={busy} className="btn btn-ghost" onClick={() => {
+              const value = window.prompt('调整后续步骤', text)
+              if (value?.trim()) void submit('edit', t, i, value)
+            }}>调整</button>}
+            {view.editable && step.Optional && <button disabled={busy} className="btn btn-ghost" onClick={() => submit('skip', t, i)}>跳过</button>}
+          </div>
+        })}
+        {['running', 'pausing', 'queued', 'paused'].includes(t.State) && t.Total < 20 && <button className="btn btn-ghost" disabled={busy} onClick={() => {
+          const value = window.prompt('在下一未开始步骤前执行补充指令，按提交顺序执行')
+          if (value?.trim()) void submit('supplement', t, undefined, value)
+        }}>补充指令</button>}
         <details><summary>进度日志（UTC）</summary>{t.Log.map((line, i) => <p key={i}>{line}</p>)}</details>
         {actions[t.State]?.map(a => <button className="btn btn-ghost" key={a} disabled={busy} onClick={() => submit(a, t)}>{labels[a]}</button>)}
       </article>)}

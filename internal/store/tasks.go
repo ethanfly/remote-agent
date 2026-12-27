@@ -16,7 +16,13 @@ type TaskInput struct {
 	Steps               []string
 	ModelID, Model, URL string
 }
+type TaskStep struct {
+	Optional, Skipped, Supplement bool
+	Started, Elapsed              int64
+}
+
 type Task struct {
+	Plan                      []TaskStep
 	ID, Owner, Session, State string
 	Title                     string
 	Created, Revision         int64
@@ -37,17 +43,17 @@ func (s *Store) SaveTask(t *Task, state, reason string) error {
 	if err != nil {
 		return err
 	}
+	payload, err := json.Marshal(t.Input)
+	if err != nil {
+		return err
+	}
 	if t.Revision == 0 {
-		payload, err := json.Marshal(t.Input)
-		if err != nil {
-			return err
-		}
 		_, err = s.db.Exec(s.q("INSERT INTO background_tasks(id,owner_id,state,created,revision,details,payload) VALUES(?,?,?,?,?,?,?)"), t.ID, t.Owner, state, t.Created, next.Revision, string(details), string(payload))
 		if err != nil {
 			return err
 		}
 	} else {
-		result, err := s.db.Exec(s.q("UPDATE background_tasks SET state=?,revision=?,details=? WHERE id=? AND owner_id=? AND revision=?"), state, next.Revision, string(details), t.ID, t.Owner, t.Revision)
+		result, err := s.db.Exec(s.q("UPDATE background_tasks SET state=?,revision=?,details=?,payload=? WHERE id=? AND owner_id=? AND revision=?"), state, next.Revision, string(details), string(payload), t.ID, t.Owner, t.Revision)
 		if err != nil {
 			return err
 		}
@@ -97,7 +103,10 @@ func (s *Store) Tasks(owner, state, id string) ([]Task, error) {
 		if err := json.Unmarshal([]byte(details), &t); err != nil {
 			return nil, err
 		}
-		if owner == "" {
+		if len(t.Plan) == 0 {
+			t.Plan = make([]TaskStep, t.Total)
+		}
+		if owner == "" || id != "" {
 			if err := json.Unmarshal([]byte(payload), &t.Input); err != nil {
 				return nil, err
 			}

@@ -38,6 +38,7 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 	stopStream := make(chan struct{})
 	firstChunk := make(chan time.Time, 1)
 	projectPrompt := make(chan string, 1)
+	observed := make(chan string, 4)
 	taskStarted := make(chan bool, 3)
 	taskRelease := make(chan bool, 3)
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +50,18 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if n := len(body.Messages); n > 0 {
+			last := string(body.Messages[n-1].Content)
+			if containsAll(last, "plan-example") && len(body.Tools) == 0 {
+				json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": "[{\"Text\":\"计划检查\",\"Optional\":true}]"}}}})
+				return
+			}
+			if containsAll(last, "observe-step") {
+				observed <- last
+				io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+				return
+			}
+		}
 		if n := len(body.Messages); n > 0 && containsAll(string(body.Messages[n-1].Content), "project-probe") {
 			projectPrompt <- string(body.Messages[0].Content)
 			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
@@ -578,6 +591,11 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 		control := func(task store.Task, action string) map[string]any {
 			return map[string]any{"Action": action, "Revision": task.Revision, "ID": task.ID}
 		}
+		draft := map[string]any{"Action": "plan", "Session": cs.ID, "Text": "plan-example"}
+		postTask(bobTok, draft, 403)
+		if code, data := doJSON(t, hc, "POST", url, tok, draft); code != 200 || !bytes.Contains(data, []byte("计划检查")) {
+			t.Fatal(code, string(data))
+		}
 		pause := control(wait(first.ID, "running"), "pause")
 		postTask(bobTok, pause, 404)
 		postTask(tok, pause, 200)
@@ -599,6 +617,44 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 		wait(second.ID, "cancelled")
 		postTask(tok, control(paused, "resume"), 200)
 		if done := wait(first.ID, "completed"); done.Done != 2 || len(done.Log) < 6 {
+			t.Fatal(done)
+		}
+		job := postTask(tok, map[string]any{"Action": "create", "Key": "plan-test", "Session": cs.ID, "Steps": []string{"task-probe", "observe-step-skip", "observe-step-old"}, "Optional": []bool{false, true, false}}, 200)
+		select {
+		case <-taskStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("start")
+		}
+		job = wait(job.ID, "running")
+		edit := control(job, "edit")
+		edit["Index"], edit["Text"] = 0, "observe-step-new"
+		postTask(tok, edit, 409)
+		edit["Index"] = 2
+		postTask(bobTok, edit, 404)
+		job = postTask(tok, edit, 200)
+		skip := control(job, "skip")
+		skip["Index"] = 2
+		postTask(tok, skip, 409)
+		skip["Index"] = 1
+		job = postTask(tok, skip, 200)
+		add := control(job, "supplement")
+		add["Text"] = "observe-step-extra"
+		postTask(tok, add, 200)
+		postTask(tok, add, 409)
+		current := wait(job.ID, "running")
+		inspect := control(current, "inspect")
+		postTask(bobTok, inspect, 404)
+		code, data := doJSON(t, hc, "POST", url, tok, inspect)
+		var steps []string
+		if code != 200 || json.Unmarshal(data, &steps) != nil || len(steps) != 4 || steps[1] != "observe-step-extra" || steps[3] != "observe-step-new" {
+			t.Fatal(code, string(data))
+		}
+		if len(observed) > 0 {
+			t.Fatal("early execution")
+		}
+		taskRelease <- true
+		done := wait(job.ID, "completed")
+		if done.Done != 4 || !done.Plan[2].Skipped || done.Plan[0].Elapsed <= 0 || len(observed) != 2 || !containsAll(<-observed, "extra") || !containsAll(<-observed, "new") {
 			t.Fatal(done)
 		}
 		model, _ := coord.ResolveModel(ctx, "")

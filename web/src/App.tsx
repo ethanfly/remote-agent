@@ -1574,7 +1574,7 @@ function ConsoleView({
           <Projects key={device.id} device={device} sessions={allSessions} active={project} models={models}
             select={setActiveSessionId} refresh={refreshSessions} fail={message => flash(message, 'err')}
             prepare={command => { setMode('tool'); setTool('shell.exec'); setCmd(command) }} />
-          <TaskCenter session={activeSessionId || ''} model={selectedModelId || ''} />
+          <TaskCenter key={JSON.stringify([activeSessionId, selectedModelId])} session={activeSessionId || ''} model={selectedModelId || ''} />
           <div className="seg">
             <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>
               <IconChat size={12} /> AI 对话

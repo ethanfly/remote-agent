@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -76,6 +77,7 @@ func (s *Server) dispatchTasks() {
 			}
 			continue
 		}
+		t.Plan[t.Done].Started = time.Now().UnixMilli()
 		if err := s.store.SaveTask(t, "running", fmt.Sprintf("开始第 %d 步", t.Done+1)); err != nil {
 			finish()
 			retry()
@@ -123,13 +125,19 @@ func (s *Server) runTask(ctx context.Context, finish func(), t *store.Task) {
 	reason := s.executeStep(ctx, snapshot)
 	q.Lock()
 	next := *t
+	step := &next.Plan[t.Done]
+	if elapsed := time.Now().UnixMilli() - step.Started; elapsed > 0 {
+		step.Elapsed += elapsed
+	}
+	step.Started = 0
 	state := "failed"
 	switch {
 	case t.State == "cancelling" || ctx.Err() != nil:
 		state, reason = "cancelled", "已停止，请核查已执行的操作"
 	case reason == "":
 		next.Done++
-		state, reason = "queued", fmt.Sprintf("第 %d 步完成，已保存检查点", next.Done)
+		advanceSkipped(&next)
+		state, reason = "queued", fmt.Sprintf("第 %d 步完成，已保存检查点", t.Done+1)
 		if next.Done == next.Total {
 			state = "completed"
 		} else if t.State == "pausing" {
@@ -194,9 +202,53 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		Action, ID, Session, ModelID, Key string
 		Revision                          int64
 		Steps                             []string
+		Optional                          []bool
+		Index                             *int
+		Text                              string
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&req) != nil {
 		writeError(w, 400, "任务参数无效")
+		return
+	}
+	if req.Action == "plan" {
+		if strings.TrimSpace(req.Text) == "" || len(req.Text) > 8000 || len(req.ModelID) > 128 {
+			writeError(w, 400, "目标为空或过长")
+			return
+		}
+		cs, device, role, ok := s.loadSessionAccess(w, r, req.Session)
+		if !ok {
+			return
+		}
+		if cs.UserID != owner || !role.CanOperate() || !cs.Project.Valid(device) {
+			writeError(w, 403, "无项目或操作权限")
+			return
+		}
+		if cs.Project != nil {
+			req.ModelID = cs.Project.Model
+		}
+		model, err := s.coord.ResolveModel(r.Context(), req.ModelID)
+		if err != nil || model == nil {
+			writeError(w, 400, "模型不可用")
+			return
+		}
+		raw, err := s.coord.DraftPlan(r.Context(), model, req.Text)
+		var plan []struct {
+			Text     string
+			Optional bool
+		}
+		fence := "```"
+		raw = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(raw), fence+"json"), fence))
+		if err != nil || len(raw) > 20000 || json.Unmarshal([]byte(raw), &plan) != nil || len(plan) < 1 || len(plan) > 20 {
+			writeError(w, 502, "模型未返回有效计划")
+			return
+		}
+		for _, item := range plan {
+			if strings.TrimSpace(item.Text) == "" {
+				writeError(w, 502, "计划包含空步骤")
+				return
+			}
+		}
+		writeJSON(w, 200, plan)
 		return
 	}
 	q := &s.tasks
@@ -242,6 +294,14 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		t = store.Task{ID: id, Owner: owner, Session: cs.ID, Title: cs.Title, Created: time.Now().UnixMilli(), Total: len(req.Steps), Input: store.TaskInput{Steps: req.Steps, ModelID: m.ProfileID, Model: m.Model, URL: m.BaseURL}}
+		t.Plan = make([]store.TaskStep, t.Total)
+		if len(req.Optional) > 0 && len(req.Optional) != t.Total {
+			writeError(w, 400, "可选标记数量错误")
+			return
+		}
+		for i, v := range req.Optional {
+			t.Plan[i].Optional = v
+		}
 		state, reason = "queued", "已排队"
 	} else {
 		if req.ID == "" {
@@ -259,22 +319,88 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		t = list[0]
 		state = taskTransition(t.State, req.Action)
+		reason = map[string]string{"pause": "请求暂停", "resume": "继续排队", "cancel": "请求取消", "retry": "用户确认重试", "confirm": "用户确认重跑中断步骤"}[req.Action]
+		if req.Action == "edit" || req.Action == "skip" || req.Action == "supplement" || req.Action == "inspect" {
+			cs, device, role, ok := s.loadSessionAccess(w, r, t.Session)
+			if !ok {
+				return
+			}
+			if cs.UserID != owner || !role.CanOperate() || !cs.Project.Valid(device) {
+				writeError(w, 403, "无项目或操作权限")
+				return
+			}
+			if req.Action == "inspect" && req.Revision == t.Revision {
+				writeJSON(w, 200, t.Input.Steps)
+				return
+			}
+			state, reason = changePlan(&t, req.Action, req.Index, strings.TrimSpace(req.Text))
+		}
 		if state == "" || req.Revision != t.Revision {
 			writeError(w, 409, "状态已变更，请刷新")
 			return
 		}
-		reason = map[string]string{"pause": "请求暂停", "resume": "继续排队", "cancel": "请求取消", "retry": "用户确认重试", "confirm": "用户确认重跑中断步骤"}[req.Action]
+
 	}
 	if err := s.store.SaveTask(&t, state, reason); err != nil {
 		writeError(w, 500, "任务保存失败")
 		return
 	}
 	if active := q.active[t.ID]; active != nil {
-		active.State, active.Revision, active.Log = t.State, t.Revision, t.Log
+		*active = t
 		if state == "cancelling" {
 			s.coord.StopTurn(t.Session)
 		}
 	}
 	writeJSON(w, 200, t)
 	go s.dispatchTasks()
+}
+
+func advanceSkipped(t *store.Task) {
+	for t.Done < t.Total && t.Plan[t.Done].Skipped {
+		t.Done++
+	}
+}
+
+func changePlan(t *store.Task, action string, index *int, text string) (string, string) {
+	first := t.Done
+	switch t.State {
+	case "running", "pausing":
+		first++
+	case "paused", "queued":
+	default:
+		return "", ""
+	}
+	if action != "skip" && (text == "" || len(text) > 8000) {
+		return "", ""
+	}
+	if action == "supplement" {
+		if t.Total >= 20 {
+			return "", ""
+		}
+		for first < t.Total && t.Plan[first].Supplement {
+			first++
+		}
+		t.Plan = slices.Insert(t.Plan, first, store.TaskStep{Supplement: true})
+		t.Input.Steps = slices.Insert(t.Input.Steps, first, text)
+		t.Total++
+		return t.State, fmt.Sprintf("补充指令将在第 %d 步执行", first+1)
+	}
+	if index == nil || *index < first || *index >= t.Total || t.Plan[*index].Skipped {
+		return "", ""
+	}
+	i := *index
+	if action == "edit" {
+		t.Input.Steps[i] = text
+		return t.State, fmt.Sprintf("已调整第 %d 步", i+1)
+	}
+	if action != "skip" || !t.Plan[i].Optional {
+		return "", ""
+	}
+	t.Plan[i].Skipped = true
+	advanceSkipped(t)
+	state := t.State
+	if t.Done == t.Total {
+		state = "completed"
+	}
+	return state, fmt.Sprintf("已跳过可选步骤 %d", i+1)
 }
