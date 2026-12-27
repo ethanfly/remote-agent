@@ -23,7 +23,7 @@ import (
 	"github.com/ethanfly/remote-agent/web"
 )
 
-var Version = "1.5.0"
+var Version = "1.6.0"
 
 func main() {
 	envFile := flag.String("env", "", "Path to .env config file (optional; handy for Baota Panel Go Project / Supervisor)")

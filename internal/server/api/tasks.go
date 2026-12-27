@@ -275,14 +275,26 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		cs, _, role, ok := s.loadSessionAccess(w, r, req.Session)
+		cs, device, role, ok := s.loadSessionAccess(w, r, req.Session)
 		if !ok {
 			return
 		}
-		if cs.UserID != owner || !role.CanOperate() {
-			writeError(w, 403, "需要本人会话及操作权限")
+		if cs.UserID != owner || !role.CanOperate() || !cs.Project.Valid(device) {
+			writeError(w, 403, "需要本人会话、有效项目授权及操作权限")
 			return
 		}
+		if cs.Project != nil {
+			req.ModelID = cs.Project.Model
+		}
+		if len(req.Optional) > 0 && len(req.Optional) != len(req.Steps) {
+			writeError(w, 400, "可选标记数量错误")
+			return
+		}
+		// Preserve the original request across plan edits and delayed retries.
+		optional := make([]bool, len(req.Steps))
+		copy(optional, req.Optional)
+		original, _ := json.Marshal([]any{cs.ID, req.ModelID, req.Steps, optional})
+		requestHash := auth.HashToken(string(original))
 		id := "task_" + auth.HashToken(owner+"/"+req.Key)
 		existing, err := s.store.Tasks(owner, "", id)
 		if err != nil {
@@ -290,11 +302,13 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(existing) > 0 {
-			writeJSON(w, 200, existing[0])
+			previous := existing[0]
+			if previous.Session != cs.ID || (previous.Input.RequestHash != "" && previous.Input.RequestHash != requestHash) {
+				writeError(w, 409, "请求标识已用于其他任务内容")
+				return
+			}
+			writeJSON(w, 200, previous)
 			return
-		}
-		if cs.Project != nil {
-			req.ModelID = cs.Project.Model
 		}
 		m, err := s.coord.ResolveModel(r.Context(), req.ModelID)
 		if err != nil || m == nil {
@@ -303,10 +317,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		t = store.Task{ID: id, Owner: owner, Session: cs.ID, Title: cs.Title, Created: time.Now().UnixMilli(), Total: len(req.Steps), Input: store.TaskInput{Steps: req.Steps, ModelID: m.ProfileID, Model: m.Model, URL: m.BaseURL}}
 		t.Plan = make([]store.TaskStep, t.Total)
-		if len(req.Optional) > 0 && len(req.Optional) != t.Total {
-			writeError(w, 400, "可选标记数量错误")
-			return
-		}
+		t.Input.RequestHash = requestHash
 		for i, v := range req.Optional {
 			t.Plan[i].Optional = v
 		}

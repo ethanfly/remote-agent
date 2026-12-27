@@ -25,6 +25,7 @@ func (s *Store) ClaimNotification(id string) bool {
 }
 
 type TaskInput struct {
+	RequestHash         string
 	Steps               []string
 	ModelID, Model, URL string
 }

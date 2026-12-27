@@ -1,5 +1,23 @@
 # Remote Agent 交付记录
 
+## 1.6-review · 2026-12-28
+
+原有 1.6a–d 本地专项通过，全量测试有两项桌面环境失败。下方分项保留历史记录和详细验收步骤。cmd/server、cmd/agentd、Makefile、scripts/build.ps1、scripts/release.ps1、Web 包和锁文件、App.tsx 版本占位统一为 1.6.0。README.md 已补升级、操作及回退说明。沿用下方各项启动迁移，本轮只扩展任务 payload JSON。
+
+| 项目 | 路径及复验 | 本轮证据 |
+| --- | --- | --- |
+| 1.6a | TaskCenter.tsx → api/tasks.go → store/tasks.go。提交并按状态过滤，检查日志、并发、暂停续跑、取消、失败重试及重启确认 | BackgroundTasks 验证两任务上限、同会话串行、检查点和中断禁止普通续跑。新增请求摘要，复用标识但修改步骤或可选标记返回 409。旧任务没有摘要，同会话沿用原去重行为 |
+| 1.6b | Projects.tsx → store/project.go、agent/runner.go。克隆项目，检查模型、规则、Skills、记忆、环境名和工具目录，旧项目目录无效时尝试生成计划和入队 | Projects、TestProjectDirectory 通过。api/tasks.go 在入队前补查目录，新增持久化无效相对路径用例，两入口均返回 403。分支、技术栈及命令为项目配置，项目列表仍依赖最近 100 条会话 |
+| 1.6c | TaskCenter.tsx、taskPlan.ts → api/tasks.go。生成计划，运行时调整、跳过、补充，然后重发最初请求 | BackgroundTasks 验证返回同一任务并保留修改后的四步计划，模型调用顺序、耗时和版本冲突通过。Node 验证重试计时与重连冻结 |
+| 1.6d | Notifications.tsx、sw.js、TaskCenter.tsx → api/notifications.go。模拟六渠道完成、失败、审批、长任务及免打扰和去重，按链接 ID 查询 | TestNotificationDelivery、TestNoticeLimits、Notifications 和前端链接测试通过。BackgroundTasks 新增本人单条、他人空列表及指令脱敏断言。页面收到空列表后提示任务不存在或无权查看，浏览器显示待验 |
+
+本地复验使用工作树 bin/go-cache、bin/tmp16c 和离线 Go 依赖。并行运行多条 Go 命令时包扫描遇到临时目录消失，以下全量和排除项结果均为串行复跑。
+
+- `go test ./internal/server/api ./internal/store -run 'TestNotice|TestNotification|TestAttachmentUploadAndMultimodalTurn/(Projects|Notifications|BackgroundTasks)|TestProjectDirectory' -count=2` 通过。
+- `node --test web/notifications.test.mjs web/stream.test.mjs web/taskPlan.test.mjs web/performance.test.mjs` 9/9 通过。npm.cmd --prefix web run build、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入被拒。
+- go test ./... 仅 TestScreenCapturePrimary、TestEndToEndControlPlaneAndDaemon 在 Windows BitBlt 截屏及 HTTP 502 失败，见 bin/review16.log。仅排除这两项后通过，见 bin/review16-rest.log。
+- 待验交互 Windows 桌面、手机锁屏与断网恢复、浏览器通知和登录跳转、真实模型及设备、PostgreSQL、Linux 实机和真实断电。仅按单服务实例验收，通知使用本地模拟。
+
 ## 1.6d 任务与审批通知 · 2026-12-28（本地模拟通过）
 
 登录后进入控制台 → 任务 → 任务与审批通知。设置 PUBLIC_URL 为用户可访问的 HTTPS 站点根地址，保持服务端 SecretKey 稳定。internal/server/api/notifications.go 提供 GET/POST /api/v1/notifications，web/src/Notifications.tsx 支持逐项替换或移除。system_settings 按用户加密保存，密钥轮换前需迁移配置，否则原配置无法解密。启动时 internal/store/tasks.go 为 SQLite 和 PostgreSQL 增建 notification_claims 表，旧版回退可保留。版本号随 1.6 里程碑更新。

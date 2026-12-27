@@ -34,6 +34,7 @@ export function TaskCenter({ session, model }: { session: string; model: string 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [offline, setOffline] = useState(false)
+  const [loaded, setLoaded] = useState(false)
   const [refresh, setRefresh] = useState(0)
   const key = useRef('')
   useEffect(() => {
@@ -45,6 +46,7 @@ export function TaskCenter({ session, model }: { session: string; model: string 
         const rows = await req<Task[]>('/api/v1/tasks?state=' + filter + '&id=' + encodeURIComponent(target), { signal: controller.signal })
         if (!controller.signal.aborted) {
           setTasks(rows)
+          setLoaded(true)
           setOffline(false)
         }
       } catch {
@@ -114,7 +116,7 @@ export function TaskCenter({ session, model }: { session: string; model: string 
         {Object.entries(states).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
       </select> 最近 100 条
       </>}
-      {target && !tasks.length && !offline && <p>正在查找任务，仅可查看本人任务</p>}
+      {target && !tasks.length && !offline && <p role="status">{loaded ? '任务不存在或无权查看' : '正在查找任务'}</p>}
       {offline && <p role="alert">读取失败，正在重连</p>}
       {error && <p role="alert">{error}</p>}
       {tasks.map(t => <article key={t.ID} style={{ paddingBlock: 12, borderBottom: '1px solid #8885', overflowWrap: 'anywhere' }}>

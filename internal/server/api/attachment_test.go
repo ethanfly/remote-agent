@@ -523,6 +523,20 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			t.Fatal(copy)
 		}
 		create(bobTok, nil, a.ID, 403)
+		stale := a
+		stale.ID = "stale-project-session"
+		project := *a.Project
+		project.Root = "relative-directory"
+		stale.Project = &project
+		if err := st.CreateChatSession(ctx, &stale); err != nil {
+			t.Fatal(err)
+		}
+		for _, action := range []string{"plan", "create"} {
+			body := map[string]any{"Action": action, "Session": stale.ID, "Key": "stale-project", "Text": "check", "Steps": []string{"/context"}}
+			if code, data := doJSON(t, hc, "POST", ts.URL+"/api/v1/tasks", tok, body); code != 403 {
+				t.Fatal(action, code, string(data))
+			}
+		}
 		code, data := doJSON(t, hc, "POST", url+"/"+copy.ID+"/messages", tok, map[string]string{"content": "project-probe", "model_id": "missing"})
 		if code != 202 {
 			t.Fatal(code, string(data))
@@ -602,6 +616,16 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 		postTask(bobTok, create, 403)
 		postTask(tok, map[string]string{"Action": "create"}, 400)
 		first := postTask(tok, create, 200)
+		for _, token := range []string{bobTok, tok} {
+			code, data := doJSON(t, hc, "GET", url+"?id="+first.ID, token, nil)
+			var rows []store.Task
+			if code != 200 || json.Unmarshal(data, &rows) != nil || bytes.Contains(data, []byte("task-probe")) {
+				t.Fatal(code, string(data))
+			}
+			if token == bobTok && len(rows) != 0 || token == tok && (len(rows) != 1 || rows[0].ID != first.ID) {
+				t.Fatal("unexpected notification target", rows)
+			}
+		}
 		if postTask(tok, create, 200).ID != first.ID {
 			t.Fatal("duplicate")
 		}
@@ -641,7 +665,8 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 		if done := wait(first.ID, "completed"); done.Done != 2 || len(done.Log) < 6 {
 			t.Fatal(done)
 		}
-		job := postTask(tok, map[string]any{"Action": "create", "Key": "plan-test", "Session": cs.ID, "Steps": []string{"task-probe", "observe-step-skip", "observe-step-old"}, "Optional": []bool{false, true, false}}, 200)
+		planned := map[string]any{"Action": "create", "Key": "plan-test", "Session": cs.ID, "Steps": []string{"task-probe", "observe-step-skip", "observe-step-old"}, "Optional": []bool{false, true, false}}
+		job := postTask(tok, planned, 200)
 		select {
 		case <-taskStarted:
 		case <-time.After(4 * time.Second):
@@ -663,6 +688,14 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 		add["Text"] = "observe-step-extra"
 		postTask(tok, add, 200)
 		postTask(tok, add, 409)
+		if duplicate := postTask(tok, planned, 200); duplicate.ID != job.ID || duplicate.Total != 4 {
+			t.Fatal("retry lost edited plan", duplicate)
+		}
+		planned["Optional"] = []bool{false, false, false}
+		postTask(tok, planned, 409)
+		planned["Optional"] = []bool{false, true, false}
+		planned["Steps"] = []string{"changed", "observe-step-skip", "observe-step-old"}
+		postTask(tok, planned, 409)
 		current := wait(job.ID, "running")
 		inspect := control(current, "inspect")
 		postTask(bobTok, inspect, 404)
