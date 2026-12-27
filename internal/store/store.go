@@ -108,6 +108,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	}
 	// Additive column migrations for existing databases.
 	for _, stmt := range []string{
+		"ALTER TABLE chat_sessions ADD COLUMN project_json TEXT NOT NULL DEFAULT 'null'",
 		"ALTER TABLE messages ADD COLUMN trace_json TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
 		"ALTER TABLE devices ADD COLUMN group_name TEXT NOT NULL DEFAULT ''",
@@ -620,18 +621,18 @@ func (s *Store) CreateChatSession(ctx context.Context, cs *ChatSession) error {
 		cs.UpdatedAt = now
 	}
 	_, err := s.db.ExecContext(ctx, s.q(`
-		INSERT INTO chat_sessions (id, user_id, device_id, title, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`), cs.ID, cs.UserID, cs.DeviceID, cs.Title, cs.CreatedAt, cs.UpdatedAt)
+		INSERT INTO chat_sessions (id, user_id, device_id, title, created_at, updated_at, project_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`), cs.ID, cs.UserID, cs.DeviceID, cs.Title, cs.CreatedAt, cs.UpdatedAt, projectJSON(cs.Project))
 	return err
 }
 
 func (s *Store) GetChatSession(ctx context.Context, id string) (*ChatSession, error) {
 	var cs ChatSession
 	err := s.db.QueryRowContext(ctx, s.q(`
-		SELECT id, user_id, device_id, title, created_at, updated_at
+		SELECT id, user_id, device_id, title, created_at, updated_at, project_json
 		FROM chat_sessions WHERE id = ?
-	`), id).Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt)
+	`), id).Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt, projectScanner{&cs.Project})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -642,7 +643,7 @@ func (s *Store) GetChatSession(ctx context.Context, id string) (*ChatSession, er
 }
 
 func (s *Store) ListChatSessions(ctx context.Context, userID, deviceID string) ([]ChatSession, error) {
-	query := `SELECT id, user_id, device_id, title, created_at, updated_at FROM chat_sessions WHERE user_id = ?`
+	query := `SELECT id, user_id, device_id, title, created_at, updated_at, project_json FROM chat_sessions WHERE user_id = ?`
 	args := []any{userID}
 	if deviceID != "" {
 		query += ` AND device_id = ?`
@@ -657,7 +658,7 @@ func (s *Store) ListChatSessions(ctx context.Context, userID, deviceID string) (
 	var out []ChatSession
 	for rows.Next() {
 		var cs ChatSession
-		if err := rows.Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt); err != nil {
+		if err := rows.Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt, projectScanner{&cs.Project}); err != nil {
 			return nil, err
 		}
 		out = append(out, cs)

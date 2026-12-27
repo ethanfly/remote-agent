@@ -257,7 +257,9 @@ export interface DeviceGrant {
   created_at: number
 }
 
+export type Project = Record<'ID'|'Name'|'Root'|'Branch'|'Stack'|'Build'|'Test'|'Commands'|'Model'|'Rules'|'Skills'|'Memory'|'Env', string>
 export interface ChatSession {
+  project?: Project
   id: string
   user_id: string
   device_id: string

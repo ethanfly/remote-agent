@@ -102,6 +102,9 @@ func (s *Server) executeStep(ctx context.Context, t store.Task) string {
 	if role, ok := s.store.GetUserDeviceRole(ctx, u, device); !ok || !role.CanOperate() {
 		return "设备操作权限不足"
 	}
+	if !cs.Project.Valid(device) {
+		return "项目目录授权失效"
+	}
 	m, err := s.coord.ResolveModel(ctx, t.Input.ModelID)
 	if err != nil || m == nil || m.Model != t.Input.Model || m.BaseURL != t.Input.URL || m.ProfileID != t.Input.ModelID {
 		return "原模型配置不可用"
@@ -229,6 +232,9 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		if len(existing) > 0 {
 			writeJSON(w, 200, existing[0])
 			return
+		}
+		if cs.Project != nil {
+			req.ModelID = cs.Project.Model
 		}
 		m, err := s.coord.ResolveModel(r.Context(), req.ModelID)
 		if err != nil || m == nil {

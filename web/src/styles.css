@@ -2503,3 +2503,9 @@ tr.row-selected td { background: var(--surface-subtle); }
   .preview-modal-v14 .preview-stage img { max-height: calc(88dvh - 290px); min-height: 180px; }
   .fm-name { max-width: 160px; }
 }
+
+.projects { width: min(92vw, 460px); max-height: 85dvh; margin: auto; padding: 18px; border: 0; border-radius: 14px; background: var(--panel, white); color: inherit; overflow-wrap: anywhere; }
+.projects::backdrop { background: #11182780; }
+.projects :is(button,summary) { padding: 9px; cursor: pointer; margin: 3px; }
+.projects :is(label,textarea,select) { display: block; width: 100%; margin: 6px 0; }
+.projects :is(textarea,select) { padding: 8px; font-size: 16px; }

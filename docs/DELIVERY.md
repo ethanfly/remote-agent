@@ -147,3 +147,16 @@ node --test web/stream.test.mjs web/performance.test.mjs
 | 重启与未知副作用 | 调用前持久化运行态，成功后写完成步数。服务重启扫描队列，运行、暂停中、取消中转待确认。核对会话后选择确认重跑或取消 | 同库重新构造 API 服务，验证排队恢复、中断拒绝普通继续、显式确认后跳过已完成步。未做真实断电、多实例验证 |
 
 专项 go test ./internal/server/api -run TestAttachmentUploadAndMultimodalTurn/BackgroundTasks -count=2 通过，见 internal/server/api/attachment_test.go。npm.cmd --prefix web run build、node --test web/stream.test.mjs web/performance.test.mjs（既有 6 项）、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入提示拒绝访问。go test ./... 在 TestScreenCapturePrimary、TestEndToEndControlPlaneAndDaemon 因 Windows BitBlt 截屏失败及 HTTP 502 未通过（bin/test16a.log），仅排除这两项后通过（bin/test16a-rest.log）。未实测交互桌面、手机浏览器操作与断网、真实模型和设备、PostgreSQL、Linux 实机。
+
+## 1.6b 项目工作区 · 2026-12-28
+
+本地专项通过，实机待验。internal/store/store.go、models.go、project.go 在 SQLite 与 PostgreSQL 启动迁移中给 chat_sessions 增加 project_json TEXT，默认 JSON null 兼容普通会话。项目配置为会话快照，同项目新会话复制配置与项目 ID。回退保留列，旧服务无法应用项目约束，回退前停止项目任务与会话。版本元数据随 1.6 里程碑更新。
+
+| 能力 | 入口、实现与复验 | 证据与边界 |
+|---|---|---|
+| 设备授权与环境 | web/src/Projects.tsx、api.ts、types.ts → internal/server/api/server.go 的 POST /api/v1/sessions。控制台点项目，选设备授权范围内的绝对目录，环境填 TOKEN,HOME。尝试越界目录、赋值及其他用户的来源会话 | internal/store/project_test.go 验证 Windows 盘符、同前缀越界、父目录、Linux 授权与撤销。internal/server/api/attachment_test.go 验证赋值 400、跨用户复制 403。配置限 16 KiB，环境仅保存名称 |
+| 分支、技术栈、构建、测试、常用命令 | 在新建项目填写预期 Git 分支、技术栈及命令。打开项目详情，点击命令填入直连工具，核对后执行。分支由用户指定，实际分支可通过 git branch --show-current 核实 | web/src/App.tsx、Projects.tsx、styles.css 构建通过。命令点击、实际仓库和手机布局待验 |
+| 模型、规则、Skills、记忆与会话 | 同设备创建 A、B，分别填模型及独立指令和手工记忆，切换项目后新建对话。internal/server/agent/runner.go 使用项目配置并关闭全局记忆召回和保存，api/tasks.go 复用项目模型 | SQLite + HTTP 模型验证不同项目 ID、同项目复制、请求指定无效模型仍走项目模型，提示包含 A 的规则、Skills、记忆、环境名且无 B 记忆。当前项目入口依赖最近 100 条会话，删除最后一个会话也会删除该项目配置。配置变更需新建项目 |
+| 工具 cwd | 直连与 AI 共用 ExecuteToolWithID，审批哈希前绑定 shell cwd、文件与搜索路径。用 pwd 或 Get-Location 核对 | 单测验证覆盖外部 cwd、相对文件路径与搜索默认目录，HTTP 越界读取 400。命令内部访问范围仍由设备策略、审批和操作系统权限决定，真实设备执行待验 |
+
+专项 go test ./internal/server/api ./internal/store -run 'TestAttachmentUploadAndMultimodalTurn/Projects|TestProjectDirectory' -count=2 通过。npm.cmd --prefix web run build、node --test web/stream.test.mjs web/performance.test.mjs（既有 6 项）、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入提示拒绝访问。go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 Windows BitBlt 截屏失败及 HTTP 502 未通过，见 bin/test16b-final.log。排除这两项后通过，见 bin/test16b-rest.log。交互桌面、真实模型、PostgreSQL 和 Linux 实机待验。

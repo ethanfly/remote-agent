@@ -1,3 +1,4 @@
+import { Projects } from './Projects'
 import { TaskCenter } from './TaskCenter'
 import { connectEvents } from './events'
 import { useHistory } from './useHistory'
@@ -1075,9 +1076,9 @@ function ConsoleView({
   meta,
   device,
   models,
-  selectedModelId,
+  selectedModelId: defaultModel,
   setSelectedModelId,
-  sessions,
+  sessions: allSessions,
   activeSessionId,
   setActiveSessionId,
   history,
@@ -1117,6 +1118,9 @@ function ConsoleView({
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
 }) {
   const hasLLM = models.length > 0 || Boolean(meta?.llm_configured)
+  const project = allSessions.find(s => s.id === activeSessionId)?.project
+  const sessions = allSessions.filter(s => s.project?.ID === project?.ID)
+  const selectedModelId = project?.Model || defaultModel
   const [mode, setMode] = useState<'chat' | 'tool'>(hasLLM ? 'chat' : 'tool')
   const [prompt, setPrompt] = useState('')
   const [tool, setTool] = useState('shell.exec')
@@ -1145,6 +1149,17 @@ function ConsoleView({
   useEffect(() => {
     if (hasLLM) setMode((m) => m)
   }, [hasLLM])
+
+  useEffect(() => {
+    setPrompt('')
+    setCmd('git status')
+    setPathArg('')
+    setContentArg('')
+    setOldStr('')
+    setNewStr('')
+    setPattern('')
+    setPreviewAtt(null)
+  }, [project?.ID])
 
   // Reset composer attachments on session switch.
   useEffect(() => {
@@ -1275,7 +1290,7 @@ function ConsoleView({
   const createNewSession = useCallback(async () => {
     if (!device) return
     try {
-      const cs = await api.createSession(device.id, '新对话')
+      const cs = await api.createSession(device.id, '新对话', project ? activeSessionId : undefined)
       await refreshSessions()
       setActiveSessionId(cs.id)
       setPrompt('')
@@ -1284,7 +1299,7 @@ function ConsoleView({
     } catch (err) {
       flash((err as Error).message, 'err')
     }
-  }, [device, refreshSessions, setActiveSessionId, flash])
+  }, [device, refreshSessions, setActiveSessionId, flash, project, activeSessionId])
 
   useEffect(() => {
     if (!device) return
@@ -1335,7 +1350,7 @@ function ConsoleView({
 
   const ensureSession = async (): Promise<string> => {
     if (activeSessionId) return activeSessionId
-    const cs = await api.createSession(device.id, '新对话')
+    const cs = await api.createSession(device.id, '新对话', project ? activeSessionId : undefined)
     onAutoCreatedSession(cs.id)
     setActiveSessionId(cs.id)
     await refreshSessions()
@@ -1556,6 +1571,9 @@ function ConsoleView({
             </button>
           </div>
 
+          <Projects key={device.id} device={device} sessions={allSessions} active={project} models={models}
+            select={setActiveSessionId} refresh={refreshSessions} fail={message => flash(message, 'err')}
+            prepare={command => { setMode('tool'); setTool('shell.exec'); setCmd(command) }} />
           <TaskCenter session={activeSessionId || ''} model={selectedModelId || ''} />
           <div className="seg">
             <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>
@@ -1922,7 +1940,7 @@ function ConsoleView({
                   {models.length > 0 ? (
                     <div className="model-chip-select" title="选择本次对话使用的模型">
                       <IconCpu size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                      <select value={selectedModelId} onChange={(e) => setSelectedModelId(e.target.value)}>
+                      <select disabled={!!project} value={selectedModelId} onChange={(e) => setSelectedModelId(e.target.value)}>
                         {models.map((m) => (
                           <option key={m.id} value={m.id}>{m.name}</option>
                         ))}

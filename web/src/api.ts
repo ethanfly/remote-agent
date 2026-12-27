@@ -306,8 +306,8 @@ export const api = {
 
   listSessions: (deviceId?: string) =>
     req<ChatSession[]>(`/api/v1/sessions${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`),
-  createSession: (device_id: string, title?: string) =>
-    req<ChatSession>('/api/v1/sessions', { method: 'POST', body: JSON.stringify({ device_id, title }) }),
+  createSession: (device_id: string, title?: string, clone?: string, project?: Partial<ChatSession['project']>) =>
+    req<ChatSession>('/api/v1/sessions', { method: 'POST', body: JSON.stringify({ device_id, title, clone, project }) }),
   toolOutput: (id: string, call: string, signal: AbortSignal) =>
     req<{ output_text: string }>(`/api/v1/sessions/${id}?output=${encodeURIComponent(call)}`, { signal }),
   getSession: (id: string, before = '', signal?: AbortSignal) =>

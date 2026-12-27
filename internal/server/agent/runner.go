@@ -232,6 +232,19 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 	if callID == "" {
 		callID = auth.NewID("call")
 	}
+	if sessionID != "" {
+		cs, err := c.store.GetChatSession(parentCtx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if cs.Project != nil && (cs.UserID != user.ID || cs.DeviceID != device.ID) {
+			return nil, errors.New("项目会话不匹配")
+		}
+		args, err = cs.Project.ToolArgs(device, tool, args)
+		if err != nil {
+			return nil, err
+		}
+	}
 	argsHash, err := proto.ComputeArgsHash(callID, device.ID, tool, args)
 	if err != nil {
 		return nil, err
@@ -1095,6 +1108,10 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	scope := fingerprint([]string{user.ID, device.ID})
 	memCfg, memErr := c.store.GetMemoryConfig(ctx)
 	memClient := c.buildMemoryClient(memCfg)
+	if session.Project != nil {
+		memClient = nil
+		scope = fingerprint([]string{user.ID, device.ID, session.Project.ID})
+	}
 	memStatus := "记忆未启用"
 	if memErr != nil {
 		memStatus = "记忆配置不可用"
@@ -1142,7 +1159,11 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		sysPrompt += "\n\n" + strings.TrimSpace(llm.SystemPrompt)
 	}
 	skillStatus, mcpStatus := "Skills 未启用", "MCP"
-	if skillsBlock := c.buildSkillsPrompt(ctx, scope, &skillStatus); skillsBlock != "" {
+	if p := session.Project; p != nil {
+		config, _ := json.Marshal(p)
+		sysPrompt += "\n当前项目配置（Branch 是预期分支，执行前核实；Env 只引用变量名，禁止输出变量值）：" + string(config)
+		skillStatus = "项目 Skills"
+	} else if skillsBlock := c.buildSkillsPrompt(ctx, scope, &skillStatus); skillsBlock != "" {
 		sysPrompt += "\n\n" + skillsBlock
 	}
 

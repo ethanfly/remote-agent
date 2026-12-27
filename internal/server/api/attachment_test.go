@@ -37,6 +37,7 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 	blockTool := make(chan struct{}, 1)
 	stopStream := make(chan struct{})
 	firstChunk := make(chan time.Time, 1)
+	projectPrompt := make(chan string, 1)
 	taskStarted := make(chan bool, 3)
 	taskRelease := make(chan bool, 3)
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -48,6 +49,11 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if n := len(body.Messages); n > 0 && containsAll(string(body.Messages[n-1].Content), "project-probe") {
+			projectPrompt <- string(body.Messages[0].Content)
+			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+			return
+		}
 		if n := len(body.Messages); n > 0 && containsAll(string(body.Messages[n-1].Content), "task-probe") {
 			taskStarted <- true
 			select {
@@ -473,6 +479,53 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			if got, _ := doJSON(t, hc, "GET", endpoint+query, bobTok, nil); got != 403 {
 				t.Fatal(query, got)
 			}
+		}
+	})
+	t.Run("Projects", func(t *testing.T) {
+		model, err := st.GetDefaultModelProfile(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		url := ts.URL + "/api/v1/sessions"
+		create := func(token string, p *store.Project, clone string, want int) store.ChatSession {
+			t.Helper()
+			status, data := doJSON(t, hc, "POST", url, token, map[string]any{"device_id": pr.DeviceID, "project": p, "clone": clone})
+			if status != want {
+				t.Fatalf("%d %s", status, data)
+			}
+			var row store.ChatSession
+			if want == 201 && (json.Unmarshal(data, &row) != nil || row.Project == nil) {
+				t.Fatal(string(data))
+			}
+			return row
+		}
+		p := &store.Project{Name: "demo", Root: `C:\demo`, Model: model.ID, Memory: "only A", Skills: "demo-skill", Rules: "demo-rule", Env: "TOKEN=value"}
+		create(tok, p, "", 400)
+		p.Env = "TOKEN,HOME"
+		a := create(tok, p, "", 201)
+		p.Memory = "only B"
+		b := create(tok, p, "", 201)
+		copy := create(tok, nil, a.ID, 201)
+		if copy.Project.ID != a.Project.ID || copy.Project.Memory != "only A" || b.Project.ID == a.Project.ID {
+			t.Fatal(copy)
+		}
+		create(bobTok, nil, a.ID, 403)
+		code, data := doJSON(t, hc, "POST", url+"/"+copy.ID+"/messages", tok, map[string]string{"content": "project-probe", "model_id": "missing"})
+		if code != 202 {
+			t.Fatal(code, string(data))
+		}
+		select {
+		case prompt := <-projectPrompt:
+			if !strings.Contains(prompt, "only A") || !strings.Contains(prompt, "demo-skill") || !strings.Contains(prompt, "demo-rule") || !strings.Contains(prompt, "TOKEN,HOME") || strings.Contains(prompt, "only B") {
+				t.Fatal(prompt)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("project model timeout")
+		}
+
+		status, _ := doJSON(t, hc, "POST", url+"/"+a.ID+"/tool-run", tok, map[string]any{"tool": "fs.read", "args": map[string]string{"path": "../other"}})
+		if status != 400 {
+			t.Fatal(status)
 		}
 	})
 	t.Run("BackgroundTasks", func(t *testing.T) {

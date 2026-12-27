@@ -1118,23 +1118,51 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 32768)
 	var req struct {
-		DeviceID string `json:"device_id"`
-		Title    string `json:"title"`
+		Project  *store.Project `json:"project"`
+		Clone    string         `json:"clone"`
+		DeviceID string         `json:"device_id"`
+		Title    string         `json:"title"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	d, _, ok := s.loadDeviceWithRole(w, r, req.DeviceID)
+	d, role, ok := s.loadDeviceWithRole(w, r, req.DeviceID)
 	if !ok {
 		return
+	}
+	if req.Clone != "" {
+		source, err := s.store.GetChatSession(r.Context(), req.Clone)
+		if err != nil || source.UserID != currentUser(r).ID || source.DeviceID != d.ID || source.Project == nil {
+			writeError(w, 403, "项目不可用")
+			return
+		}
+		req.Project = source.Project
+	} else if req.Project != nil {
+		req.Project.ID = auth.NewID("project")
+	}
+	if p := req.Project; p != nil {
+		if !role.CanOperate() {
+			writeError(w, 403, "需要设备操作权限")
+			return
+		}
+		if !p.Valid(d) {
+			writeError(w, 400, "请检查授权目录、项目名称、环境引用及配置大小")
+			return
+		}
+		m, err := s.coord.ResolveModel(r.Context(), p.Model)
+		if err != nil || m == nil || m.ProfileID != p.Model {
+			writeError(w, 400, "请选择可用模型")
+			return
+		}
 	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = "会话 · " + d.Name
 	}
 	cs := &store.ChatSession{
-		ID:       auth.NewID("chat"),
+		ID: auth.NewID("chat"), Project: req.Project,
 		UserID:   currentUser(r).ID,
 		DeviceID: d.ID,
 		Title:    title,
@@ -1179,6 +1207,13 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024*1024)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
+	}
+	if cs.Project != nil {
+		if !cs.Project.Valid(d) {
+			writeError(w, 403, "项目目录授权失效")
+			return
+		}
+		req.ModelID = cs.Project.Model
 	}
 	content := strings.TrimSpace(req.Content)
 	if len(req.AttachmentIDs) > maxMessageFiles {
@@ -1293,6 +1328,10 @@ func (s *Server) handleToolRun(w http.ResponseWriter, r *http.Request) {
 	}
 	if !proto.IsValidTool(req.Tool) {
 		writeError(w, http.StatusBadRequest, "unsupported tool")
+		return
+	}
+	if _, err := cs.Project.ToolArgs(d, req.Tool, req.Args); err != nil {
+		writeError(w, 400, err.Error())
 		return
 	}
 	user := currentUser(r)
@@ -1473,7 +1512,7 @@ func (s *Server) loadSessionAccess(w http.ResponseWriter, r *http.Request, sessi
 	if !ok {
 		return nil, nil, "", false
 	}
-	if cs.UserID != currentUser(r).ID && !role.CanManage() {
+	if cs.UserID != currentUser(r).ID && (cs.Project != nil || !role.CanManage()) {
 		writeError(w, http.StatusForbidden, "no access to this session")
 		return nil, nil, "", false
 	}
