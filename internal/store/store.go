@@ -714,10 +714,14 @@ func (s *Store) AppendMessage(ctx context.Context, m *Message) error {
 }
 
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`
+	return s.queryMessages(ctx, `
 		SELECT id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at,trace_json
 		FROM messages WHERE session_id = ? ORDER BY created_at ASC
-	`), sessionID)
+	`, sessionID)
+}
+
+func (s *Store) queryMessages(ctx context.Context, query string, args ...any) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -899,7 +903,7 @@ func (s *Store) SetToolCallApproval(ctx context.Context, callID, approvalID stri
 }
 
 func (s *Store) ListToolCallsBySession(ctx context.Context, sessionID string) ([]ToolCallRecord, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`
+	return s.queryCalls(ctx, `
 		SELECT t.id, t.session_id, t.device_id, COALESCE(d.name, ''), t.user_id, COALESCE(u.username, ''),
 		       t.tool, t.args_json, t.args_hash, t.risk_level, t.status, t.approval_id,
 		       t.output_text, t.exit_code, t.error_text, t.started_at, t.finished_at, t.created_at
@@ -908,7 +912,11 @@ func (s *Store) ListToolCallsBySession(ctx context.Context, sessionID string) ([
 		LEFT JOIN users u ON u.id = t.user_id
 		WHERE t.session_id = ?
 		ORDER BY t.created_at ASC
-	`), sessionID)
+	`, sessionID)
+}
+
+func (s *Store) queryCalls(ctx context.Context, query string, args ...any) ([]ToolCallRecord, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(query), args...)
 	if err != nil {
 		return nil, err
 	}

@@ -1,3 +1,4 @@
+import { connectEvents } from './events'
 import React, { useCallback, useEffect, useState } from 'react'
 import { api } from './api'
 import { IconAlert, IconDownload, IconRefresh, IconShield, IconUpload } from './Icons'
@@ -45,7 +46,8 @@ export function AlertsSettings({ flash }: { flash: (text: string, kind?: 'ok' | 
 
   useEffect(() => {
     void loadAll()
-    const es = new EventSource('/api/v1/events', { withCredentials: true })
+    const es = connectEvents('/api/v1/events')
+    es.addEventListener('snapshot', () => void loadAll())
     es.addEventListener('alert_event', (e) => {
       try {
         const ev = JSON.parse((e as MessageEvent).data) as AlertEvent

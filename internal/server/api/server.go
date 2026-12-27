@@ -1142,33 +1142,6 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, cs)
 }
 
-func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
-	cs, d, _, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
-	if !ok {
-		return
-	}
-	msgs, _ := s.store.ListMessages(r.Context(), cs.ID)
-	calls, _ := s.store.ListToolCallsBySession(r.Context(), cs.ID)
-	if msgs == nil {
-		msgs = []store.Message{}
-	}
-	if calls == nil {
-		calls = []store.ToolCallRecord{}
-	}
-	if s.hub.IsOnline(d.ID) {
-		d.Status = "online"
-	} else if d.RevokedAt == 0 {
-		d.Status = "offline"
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"session":     cs,
-		"device":      d,
-		"turn_active": s.coord.TurnActive(cs.ID),
-		"messages":    msgs,
-		"tool_calls":  calls,
-	})
-}
-
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	cs, _, _, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
 	if !ok {
@@ -1350,52 +1323,6 @@ func (s *Server) handleCancelCall(w http.ResponseWriter, r *http.Request) {
 	cancelled := s.coord.CancelCall(callID)
 	_ = s.hub.CancelCall(r.Context(), d.ID, callID, "cancelled by "+currentUser(r).Username)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "local_cancelled": cancelled})
-}
-
-func (s *Server) handleSessionSSE(w http.ResponseWriter, r *http.Request) {
-	cs, _, _, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
-	if !ok {
-		return
-	}
-	ch, unsub := s.broker.SubscribeSession(cs.ID)
-	defer unsub()
-	s.streamSSE(w, r, ch)
-}
-
-func (s *Server) handleUserSSE(w http.ResponseWriter, r *http.Request) {
-	ch, unsub := s.broker.SubscribeUser(currentUser(r).ID)
-	defer unsub()
-	s.streamSSE(w, r, ch)
-}
-
-func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, ch chan sse.Event) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("Connection", "keep-alive")
-	// Disable proxy buffering in Baota Nginx / Caddy so SSE chunks arrive instantly.
-	w.Header().Set("X-Accel-Buffering", "no")
-	_, _ = w.Write([]byte(": connected\n\n"))
-	flusher.Flush()
-
-	ping := time.NewTicker(15 * time.Second)
-	defer ping.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case ev := <-ch:
-			_, _ = w.Write(ev.Encode())
-			flusher.Flush()
-		case <-ping.C:
-			_, _ = w.Write([]byte(": ping\n\n"))
-			flusher.Flush()
-		}
-	}
 }
 
 // ---------- Approvals & Audit ----------

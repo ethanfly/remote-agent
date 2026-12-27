@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -11,6 +12,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -362,6 +365,81 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 	if err != nil || len(after) != len(snapshot.Messages)+2 || after[len(after)-1].Content != "已收到图片与文件。" {
 		t.Fatalf("resume failed %v count %d", err, len(after))
 	}
+	t.Run("HTTPReplay", func(t *testing.T) {
+		readFrame := func(last string) (string, string) {
+			ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, "GET", endpoint+"/events?after=stale", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+tok)
+			req.Header.Set("Last-Event-ID", last)
+			res, err := hc.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			scan := bufio.NewScanner(res.Body)
+			var id string
+			for scan.Scan() {
+				line := scan.Text()
+				if strings.HasPrefix(line, "id: ") {
+					id = strings.TrimPrefix(line, "id: ")
+				}
+				if strings.HasPrefix(line, "event: ") {
+					return id, strings.TrimPrefix(line, "event: ")
+				}
+			}
+			t.Fatalf("missing SSE frame %d %v", res.StatusCode, scan.Err())
+			return "", ""
+		}
+		id, kind := readFrame("")
+		if id == "" || kind != "snapshot" {
+			t.Fatal(id, kind)
+		}
+		broker.PublishSession(cs.ID, "session_updated", true)
+		next, kind := readFrame(id)
+		if next == id || next == "" || kind != "session_updated" {
+			t.Fatal(next, kind)
+		}
+	})
+	t.Run("History", func(t *testing.T) {
+		stamp := time.Now().UnixMilli() + 10000
+		call := store.ToolCallRecord{ID: "z-call", SessionID: cs.ID, DeviceID: cs.DeviceID, UserID: cs.UserID, CreatedAt: stamp, Tool: "fs_list", OutputText: "lazy-output", Status: "succeeded"}
+		if err := st.CreateToolCall(ctx, &call); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendMessage(ctx, &store.Message{ID: "a-message", SessionID: cs.ID, Role: "user", Content: "same-time", CreatedAt: stamp}); err != nil {
+			t.Fatal(err)
+		}
+		status, data := doJSON(t, hc, "GET", endpoint+"?limit=1", tok, nil)
+		var page struct {
+			Next  string                 `json:"next_cursor"`
+			Calls []store.ToolCallRecord `json:"tool_calls"`
+		}
+		if status != 200 || json.Unmarshal(data, &page) != nil || page.Next == "" || len(page.Calls) != 1 || !page.Calls[0].OutputPending || bytes.Contains(data, []byte("lazy-output")) {
+			t.Fatalf("page %d %s", status, data)
+		}
+		status, data = doJSON(t, hc, "GET", endpoint+"?limit=1&before="+url.QueryEscape(page.Next), tok, nil)
+		if status != 200 || !bytes.Contains(data, []byte("same-time")) || bytes.Contains(data, []byte("z-call")) {
+			t.Fatalf("second page %s", data)
+		}
+		status, data = doJSON(t, hc, "GET", endpoint+"?output=z-call", tok, nil)
+		if status != 200 || !bytes.Contains(data, []byte("lazy-output")) {
+			t.Fatal(status, string(data))
+		}
+		for query, want := range map[string]int{"?limit=101": 400, "?limit=1&before=bad": 400, "?output=missing": 404} {
+			if got, _ := doJSON(t, hc, "GET", endpoint+query, tok, nil); got != want {
+				t.Fatal(query, got)
+			}
+		}
+		for _, query := range []string{"?limit=1", "?output=z-call", "/events"} {
+			if got, _ := doJSON(t, hc, "GET", endpoint+query, bobTok, nil); got != 403 {
+				t.Fatal(query, got)
+			}
+		}
+	})
 	mu.Lock()
 	defer mu.Unlock()
 	if !llmSawImageURL || !llmSawFileText {

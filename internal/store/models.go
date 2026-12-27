@@ -117,19 +117,20 @@ type Attachment struct {
 }
 
 type ToolCallRecord struct {
-	ID         string          `json:"id"`
-	SessionID  string          `json:"session_id"`
-	DeviceID   string          `json:"device_id"`
-	DeviceName string          `json:"device_name,omitempty"`
-	UserID     string          `json:"user_id"`
-	Username   string          `json:"username,omitempty"`
-	Tool       string          `json:"tool"`
-	Args       json.RawMessage `json:"args"`
-	ArgsHash   string          `json:"args_hash"`
-	RiskLevel  proto.RiskLevel `json:"risk_level"`
-	Status     string          `json:"status"`
-	ApprovalID string          `json:"approval_id,omitempty"`
-	OutputText string          `json:"output_text"`
+	ID            string          `json:"id"`
+	SessionID     string          `json:"session_id"`
+	DeviceID      string          `json:"device_id"`
+	DeviceName    string          `json:"device_name,omitempty"`
+	UserID        string          `json:"user_id"`
+	Username      string          `json:"username,omitempty"`
+	Tool          string          `json:"tool"`
+	Args          json.RawMessage `json:"args"`
+	ArgsHash      string          `json:"args_hash"`
+	RiskLevel     proto.RiskLevel `json:"risk_level"`
+	Status        string          `json:"status"`
+	ApprovalID    string          `json:"approval_id,omitempty"`
+	OutputPending bool            `json:"output_pending,omitempty"`
+	OutputText    string          `json:"output_text"`
 	// RawOutput is transient (never persisted to DB): full tool output before
 	// OutputSink compaction, returned to synchronous/polling tool-run callers.
 	RawOutput  json.RawMessage `json:"-"`

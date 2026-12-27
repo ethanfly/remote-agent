@@ -72,3 +72,23 @@ Windows 本地使用工作树 bin 下的 Go 构建缓存和临时目录，关闭
 - npm.cmd --prefix web run build、node --test web/stream.test.mjs（2 项）、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出码 0，用户目录 Go 模块版本缓存写入仍提示拒绝访问。
 - go test ./... 全量失败。TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 在 Windows BitBlt 截屏失败，后者 HTTP 502，待交互桌面复验。
 - Token 按序列化字节数约每三字节一个、图片每张 1536 估算，实际用量见供应商返回值。摘要为有长度上限的本地摘录。缓存与熔断为进程内状态。未验证真实供应商、真实设备并发、手机浏览器、外部记忆及 MCP 服务、PostgreSQL、Linux 实机或多实例。
+
+## 1.5d 事件恢复和长会话 · 2026-12-28
+
+| 能力 | 实现路径 | 验收步骤与本地证据 |
+| --- | --- | --- |
+| SSE ID 与重放 | internal/server/sse/broker.go、internal/server/api/history.go | 连接会话 events，保存首帧 ID，断开后发布事件，用 Last-Event-ID 重连。TestAttachmentUploadAndMultimodalTurn/HTTPReplay 通过，验证请求头优先于 after。TestReplay、TestUserReplay 验证会话隔离、用户隔离和不重复发送游标所在事件。 |
+| 拥塞和快照 | broker.go、web/src/useHistory.ts、App.tsx、AlertsSettings.tsx | TestReplay 向慢订阅者连续发送 257 帧，验证收到带草稿的 snapshot 和后续 agent_done，过期游标重新同步时草稿已清空。通过。客户端收到 snapshot 后重新获取有权限的持久状态。全进程重放窗口最多 192 项、8 MiB 数据，每连接 256 帧，活跃回复草稿上限 1 MiB，终稿按 ID 覆盖。 |
+| 离线、后台恢复和取消 | web/src/events.ts、useHistory.ts、VirtualList.tsx | 聊天、用户事件和告警共用连接逻辑，隐藏或离线时断开，恢复时携带 after，错误重试间隔 0.5 至 10 秒。切换会话或卸载时取消连接、计时器和相关历史请求，折叠输出取消下载。web/stream.test.mjs 模拟浏览器事件验证断网、切后台、游标、去重、关闭后不再接收，通过。整轮停止由附件集成测试覆盖。 |
+| 历史游标 | internal/store/history.go、store.go、internal/server/api/history.go、web/src/api.ts | 会话顶部点「加载更早记录」，每页 50 条，服务端允许 1 至 100 条，按 created_at 和 ID 合并消息与调用。「回到最新」重新同步。TestAttachmentUploadAndMultimodalTurn/History 在 SQLite 验证相同时间戳跨页、错误游标和超限 400、越权 403，通过。未传分页参数沿用完整详情。 |
+| 工具输出按需加载 | internal/store/models.go、history.go、web/src/VirtualList.tsx | 分页仅返回 output_pending，展开历史工具卡后按会话和调用 ID 取输出。History 验证首屏不含输出、按需读取原文、缺失 404、越权 403，通过。实时执行仍接收工具流和最终结果。 |
+| 分片、增量更新和缓存 | web/src/stream.ts、useHistory.ts | 以消息或调用 ID 合并分片，75 毫秒刷新，终稿前立即刷新。消息和调用各保留最多 300 条，向前翻页淘汰较新条目，实时工具预览保留末尾 262144 个字符。前端测试覆盖分片顺序、取消、终稿去重、双向缓存淘汰，通过。 |
+| 虚拟列表与滚动 | web/src/VirtualList.tsx、App.tsx | 视口上下预留 600px，离开范围后以实测高度占位。距底部 32px 内跟随，向上阅读时记录可见行及偏移。构建通过。待浏览器实测长会话翻页、展开工具、滚动时持续输出和图片延迟加载。 |
+| 按职责拆分 | internal/server/api/history.go、internal/store/history.go、web/src/events.ts、useHistory.ts、VirtualList.tsx | 从 server.go、App.tsx 抽出历史查询、事件连接、会话同步与列表渲染。Go 编译、vet、TypeScript 和 Vite 构建通过。 |
+
+### 本地验证和遗留
+
+- Windows 工作树内使用 bin/go-cache 和 bin 临时目录，GOPROXY=off，测试进程 PATH 排除 WindowsApps。专项 go test ./internal/server/sse ./internal/server/api -run "Test(Replay|UserReplay|AttachmentUpload)" -count=2 通过。随后增加 HTTPReplay，在下述排除截屏的回归中通过。
+- go test ./... 失败，bin/test15d.log 记录 TestScreenCapturePrimary 的 Windows BitBlt 失败及 TestEndToEndControlPlaneAndDaemon 截屏 HTTP 502。go test ./... -skip "^(TestScreenCapturePrimary|TestEndToEndControlPlaneAndDaemon)$" 通过。两项待交互桌面复验。
+- npm.cmd --prefix web run build、node --test web/stream.test.mjs（5 项）、go vet ./...、git diff --check 通过。GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./... 退出码 0，Go 提示用户目录模块版本缓存写入拒绝访问。
+- 沿用既有表及配置，无数据库迁移，版本元数据随 1.5 里程碑统一更新。重启或跨实例超出重放窗口时重新取持久状态，尚未落库的分片只在原进程保留。未实测 PostgreSQL、Linux 实机、多实例、反向代理、真实弱网及手机后台恢复。性能指标留待 1.5e 实测。

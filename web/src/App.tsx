@@ -1,4 +1,7 @@
-import { mergeAssistant, usageText } from './stream'
+import { connectEvents } from './events'
+import { useHistory } from './useHistory'
+import { VirtualList, ToolOutput } from './VirtualList'
+import { usageText } from './stream'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import {
@@ -403,7 +406,10 @@ export default function App() {
     refreshDevices().catch(() => {})
     refreshModels().catch(() => {})
     refreshApprovals().catch(() => {})
-    const es = new EventSource('/api/v1/events', { withCredentials: true })
+    const es = connectEvents('/api/v1/events')
+    es.addEventListener('snapshot', () => {
+      void Promise.allSettled([refreshDevices(), refreshApprovals(), refreshModels()])
+    })
     es.addEventListener('device_status', (e) => {
       const payload = JSON.parse((e as MessageEvent).data) as {
         device_id: string
@@ -504,88 +510,10 @@ export default function App() {
       setMessages([])
       setCalls([])
     }
-    const es = new EventSource(`/api/v1/sessions/${activeSessionId}/events`, { withCredentials: true })
-    let revision = 0
-    let requestNumber = 0
-    const refreshDetail = async () => {
-      const request = ++requestNumber
-      const current = revision
-      const detail = await api.getSession(activeSessionId)
-      if (request !== requestNumber || es.readyState === EventSource.CLOSED) return
-      if (current === revision && detail.turn_active !== undefined) {
-        setAgentBusy({ active: detail.turn_active, label: 'Agent' })
-      }
-      setMessages(prev => {
-        const ids = new Set(detail.messages.map(m => m.id))
-        const pending = prev.filter(m => m.session_id === activeSessionId && !ids.has(m.id) &&
-          (!m.id.startsWith('opt-') || !detail.messages.some(dm => dm.role === 'user' && dm.content === m.content)))
-        return [...detail.messages, ...pending]
-      })
-      setCalls(prev => current === revision ? detail.tool_calls : prev)
-    }
-    if (!isAutoCreated) void refreshDetail().catch(() => {})
-    es.onopen = () => { void refreshDetail().catch(() => {}) }
-    es.addEventListener('assistant_delta', event => {
-      revision++
-      setAgentBusy(cur => cur.active ? cur : { active: true, label: 'Agent' })
-      const part = JSON.parse((event as MessageEvent).data) as Message
-      setMessages(prev => mergeAssistant(prev, part, true))
-    })
-    es.addEventListener('agent_start', (e) => {
-      revision++
-      const d = JSON.parse((e as MessageEvent).data) as { model_name?: string; model?: string }
-      setAgentBusy({ active: true, label: d.model_name || d.model || 'Agent' })
-      setMemoryHint('')
-    })
-    es.addEventListener('memory_recalled', (e) => {
-      const d = JSON.parse((e as MessageEvent).data) as { count?: number }
-      if (d.count) setMemoryHint(`已召回 ${d.count} 条 OpenViking 记忆`)
-    })
-    es.addEventListener('agent_done', () => {
-      revision++
-      setAgentBusy({ active: false, label: '' })
-      refreshSessions(activeDeviceId).catch(() => {})
-    })
-    es.addEventListener('session_updated', () => {
-      refreshSessions(activeDeviceId).catch(() => {})
-    })
-    es.addEventListener('message', (e) => {
-      const msg = JSON.parse((e as MessageEvent).data) as Message
-      setMessages((prev) => {
-        if (msg.role === 'assistant') return mergeAssistant(prev, msg, false)
-        if (prev.some((m) => m.id === msg.id)) return prev
-        if (msg.role === 'user') {
-          const optIdx = prev.findIndex((m) => m.id.startsWith('opt-') && m.content === msg.content)
-          if (optIdx >= 0) {
-            const next = prev.slice()
-            next[optIdx] = msg
-            return next
-          }
-        }
-        return [...prev, msg]
-      })
-    })
-    es.addEventListener('tool_created', (e) => {
-      const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
-      setCalls((prev) => (prev.some((c) => c.id === tc.id) ? prev : [...prev, tc]))
-    })
-    es.addEventListener('tool_start', (e) => {
-      const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
-      setCalls((prev) => prev.map((c) => (c.id === tc.id ? { ...c, ...tc, output_text: '' } : c)))
-    })
-    es.addEventListener('tool_chunk', (e) => {
-      const ch = JSON.parse((e as MessageEvent).data) as { call_id: string; data: string }
-      setCalls((prev) =>
-        prev.map((c) => (c.id === ch.call_id ? { ...c, output_text: (c.output_text || '') + ch.data } : c))
-      )
-    })
-    es.addEventListener('tool_done', (e) => {
-      const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
-      setCalls((prev) => prev.map((c) => (c.id === tc.id ? tc : c)))
-    })
-    return () => es.close()
+
   }, [user, activeSessionId, activeDeviceId, refreshSessions])
 
+  const history = useHistory(user ? activeSessionId : '', activeDeviceId, setMessages, setCalls, setAgentBusy, setMemoryHint, refreshSessions)
   const pendingApprovals = useMemo(() => approvals.filter((a) => a.state === 'pending'), [approvals])
   const activeDevice = useMemo(() => devices.find((d) => d.id === activeDeviceId) || null, [devices, activeDeviceId])
 
@@ -789,6 +717,7 @@ export default function App() {
             sessions={sessions}
             activeSessionId={activeSessionId}
             setActiveSessionId={setActiveSessionId}
+            history={history}
             messages={messages}
             calls={calls}
             agentBusy={agentBusy}
@@ -1150,6 +1079,7 @@ function ConsoleView({
   sessions,
   activeSessionId,
   setActiveSessionId,
+  history,
   messages,
   calls,
   agentBusy,
@@ -1171,6 +1101,7 @@ function ConsoleView({
   sessions: ChatSession[]
   activeSessionId: string
   setActiveSessionId: (id: string) => void
+  history: ReturnType<typeof useHistory>
   messages: Message[]
   calls: ToolCallRecord[]
   agentBusy: { active: boolean; label: string }
@@ -1207,7 +1138,7 @@ function ConsoleView({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const endRef = useRef<HTMLDivElement>(null)
+
   const dragDepthRef = useRef(0)
 
   useEffect(() => {
@@ -1233,13 +1164,9 @@ function ConsoleView({
     for (const c of calls) {
       items.push({ kind: 'call', ts: c.created_at, data: c })
     }
-    items.sort((a, b) => a.ts - b.ts)
+    items.sort((a, b) => a.ts - b.ts || a.data.id.localeCompare(b.data.id))
     return items
   }, [messages, calls])
-
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [timeline.length, agentBusy.active, pendingAtts.length])
 
   // Auto-resize textarea
   useEffect(() => {
@@ -1639,8 +1566,13 @@ function ConsoleView({
         </div>
 
         {/* Timeline */}
-        <div className="console-scroll">
-          <div className="timeline">
+        <VirtualList key={history.generation} session={activeSessionId} rows={timeline} header={activeSessionId && (
+          <div className="row-between muted">
+            <span>{history.status} {history.error}</span>
+            {history.before && <button className="btn btn-sm" disabled={history.loading} onClick={history.older}>加载更早记录</button>}
+            <button className="btn btn-sm" disabled={history.loading} onClick={history.latest}>回到最新</button>
+          </div>
+        )} empty={<>
             {timeline.length === 0 && (
               <div className="hero-empty">
                 <div className="hero-status">
@@ -1693,7 +1625,7 @@ function ConsoleView({
               </div>
             )}
 
-            {timeline.map((item) => {
+        </>} renderRow={(item) => {
               if (item.kind === 'msg') {
                 const m = item.data
                 if (m.role === 'user') {
@@ -1874,6 +1806,7 @@ function ConsoleView({
                           <pre className="tool-args-pre">{argsDetail}</pre>
                         </>
                       )}
+                      {c.output_pending && <ToolOutput call={c} render={renderOutputPretty} />}
                       {c.error_text && (
                         <div className="alert alert-err" style={{ marginTop: 8, marginBottom: 0 }}>{c.error_text}</div>
                       )}
@@ -1887,8 +1820,7 @@ function ConsoleView({
                   )}
                 </div>
               )
-            })}
-
+            }}>
             {agentBusy.active && (
               <div className="thinking-row">
                 <div className="avatar avatar-ai"><BrandMark size={18} /></div>
@@ -1898,9 +1830,7 @@ function ConsoleView({
                 </div>
               </div>
             )}
-            <div ref={endRef} />
-          </div>
-        </div>
+        </VirtualList>
 
         {/* Bottom composer */}
         <div className="composer-dock">

@@ -308,9 +308,11 @@ export const api = {
     req<ChatSession[]>(`/api/v1/sessions${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`),
   createSession: (device_id: string, title?: string) =>
     req<ChatSession>('/api/v1/sessions', { method: 'POST', body: JSON.stringify({ device_id, title }) }),
-  getSession: (id: string) =>
-    req<{ session: ChatSession; device: Device; turn_active?: boolean; messages: Message[]; tool_calls: ToolCallRecord[] }>(
-      `/api/v1/sessions/${id}`
+  toolOutput: (id: string, call: string, signal: AbortSignal) =>
+    req<{ output_text: string }>(`/api/v1/sessions/${id}?output=${encodeURIComponent(call)}`, { signal }),
+  getSession: (id: string, before = '', signal?: AbortSignal) =>
+    req<{ session: ChatSession; device: Device; next_cursor: string; turn_active?: boolean; messages: Message[]; tool_calls: ToolCallRecord[] }>(
+      `/api/v1/sessions/${id}?limit=50&before=${encodeURIComponent(before)}`, { signal }
     ),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/v1/sessions/${id}`, { method: 'DELETE' }),
   postMessage: (sessionId: string, content: string, model_id?: string, attachment_ids?: string[], backup?: ModelProfile, resume_from?: string) =>

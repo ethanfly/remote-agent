@@ -321,6 +321,7 @@ export interface ToolCallRecord {
   risk_level: RiskLevel
   status: string
   approval_id?: string
+  output_pending?: boolean
   output_text: string
   exit_code?: number | null
   error_text?: string
