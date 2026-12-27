@@ -684,6 +684,14 @@ func (s *Store) AppendMessage(ctx context.Context, m *Message) error {
 	if m.CreatedAt == 0 {
 		m.CreatedAt = time.Now().UnixMilli()
 	}
+	// Previous streaming steps can be several milliseconds ahead of the wall clock.
+	if m.Role == "user" {
+		var last int64
+		if err := s.db.QueryRowContext(ctx, s.q("SELECT COALESCE(MAX(created_at),0) FROM messages WHERE session_id = ?"), m.SessionID).Scan(&last); err != nil {
+			return err
+		}
+		m.CreatedAt = max(m.CreatedAt, last+1)
+	}
 	tc := ""
 	if len(m.ToolCalls) > 0 {
 		tc = string(m.ToolCalls)

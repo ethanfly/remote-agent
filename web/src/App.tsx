@@ -1736,7 +1736,8 @@ function ConsoleView({
                       </div>
                       <div className="msg-bubble msg-assistant">
                         <Markdown text={m.content} />
-                        {m.trace && <details style={{ overflowWrap: 'anywhere', fontSize: 12 }}>
+                        {m.trace?.Context && <small style={{ overflowWrap: 'anywhere' }}>{m.trace.Context}</small>}
+                        {m.trace && !m.trace.Command && <details style={{ overflowWrap: 'anywhere', fontSize: 12 }}>
                           <summary>本步 {m.trace.TotalMS} ms · 首字 {m.trace.FirstMS == null ? '—' : m.trace.FirstMS + ' ms'} · 请求详情</summary>
                           准备（含上一步工具） {m.trace.PrepareMS} ms
                           {m.trace.Attempts?.map(a => <p key={a.ID}>
@@ -1949,7 +1950,7 @@ function ConsoleView({
                 placeholder={
                   device.status !== 'online'
                     ? `${device.name} 当前离线，请先启动电脑端 agentd...`
-                    : `给 ${device.name} 下达任务，或直接粘贴 / 拖入截图与文件...`
+                    : `给 ${device.name} 下达任务或输入 /context、/compact、/clear`
                 }
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}

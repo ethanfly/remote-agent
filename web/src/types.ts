@@ -290,6 +290,8 @@ export interface ModelUsage {
 
 export interface Message {
   trace?: {
+    Context?: string
+    Command?: string
     Resume: boolean
     PrepareMS: number
     FirstMS: number | null

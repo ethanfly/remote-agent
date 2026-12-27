@@ -27,6 +27,7 @@ type modelAttempt struct {
 	Usage            *modelUsage
 }
 type ModelTrace struct {
+	Context            string
 	Owner              string
 	Resume             bool
 	PrepareMS, TotalMS int64

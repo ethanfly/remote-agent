@@ -47,3 +47,28 @@ Windows 本地使用工作树 bin 下的 Go 构建缓存和临时目录，关闭
 - node --test web/stream.test.mjs 两项通过，npm.cmd --prefix web run build、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出码 0，仍有用户目录模块版本缓存写入被拒绝提示。
 - go test ./... 两次均在 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 的 Windows BitBlt 截屏失败，后者 HTTP 502。待交互桌面复验。
 - 未验证真实供应商、手机浏览器确认流程、PostgreSQL、Linux 实机及多服务实例并发。续写限已保存的失败消息，仅生成文字。进程崩溃期间的任务恢复归入 1.6a。
+
+## 1.5c 上下文、依赖与工具并发 · 2026-12-28
+
+本单元实现及本地专项验证完成。复用 messages.trace_json 和原有工具记录，免迁移。版本元数据随 1.5 里程碑更新。
+
+| 能力 | 实现路径 | 验收步骤和本地证据 |
+| --- | --- | --- |
+| 模型预算与计量 | internal/server/agent/context.go、runner.go、recovery.go，web/src/App.tsx、types.ts | 服务进程可配置 AGENT_CONTEXT_WINDOWS='{"small":9000}'，键为模型名称。默认窗口 32768，预留模型 MaxTokens 或默认 4096，取本轮主备较小输入额度。查看每步输入估计和预算。TestContextPacking 验证备用模型限额及超限拒绝，通过。 |
+| 历史压缩 | context.go | 长对话优先保留当前指令与近期完整组，空间允许时附本地摘录摘要。TestContextPacking 验证中文长历史与最新指令，通过。 |
+| 工具结果与原件 | context.go、runner.go，App.tsx 工具卡片 | 展开工具卡片或复制输出。模型副本按预算裁剪至最多 12000 字节正文，重复内容引用已保留的调用 ID。TestContextPacking 检查原件未改、重复引用、缺失结果时丢弃不完整组，通过。 |
+| /context | runner.go、App.tsx | 输入框单独发送命令，查看历史文本与工具用量估计及模型预算。TestAgentExtensionsAndOpenVikingIntegration 两种协议均验证本地响应落库，通过。 |
+| /compact | context.go、runner.go、internal/store/store.go | 无附件发送命令后查看摘要。TestContextReplay 重建两次，检查摘要及后续消息。集成测试核对命令落库，通过。 |
+| /clear | 同上 | 单独发送后再次提问。集成测试核对新请求只含系统提示与新问题，通过。清空仅作用于会话模型上下文，历史记录和独立记忆服务仍可用。 |
+| 记忆并行与降级 | runner.go、context.go | 召回与 Skills、附件及 MCP 准备并行。集成测试让本地 OpenViking 暂停返回，验证 1.5 秒超时后在 1.4 至 3 秒内继续回答并显示降级，通过。 |
+| 记忆熔断 | context.go | TestContextIsolation 模拟连续三次失败、59 秒拒绝、60 秒恢复及其他作用域可用，通过。取消不计入失败。 |
+| MCP 缓存 | runner.go | 按用户、设备、服务和配置隔离。五分钟后重新发现，失败跳过该服务。TestContextIsolation 验证 TTL 常量及指定服务跨作用域失效，集成测试验证本地 MCP 调用，通过。未实等五分钟。 |
+| Skills 与依赖提示 | runner.go、App.tsx | 修改启用 Skill 后发起下一轮，查看回复下方记忆、MCP 和 Skills 状态。TestContextIsolation 在 SQLite 验证同用户命中、跨用户隔离、修改后刷新，通过。 |
+| 只读并发与串行执行 | context.go、runner.go | 同一模型返回的连续 fs_read、fs_list、search_glob、search_grep 每批最多四项。写入、Shell、MCP 等逐个执行，沿用原审批和审计。TestContextBatch 同步验证并发峰值 4、写入前后隔离及返回顺序，通过。 |
+
+### 验证范围及遗留
+
+- Windows 工作树内使用 Go 构建缓存和临时目录，GOPROXY=off。go test ./internal/server/agent ./internal/server/api -run "Test(Context|AgentExtensions|AttachmentUpload)" -count=2 通过。
+- npm.cmd --prefix web run build、node --test web/stream.test.mjs（2 项）、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出码 0，用户目录 Go 模块版本缓存写入仍提示拒绝访问。
+- go test ./... 全量失败。TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 在 Windows BitBlt 截屏失败，后者 HTTP 502，待交互桌面复验。
+- Token 按序列化字节数约每三字节一个、图片每张 1536 估算，实际用量见供应商返回值。摘要为有长度上限的本地摘录。缓存与熔断为进程内状态。未验证真实供应商、真实设备并发、手机浏览器、外部记忆及 MCP 服务、PostgreSQL、Linux 实机或多实例。

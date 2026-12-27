@@ -47,12 +47,14 @@ type ResolvedLLM struct {
 }
 
 type Coordinator struct {
-	health map[string]circuit
-	cfg    *config.Config
-	store  *store.Store
-	hub    *hub.Hub
-	broker *sse.Broker
-	httpC  *http.Client
+	skills       map[string]skillEntry
+	recallHealth map[string]circuit
+	health       map[string]circuit
+	cfg          *config.Config
+	store        *store.Store
+	hub          *hub.Hub
+	broker       *sse.Broker
+	httpC        *http.Client
 
 	// OutputSink lets the API layer take ownership of bulky binary tool outputs
 	// (e.g. screen.capture JPEG payloads) and replace what gets persisted in the
@@ -97,7 +99,11 @@ func (c *Coordinator) InvalidateMCPCache(serverID string) {
 	if serverID == "" {
 		c.mcpCache = make(map[string]mcpCacheEntry)
 	} else {
-		delete(c.mcpCache, serverID)
+		for key := range c.mcpCache {
+			if strings.HasPrefix(key, serverID+"/") {
+				delete(c.mcpCache, key)
+			}
+		}
 	}
 	c.mu.Unlock()
 }
@@ -753,8 +759,11 @@ func (c *Coordinator) buildMCPConfig(srv *store.MCPServer) mcp.ServerConfig {
 	return cfg
 }
 
-func (c *Coordinator) discoverMCPTools(ctx context.Context) ([]map[string]any, map[string]mcpToolTarget) {
+func (c *Coordinator) discoverMCPTools(ctx context.Context, scope string, status *string) ([]map[string]any, map[string]mcpToolTarget) {
 	servers, err := c.store.ListEnabledMCPServers(ctx)
+	if err != nil {
+		*status = "MCP 读取失败"
+	}
 	if err != nil || len(servers) == 0 {
 		return nil, nil
 	}
@@ -768,14 +777,16 @@ func (c *Coordinator) discoverMCPTools(ctx context.Context) ([]map[string]any, m
 	for i := range servers {
 		srv := &servers[i]
 		cfg := c.buildMCPConfig(srv)
+		key := srv.ID + "/" + scope + "/" + fingerprint(cfg)
 
 		c.mu.Lock()
-		entry, ok := c.mcpCache[srv.ID]
+		entry, ok := c.mcpCache[key]
 		c.mu.Unlock()
 
 		var tools []mcp.ToolInfo
 		if ok && time.Since(entry.fetchedAt) < mcpCacheTTL {
 			tools = entry.tools
+			*status += " · " + srv.Name + " 缓存"
 		} else {
 			tCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 			discovered, dErr := mcp.ListTools(tCtx, cfg)
@@ -784,15 +795,16 @@ func (c *Coordinator) discoverMCPTools(ctx context.Context) ([]map[string]any, m
 			if dErr != nil {
 				slog.Warn("mcp discover failed", "server", srv.Name, "err", dErr)
 				_ = c.store.UpdateMCPServerStatus(context.Background(), srv.ID, srv.ToolCount, "error", truncateStr(dErr.Error(), 300), now)
-				if ok {
-					tools = entry.tools
-				} else {
-					continue
-				}
+				*status += " · " + srv.Name + " 不可用"
+				continue
 			} else {
+				*status += " · " + srv.Name + " 已刷新"
 				tools = discovered
 				c.mu.Lock()
-				c.mcpCache[srv.ID] = mcpCacheEntry{tools: discovered, fetchedAt: time.Now()}
+				if len(c.mcpCache) >= 512 {
+					clear(c.mcpCache)
+				}
+				c.mcpCache[key] = mcpCacheEntry{tools: discovered, fetchedAt: time.Now()}
 				c.mu.Unlock()
 				_ = c.store.UpdateMCPServerStatus(context.Background(), srv.ID, len(discovered), "ok", "", now)
 			}
@@ -889,11 +901,24 @@ func (c *Coordinator) executeMCPTool(ctx context.Context, user *store.User, devi
 	return rec, err
 }
 
-func (c *Coordinator) buildSkillsPrompt(ctx context.Context) string {
+func (c *Coordinator) buildSkillsPrompt(ctx context.Context, scope string, status *string) string {
 	skills, err := c.store.ListEnabledAgentSkills(ctx)
-	if err != nil || len(skills) == 0 {
+	if err != nil {
+		*status = "Skills 读取失败"
 		return ""
 	}
+	key := fingerprint(skills)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(skills) == 0 {
+		delete(c.skills, scope)
+		return ""
+	}
+	if cached := c.skills[scope]; cached.key == key {
+		*status = "Skills 缓存"
+		return cached.body
+	}
+	*status = "Skills 已刷新"
 	var b strings.Builder
 	b.WriteString("## Enabled Server Agent Skills\n")
 	b.WriteString("Follow these skills when relevant to the user's task:\n\n")
@@ -926,7 +951,12 @@ func (c *Coordinator) buildSkillsPrompt(ctx context.Context) string {
 			b.WriteString("\n")
 		}
 	}
-	return strings.TrimSpace(b.String())
+	body := strings.TrimSpace(b.String())
+	if c.skills == nil || len(c.skills) >= 256 {
+		c.skills = map[string]skillEntry{}
+	}
+	c.skills[scope] = skillEntry{key, body}
+	return body
 }
 
 func (c *Coordinator) buildMemoryClient(mc *store.MemoryConfig) *memory.Client {
@@ -1011,6 +1041,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		}
 
 	}
+	command := !route.Resume && len(attachments) == 0 && isCommand(userPrompt)
 	llm := route.Primary
 	var err error
 	if llm == nil {
@@ -1020,6 +1051,11 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	if ctx.Err() != nil {
 		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
 		return
+	}
+	if command && llm == nil {
+		llm = &ResolvedLLM{}
+		route.Primary = llm
+		err = nil
 	}
 	if err != nil || llm == nil {
 		text := "尚未配置大模型。请前往「模型」页面添加你的 vLLM 或 OpenAI 兼容模型地址（支持无 Key 的本地 vLLM），也可以在输入框上方切换到「直连工具」直接执行命令。"
@@ -1051,6 +1087,45 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false})
 		return
 	}
+	lastCreated := int64(0)
+	if len(history) > 0 {
+		lastCreated = history[len(history)-1].CreatedAt
+	}
+	history = activeHistory(history)
+	scope := fingerprint([]string{user.ID, device.ID})
+	memCfg, memErr := c.store.GetMemoryConfig(ctx)
+	memClient := c.buildMemoryClient(memCfg)
+	memStatus := "记忆未启用"
+	if memErr != nil {
+		memStatus = "记忆配置不可用"
+	}
+	memoryText := ""
+	var recall sync.WaitGroup
+	if !command && !route.Resume && memClient != nil && memCfg.AutoRecall {
+		key := scope + fingerprint(*memCfg)
+		if !c.recallAllowed(key, time.Now()) {
+			memStatus = "记忆熔断中"
+		} else {
+			recall.Go(func() {
+				rCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				defer cancel()
+				entries, e := memClient.RecallContext(rCtx, userPrompt, memCfg.RecallLimit, memCfg.RecallMaxTokens)
+				if ctx.Err() != nil {
+					return
+				}
+				c.recordRecall(key, e != nil, time.Now())
+				if e != nil {
+					memStatus = "记忆不可用，已降级"
+					return
+				}
+				memStatus = fmt.Sprintf("记忆召回 %d 条", len(entries))
+				if len(entries) > 0 {
+					memoryText = "\n\n" + memory.FormatContextMarkdown(entries)
+					c.broker.PublishSession(session.ID, "memory_recalled", map[string]any{"count": len(entries), "entries": entries})
+				}
+			})
+		}
+	}
 	rootsDesc := strings.Join(device.AllowedRoots, ", ")
 	if rootsDesc == "*" {
 		rootsDesc = "all drives/folders (*)"
@@ -1066,26 +1141,9 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	if strings.TrimSpace(llm.SystemPrompt) != "" {
 		sysPrompt += "\n\n" + strings.TrimSpace(llm.SystemPrompt)
 	}
-	if skillsBlock := c.buildSkillsPrompt(ctx); skillsBlock != "" {
+	skillStatus, mcpStatus := "Skills 未启用", "MCP"
+	if skillsBlock := c.buildSkillsPrompt(ctx, scope, &skillStatus); skillsBlock != "" {
 		sysPrompt += "\n\n" + skillsBlock
-	}
-
-	// OpenViking memory recall
-	memCfg, _ := c.store.GetMemoryConfig(ctx)
-	memClient := c.buildMemoryClient(memCfg)
-	if !route.Resume && memClient != nil && memCfg.AutoRecall {
-		rCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		entries, rErr := memClient.RecallContext(rCtx, userPrompt, memCfg.RecallLimit, memCfg.RecallMaxTokens)
-		cancel()
-		if rErr != nil {
-			slog.Warn("openviking recall failed", "err", rErr)
-		} else if len(entries) > 0 {
-			sysPrompt += "\n\n" + memory.FormatContextMarkdown(entries)
-			c.broker.PublishSession(session.ID, "memory_recalled", map[string]any{
-				"count":   len(entries),
-				"entries": entries,
-			})
-		}
 	}
 
 	// Build current turn's attachment parts first (priority for vision budget & device sync),
@@ -1094,7 +1152,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	attachBlockByMsg := make(map[string][]map[string]any)
 	for i := len(history) - 1; i >= 0; i-- {
 		m := history[i]
-		if m.Role != "user" || len(m.Attachments) == 0 {
+		if command || m.Role != "user" || len(m.Attachments) == 0 {
 			continue
 		}
 		isCurrent := m.ID == uMsg.ID
@@ -1133,17 +1191,42 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	if route.Resume {
 		tools = nil
 		msgs = append(msgs, chatMsg{Role: "user", Content: "根据已有结果和部分回答继续作答。仅输出文字，不执行任何操作。"})
-	} else {
+	} else if !command {
 		var mcpSchemas []map[string]any
-		mcpSchemas, mcpDispatch = c.discoverMCPTools(ctx)
+		mcpSchemas, mcpDispatch = c.discoverMCPTools(ctx, scope, &mcpStatus)
 		if len(mcpSchemas) > 0 {
 			tools = append(tools, mcpSchemas...)
 		}
 
 	}
-	var lastCreated int64
-	if len(history) > 0 {
-		lastCreated = history[len(history)-1].CreatedAt
+	recall.Wait()
+	msgs[0].Content = sysPrompt + memoryText
+	limit := inputBudget(route)
+	if command {
+		marker := contextMarker{Command: userPrompt}
+		total := 0
+		for _, m := range msgs[1:] {
+			total += cost(m)
+		}
+		reply := fmt.Sprintf("历史文本及工具约 %d Token，模型输入预算 %d Token（含系统提示、附件和工具定义）。", total, limit)
+		switch userPrompt {
+		case "/compact":
+			marker.Summary = summary(msgs[1:])
+			reply = "历史已压缩为摘要，原件保留。\n\n" + marker.Summary
+		case "/clear":
+			reply = "会话上下文已清空，原件保留。"
+		}
+		trace, _ := json.Marshal(marker)
+		m := &store.Message{ID: auth.NewID("msg"), SessionID: session.ID, Role: "assistant", Content: reply, Trace: trace, CreatedAt: max(time.Now().UnixMilli(), lastCreated+1)}
+		e := c.store.AppendMessage(ctx, m)
+		if e == nil {
+			c.broker.PublishSession(session.ID, "message", m)
+		}
+		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": e == nil})
+		return
+	}
+	if mcpStatus == "MCP" {
+		mcpStatus = "MCP 未加载"
 	}
 	visionFallbackNote := false
 	for step := 0; step < maxSteps; step++ {
@@ -1154,10 +1237,16 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			c.broker.PublishSession(session.ID, "assistant_delta", &store.Message{ID: messageID, SessionID: session.ID, Role: "assistant", Content: delta, CreatedAt: created})
 		}
 		trace := &ModelTrace{Owner: user.ID, PrepareMS: time.Since(started).Milliseconds()}
-		respMsg, err := c.complete(ctx, &route, msgs, tools, emit, trace, started)
+		packed, used, err := pack(msgs, tools, limit)
+		trace.Context = fmt.Sprintf("输入约 %d / %d Token · %s · %s · %s", used, limit, memStatus, skillStatus, mcpStatus)
+		respMsg := &chatMsg{}
+		if err == nil {
+			respMsg, err = c.complete(ctx, &route, packed, tools, emit, trace, started)
+		}
 		if errors.Is(err, errVision) && step == 0 && hasImageParts(msgs) && respMsg.Content == "" && ctx.Err() == nil {
 			msgs = stripImagePartsForRetry(msgs)
-			respMsg, err = c.complete(ctx, &route, msgs, tools, emit, trace, started)
+			packed = stripImagePartsForRetry(packed)
+			respMsg, err = c.complete(ctx, &route, packed, tools, emit, trace, started)
 			visionFallbackNote = true
 		}
 		if len(respMsg.ToolCalls) > 0 && (route.Resume || (step > 0 && len(trace.Attempts) > 1)) {
@@ -1216,7 +1305,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		}
 
 		started = time.Now()
-		for _, tc := range respMsg.ToolCalls {
+		results := runBatch(respMsg.ToolCalls, func(tc toolCall) string {
 			argsRaw := json.RawMessage(tc.Function.Arguments)
 			if len(argsRaw) == 0 {
 				argsRaw = json.RawMessage("{}")
@@ -1236,12 +1325,16 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			if execErr != nil && rec == nil {
 				resultStr = fmt.Sprintf(`{"error":%q}`, execErr.Error())
 			} else if execErr != nil {
-				resultStr = fmt.Sprintf(`{"status":%q,"error":%q,"output":%q}`, rec.Status, execErr.Error(), truncateStr(rec.OutputText, 12000))
+				resultStr = fmt.Sprintf(`{"status":%q,"error":%q,"output":%q}`, rec.Status, execErr.Error(), rec.OutputText)
 			} else if rec.ErrorText != "" {
-				resultStr = fmt.Sprintf(`{"status":%q,"error":%q,"output":%q}`, rec.Status, rec.ErrorText, truncateStr(rec.OutputText, 12000))
+				resultStr = fmt.Sprintf(`{"status":%q,"error":%q,"output":%q}`, rec.Status, rec.ErrorText, rec.OutputText)
 			} else {
-				resultStr = truncateStr(rec.OutputText, 16000)
+				resultStr = rec.OutputText
 			}
+			return resultStr
+		})
+		for i, tc := range respMsg.ToolCalls {
+			resultStr := results[i]
 			lastCreated = max(time.Now().UnixMilli(), lastCreated+1)
 			tMsg := &store.Message{
 				ID:         auth.NewID("msg"),
