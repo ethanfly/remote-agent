@@ -28,3 +28,22 @@ Windows 本地使用工作树 bin 下的 Go 构建缓存和临时目录，关闭
 ### 遗留环境
 
 待在可交互 Windows 桌面复跑截图及后续端到端步骤。真实模型、反向代理、手机浏览器、设备审批中停止、PostgreSQL 和 Linux 实机运行未验证。真实断网期间的增量重放和拥塞恢复归入 1.5d。
+
+## 1.5b 请求指标与故障恢复 · 2026-12-28
+
+本单元已实现并完成本地专项验证。服务启动时 internal/store/store.go 为 messages 增加 trace_json 文本列，旧记录默认空串，旧客户端可忽略 trace。版本随 1.5 里程碑更新。
+
+| 能力 | 实现路径 | 验收步骤及本地结果 |
+| --- | --- | --- |
+| 请求 ID 与耗时 | internal/server/agent/recovery.go、runner.go、stream.go，web/src/App.tsx | 展开助手消息的请求详情，查看每步准备（含上步工具）、首字、总耗时及各次尝试的模型、状态、耗时和 ID。兼容协议回退共用尝试 ID。TestRecovery 验证 X-Request-ID，TestAttachmentUploadAndMultimodalTurn 验证停止后重读首字指标。通过 |
+| 用量及缓存 | stream.go、web/src/stream.ts、types.ts | 流式请求 include_usage，兼容 JSON 和流末尾 usage。查看输入、输出、总 Token 和缓存命中数。TestRecovery 检查末帧，web/stream.test.mjs 检查未知、零值和另一种缓存字段。通过 |
+| 退避与健康探测 | recovery.go | 对临时错误且无文字及工具片段的请求按 250、500 ms 退避，每模型最多三次逻辑尝试。连续三次失败熔断 60 秒，下一次真实请求单飞探测。按用户、配置、地址及模型隔离，状态保存在进程内。TestRecovery 使用本地 503、模拟探测时间和取消上下文验证上限、探测互斥和退避中止。通过 |
+| 单次备用授权 | internal/server/api/server.go、recovery.go、web/src/api.ts、App.tsx | 选择备用模型，核对接收地址及数据范围后确认发送。服务端核对 authorized_backup 的配置 ID、地址和模型并固定当轮配置。TestRecovery 验证无备用时失败及配置备用后熔断转发，附件集成测试验证无效授权返回 400。通过 |
+| 手动断点继续 | server.go、runner.go、App.tsx | 停止生成后重新打开会话，选择模型点击继续。resume_from 仅接受当前用户最新可续断点，沿用会话执行锁，复用历史文本和工具结果，跳过附件推送、记忆读写与工具执行。附件集成测试验证跨用户 403、旧断点 409、上游强行返回工具时拦截、再续写仅增加文字回复。通过 |
+
+### 复验与遗留
+
+- Windows 本地沿用 1.5a 测试环境。go test ./internal/server/agent ./internal/server/api -run "Test(Recovery|StreamFragments|Model|AttachmentUpload|AgentExtensions)" -count=2 通过。
+- node --test web/stream.test.mjs 两项通过，npm.cmd --prefix web run build、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出码 0，仍有用户目录模块版本缓存写入被拒绝提示。
+- go test ./... 两次均在 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 的 Windows BitBlt 截屏失败，后者 HTTP 502。待交互桌面复验。
+- 未验证真实供应商、手机浏览器确认流程、PostgreSQL、Linux 实机及多服务实例并发。续写限已保存的失败消息，仅生成文字。进程崩溃期间的任务恢复归入 1.6a。

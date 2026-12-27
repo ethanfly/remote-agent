@@ -81,8 +81,11 @@ func modelError(status int, raw []byte) error {
 	if status == 429 || strings.Contains(msg, "rate_limit") || strings.Contains(msg, "rate limit") {
 		return errLimited
 	}
+	if status >= 500 && status != 504 {
+		return transientError(fmt.Sprintf("模型服务错误 (HTTP %d)", status))
+	}
 	if status == 408 || status == 504 {
-		return fmt.Errorf("模型服务超时 (HTTP %d)", status)
+		return transientError(fmt.Sprintf("模型服务超时 (HTTP %d)", status))
 	}
 	if status == 401 || status == 403 {
 		return fmt.Errorf("模型访问被拒绝 (HTTP %d)", status)
@@ -107,7 +110,7 @@ func timeoutOr(value time.Duration, seconds int) time.Duration {
 }
 
 func (c *Coordinator) callLLM(parent context.Context, llm *ResolvedLLM, msgs []chatMsg, tools []map[string]any, emit func(string)) (*chatMsg, error) {
-	ctx, stop := context.WithTimeoutCause(parent, timeoutOr(c.cfg.LLMTotalTimeout, 600), errors.New("模型总时限超时"))
+	ctx, stop := context.WithTimeoutCause(parent, timeoutOr(c.cfg.LLMTotalTimeout, 600), transientError("模型总时限超时"))
 	defer stop()
 	body := chatCompletionReq{Model: llm.Model, Messages: msgs, Tools: tools, Stream: true}
 	if llm.Temperature > 0 {
@@ -117,7 +120,14 @@ func (c *Coordinator) callLLM(parent context.Context, llm *ResolvedLLM, msgs []c
 		body.MaxTokens = llm.MaxTokens
 	}
 	result := &chatMsg{Role: "assistant", Content: ""}
+	if parent.Value(attemptKey{}) != nil {
+		body.StreamOptions = map[string]bool{"include_usage": true}
+	}
 	err := c.requestModel(ctx, llm, body, result, emit)
+	if body.StreamOptions != nil && errors.Is(err, errStream) && result.Content == "" && len(result.ToolCalls) == 0 && ctx.Err() == nil {
+		body.StreamOptions = nil
+		err = c.requestModel(ctx, llm, body, result, emit)
+	}
 	if errors.Is(err, errStream) && result.Content == "" && len(result.ToolCalls) == 0 && ctx.Err() == nil {
 		body.Stream = false
 		err = c.requestModel(ctx, llm, body, result, emit)
@@ -153,7 +163,7 @@ func (c *Coordinator) requestModel(parent context.Context, llm *ResolvedLLM, bod
 			mu.Lock()
 			defer mu.Unlock()
 			if generation == current {
-				cancel(errors.New(label))
+				cancel(transientError(label))
 			}
 		})
 	}
@@ -172,13 +182,17 @@ func (c *Coordinator) requestModel(parent context.Context, llm *ResolvedLLM, bod
 	if err != nil || req.URL.User != nil || req.URL.Hostname() == "" || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
 		return errors.New("模型地址无效")
 	}
+	attempt, _ := parent.Value(attemptKey{}).(*modelAttempt)
+	if attempt != nil {
+		req.Header.Set("X-Request-ID", attempt.ID)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	if key := strings.TrimSpace(llm.APIKey); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	resp, err := c.httpC.Do(req)
 	if err != nil {
-		return errors.New("模型连接失败")
+		return transientError("模型连接失败")
 	}
 	defer resp.Body.Close()
 	reader := bufio.NewReader(io.LimitReader(resp.Body, 4<<20))
@@ -195,7 +209,7 @@ func (c *Coordinator) requestModel(parent context.Context, llm *ResolvedLLM, bod
 		return errIncomplete
 	}
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") || first[0] == 'd' || first[0] == ':' {
-		return readStream(reader, result, emit, idle)
+		return readStream(reader, result, emit, idle, attempt)
 	}
 	idle()
 	var parsed chatCompletionResp
@@ -208,6 +222,9 @@ func (c *Coordinator) requestModel(parent context.Context, llm *ResolvedLLM, bod
 	}
 	if len(parsed.Choices) == 0 {
 		return errIncomplete
+	}
+	if attempt != nil {
+		attempt.Usage = parsed.Usage
 	}
 	choice := parsed.Choices[0]
 	*result = choice.Message
@@ -240,6 +257,7 @@ func validateCalls(msg *chatMsg, finish string) error {
 }
 
 type streamFrame struct {
+	Usage   *modelUsage
 	Error   json.RawMessage
 	Choices []struct {
 		Index  int
@@ -254,7 +272,7 @@ type streamFrame struct {
 	}
 }
 
-func readStream(reader io.Reader, result *chatMsg, emit func(string), idle func()) error {
+func readStream(reader io.Reader, result *chatMsg, emit func(string), idle func(), attempts ...*modelAttempt) error {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(nil, 4<<20)
 	var text strings.Builder
@@ -276,6 +294,9 @@ func readStream(reader io.Reader, result *chatMsg, emit func(string), idle func(
 		}
 		if len(frame.Error) > 0 && string(frame.Error) != "null" {
 			return modelError(200, frame.Error)
+		}
+		if frame.Usage != nil && len(attempts) > 0 && attempts[0] != nil {
+			attempts[0].Usage = frame.Usage
 		}
 		for _, choice := range frame.Choices {
 			if choice.Index != 0 {

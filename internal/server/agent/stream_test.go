@@ -100,3 +100,48 @@ func TestModelTimeouts(t *testing.T) {
 		})
 	}
 }
+
+func TestRecovery(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer primary.Close()
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Request-ID") == "" {
+			t.Error("missing request ID")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, firstEvent+`data: {"choices":[],"usage":{"total_tokens":7,"prompt_tokens_details":{"cached_tokens":3}}}
+data: [DONE]
+`)
+	}))
+	defer backup.Close()
+	c := &Coordinator{cfg: &config.Config{}, httpC: modelClient()}
+	route := Route{Primary: &ResolvedLLM{BaseURL: primary.URL, Model: "a"}}
+	run := func(ctx context.Context) (ModelTrace, error) {
+		var trace ModelTrace
+		_, err := c.complete(ctx, &route, nil, nil, func(string) {}, &trace, time.Now())
+		return trace, err
+	}
+	trace, err := run(context.Background())
+	if err == nil || len(trace.Attempts) != 3 || trace.TotalMS < 750 {
+		t.Fatal(trace, err)
+	}
+	route.Backup = &ResolvedLLM{BaseURL: backup.URL, Model: "b"}
+	trace, err = run(context.Background())
+	if err != nil || len(trace.Attempts) != 2 || trace.Attempts[0].State != "熔断中" || trace.FirstMS == nil || *trace.Attempts[1].Usage.Details.Cached != 3 {
+		t.Fatal(trace, err)
+	}
+	key := "||" + primary.URL + "|a"
+	if ok, probe := c.admit(key, time.Now().Add(2*time.Minute)); !ok || !probe {
+		t.Fatal("missing probe")
+	}
+	if ok, _ := c.admit(key, time.Now().Add(2*time.Minute)); ok {
+		t.Fatal("duplicate probe")
+	}
+	c.report(key, true, false, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	trace, err = run(ctx)
+	if err != errStopped || len(trace.Attempts) != 1 {
+		t.Fatal(trace, err)
+	}
+}

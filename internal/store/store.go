@@ -108,6 +108,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	}
 	// Additive column migrations for existing databases.
 	for _, stmt := range []string{
+		"ALTER TABLE messages ADD COLUMN trace_json TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
 		"ALTER TABLE devices ADD COLUMN group_name TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE devices ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
@@ -695,9 +696,9 @@ func (s *Store) AppendMessage(ctx context.Context, m *Message) error {
 		}
 	}
 	_, err := s.db.ExecContext(ctx, s.q(`
-		INSERT INTO messages (id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`), m.ID, m.SessionID, m.Role, m.Content, tc, m.ToolCallID, attJSON, m.CreatedAt)
+		INSERT INTO messages (id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at,trace_json)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), m.ID, m.SessionID, m.Role, m.Content, tc, m.ToolCallID, attJSON, m.CreatedAt, string(m.Trace))
 	if err != nil {
 		return err
 	}
@@ -706,7 +707,7 @@ func (s *Store) AppendMessage(ctx context.Context, m *Message) error {
 
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
 	rows, err := s.db.QueryContext(ctx, s.q(`
-		SELECT id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at
+		SELECT id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at,trace_json
 		FROM messages WHERE session_id = ? ORDER BY created_at ASC
 	`), sessionID)
 	if err != nil {
@@ -717,9 +718,12 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 	var ids []string
 	for rows.Next() {
 		var m Message
-		var tc, attJSON string
-		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &tc, &m.ToolCallID, &attJSON, &m.CreatedAt); err != nil {
+		var tc, attJSON, trace string
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &tc, &m.ToolCallID, &attJSON, &m.CreatedAt, &trace); err != nil {
 			return nil, err
+		}
+		if trace != "" {
+			m.Trace = json.RawMessage(trace)
 		}
 		if tc != "" {
 			m.ToolCalls = json.RawMessage(tc)

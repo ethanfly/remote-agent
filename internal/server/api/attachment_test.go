@@ -30,15 +30,28 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 	var mu sync.Mutex
 	var llmSawImageURL, llmSawFileText bool
 
+	blockTool := make(chan struct{}, 1)
 	stopStream := make(chan struct{})
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
+			Tools    []json.RawMessage
 			Messages []struct {
 				Role    string          `json:"role"`
 				Content json.RawMessage `json:"content"`
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && containsAll(string(body.Messages[len(body.Messages)-1].Content), "仅输出文字") {
+			if len(body.Tools) > 0 {
+				t.Error("resume exposed tools")
+			}
+			select {
+			case <-blockTool:
+				io.WriteString(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"repeat","type":"function","function":{"name":"fs_list","arguments":"{}"}}]}}]}`)
+				return
+			default:
+			}
+		}
 		if len(body.Messages) > 0 && containsAll(string(body.Messages[len(body.Messages)-1].Content), "cancel-test") {
 			w.Header().Set("Content-Type", "text/event-stream")
 			io.WriteString(w, "data: "+`{"choices":[{"delta":{"content":"已生成部分"}}]}`+"\n\n")
@@ -310,6 +323,44 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 	code, _ = doJSON(t, hc, http.MethodPost, endpoint+"/stop", tok, nil)
 	if code != http.StatusOK {
 		t.Fatal(code)
+	}
+	var snapshot struct{ Messages []store.Message }
+	if json.Unmarshal(detail, &snapshot) != nil || len(snapshot.Messages) == 0 {
+		t.Fatal(string(detail))
+	}
+	last := snapshot.Messages[len(snapshot.Messages)-1]
+	var trace agent.ModelTrace
+	if json.Unmarshal(last.Trace, &trace) != nil || !trace.Resume || trace.FirstMS == nil {
+		t.Fatal(string(last.Trace))
+	}
+	resume := map[string]string{"resume_from": last.ID}
+	post := func(token string, payload any, want int) {
+		t.Helper()
+		status, raw := doJSON(t, hc, http.MethodPost, endpoint+"/messages", token, payload)
+		if status != want {
+			t.Fatalf("got %d want %d: %s", status, want, raw)
+		}
+	}
+	post(bobTok, resume, 403)
+	post(tok, map[string]any{"content": "x", "authorized_backup": map[string]string{"ID": "invalid"}}, 400)
+	blockTool <- struct{}{}
+	post(tok, resume, 202)
+	deadlineResume := time.Now().Add(3 * time.Second)
+	for coord.TurnActive(cs.ID) && time.Now().Before(deadlineResume) {
+		time.Sleep(time.Millisecond * 10)
+	}
+	post(tok, resume, 409)
+	blocked, _ := st.ListMessages(ctx, cs.ID)
+	if len(blocked) != len(snapshot.Messages)+1 || !containsAll(blocked[len(blocked)-1].Content, "阻止工具调用") {
+		t.Fatal("unsafe continuation")
+	}
+	post(tok, map[string]string{"resume_from": blocked[len(blocked)-1].ID}, 202)
+	for coord.TurnActive(cs.ID) && time.Now().Before(deadlineResume) {
+		time.Sleep(time.Millisecond * 10)
+	}
+	after, err := st.ListMessages(ctx, cs.ID)
+	if err != nil || len(after) != len(snapshot.Messages)+2 || after[len(after)-1].Content != "已收到图片与文件。" {
+		t.Fatalf("resume failed %v count %d", err, len(after))
 	}
 	mu.Lock()
 	defer mu.Unlock()

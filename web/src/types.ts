@@ -280,7 +280,22 @@ export interface Attachment {
   thumb_url?: string
 }
 
+export interface ModelUsage {
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
+  prompt_cache_hit_tokens?: number
+  prompt_tokens_details?: { cached_tokens?: number }
+}
+
 export interface Message {
+  trace?: {
+    Resume: boolean
+    PrepareMS: number
+    FirstMS: number | null
+    TotalMS: number
+    Attempts: { ID: string; Model: string; State: string; MS: number; Usage?: ModelUsage }[]
+  }
   id: string
   session_id: string
   role: 'user' | 'assistant' | 'tool' | 'system'

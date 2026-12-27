@@ -85,6 +85,7 @@ type ChatSession struct {
 }
 
 type Message struct {
+	Trace       json.RawMessage `json:"trace,omitempty"`
 	ID          string          `json:"id"`
 	SessionID   string          `json:"session_id"`
 	Role        string          `json:"role"` // "user" | "assistant" | "tool" | "system"

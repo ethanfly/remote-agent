@@ -1191,9 +1191,11 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Content       string   `json:"content"`
-		ModelID       string   `json:"model_id"`
-		AttachmentIDs []string `json:"attachment_ids"`
+		Content       string                           `json:"content"`
+		Resume        string                           `json:"resume_from"`
+		Backup        *struct{ ID, URL, Model string } `json:"authorized_backup"`
+		ModelID       string                           `json:"model_id"`
+		AttachmentIDs []string                         `json:"attachment_ids"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024*1024)
 	defer r.Body.Close()
@@ -1206,7 +1208,32 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("一次最多发送 %d 个附件", maxMessageFiles))
 		return
 	}
-	if content == "" && len(req.AttachmentIDs) == 0 {
+	route := agent.Route{Resume: req.Resume != ""}
+	if route.Resume && (content != "" || len(req.AttachmentIDs) > 0 || len(req.Resume) > 128) {
+		writeError(w, 400, "继续时仅允许指定断点和模型")
+		return
+	}
+	if req.Backup != nil || route.Resume {
+		primary, err := s.coord.ResolveModel(r.Context(), req.ModelID)
+		if err != nil || primary == nil {
+			writeError(w, 400, "请选择有效模型")
+			return
+		}
+		route.Primary = primary
+		if b := req.Backup; b != nil {
+			if strings.TrimSpace(b.ID) == "" || len(b.ID) > 128 {
+				writeError(w, 400, "备用模型无效")
+				return
+			}
+			backup, err := s.coord.ResolveModel(r.Context(), b.ID)
+			if err != nil || backup == nil || backup.ProfileID == primary.ProfileID || backup.BaseURL != strings.TrimRight(b.URL, "/") || backup.Model != b.Model {
+				writeError(w, 400, "备用模型授权不匹配，请重新选择")
+				return
+			}
+			route.Backup = backup
+		}
+	}
+	if !route.Resume && content == "" && len(req.AttachmentIDs) == 0 {
 		writeError(w, http.StatusBadRequest, "content or attachments cannot be empty")
 		return
 	}
@@ -1252,11 +1279,21 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "当前会话正在执行，请先停止")
 		return
 	}
-	_ = s.store.BindAttachmentsToMessage(r.Context(), user.ID, req.AttachmentIDs, cs.ID)
+	if route.Resume {
+		history, err := s.store.ListMessages(r.Context(), cs.ID)
+		var trace agent.ModelTrace
+		if err != nil || len(history) == 0 || history[len(history)-1].ID != req.Resume || json.Unmarshal(history[len(history)-1].Trace, &trace) != nil || !trace.Resume || trace.Owner != user.ID {
+			finish()
+			writeError(w, 409, "断点已失效或无权继续")
+			return
+		}
+	} else {
+		_ = s.store.BindAttachmentsToMessage(r.Context(), user.ID, req.AttachmentIDs, cs.ID)
+	}
 
 	go func() {
 		defer finish()
-		s.coord.RunAgentTurnWithAttachments(ctx, user, d, cs, content, req.ModelID, atts)
+		s.coord.RunAgentTurnWithAttachments(ctx, user, d, cs, content, req.ModelID, atts, route)
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
 }

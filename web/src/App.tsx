@@ -1,4 +1,4 @@
-import { mergeAssistant } from './stream'
+import { mergeAssistant, usageText } from './stream'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import {
@@ -1195,6 +1195,8 @@ function ConsoleView({
   const [newStr, setNewStr] = useState('')
   const [pattern, setPattern] = useState('')
   const [openCalls, setOpenCalls] = useState<Record<string, boolean>>({})
+  const [backupId, setBackupId] = useState('')
+  useEffect(() => setBackupId(''), [activeSessionId, selectedModelId])
   const [sending, setSending] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [previewAtt, setPreviewAtt] = useState<Attachment | null>(null)
@@ -1224,7 +1226,7 @@ function ConsoleView({
   const timeline = useMemo<TimelineItem[]>(() => {
     const items: TimelineItem[] = []
     for (const m of messages) {
-      if (m.role === 'user' || (m.role === 'assistant' && m.content)) {
+      if (m.role === 'user' || (m.role === 'assistant' && (m.content || m.trace))) {
         items.push({ kind: 'msg', ts: m.created_at, data: m })
       }
     }
@@ -1416,6 +1418,15 @@ function ConsoleView({
   const readyAtts = pendingAtts.filter((p) => !p.uploading && !p.error && p.attachment)
   const hasFailedAtts = pendingAtts.some((p) => p.error)
 
+  const sendTurn = async (sid: string, text: string, ids: string[], resume?: string) => {
+    const backup = models.find(m => m.id === backupId)
+    if (backup && !window.confirm('仅本次允许主模型故障时将会话历史、附件、记忆及工具结果发送至 ' + backup.model + '（' + backup.base_url + '）？')) {
+      throw new Error('已取消发送')
+    }
+    setBackupId('')
+    await api.postMessage(sid, text, selectedModelId || undefined, ids, backup, resume)
+  }
+
   const submitChat = async (text: string) => {
     const clean = text.trim()
     if (sending || agentBusy.active) return
@@ -1450,7 +1461,7 @@ function ConsoleView({
       }
       setMessages((prev) => [...prev, optMsg])
       setAgentBusy({ active: true, label: models.find((m) => m.id === selectedModelId)?.name || 'Agent' })
-      await api.postMessage(sid, displayText, selectedModelId || undefined, attIds)
+      await sendTurn(sid, displayText, attIds)
 
       pendingAtts.forEach((p) => { if (p.previewUrl) URL.revokeObjectURL(p.previewUrl) })
       setPendingAtts([])
@@ -1725,6 +1736,25 @@ function ConsoleView({
                       </div>
                       <div className="msg-bubble msg-assistant">
                         <Markdown text={m.content} />
+                        {m.trace && <details style={{ overflowWrap: 'anywhere', fontSize: 12 }}>
+                          <summary>本步 {m.trace.TotalMS} ms · 首字 {m.trace.FirstMS == null ? '—' : m.trace.FirstMS + ' ms'} · 请求详情</summary>
+                          准备（含上一步工具） {m.trace.PrepareMS} ms
+                          {m.trace.Attempts?.map(a => <p key={a.ID}>
+                            {a.Model} · {a.State} · {a.MS} ms<br />请求 ID {a.ID}<br />{usageText(a.Usage)}
+                          </p>)}
+                        </details>}
+                        {m.trace?.Resume && m.id === messages[messages.length - 1]?.id && m.session_id === activeSessionId && (
+                          <button className="btn btn-sm" disabled={sending || agentBusy.active} onClick={async () => {
+                            setSending(true)
+                            setAgentBusy({ active: true, label: '继续回答' })
+                            try {
+                              await sendTurn(activeSessionId, '', [], m.id)
+                            } catch (error) {
+                              setAgentBusy({ active: false, label: '' })
+                              flash((error as Error).message, 'err')
+                            } finally { setSending(false) }
+                          }}>用所选模型继续（仅文字）</button>
+                        )}
                       </div>
                       <div className="msg-hover-actions">
                         <button
@@ -1932,6 +1962,10 @@ function ConsoleView({
                 }}
               />
 
+              {models.length > 1 && <select aria-label="本次备用模型" style={{ maxWidth: '100%' }} value={backupId} onChange={e => setBackupId(e.target.value)}>
+                <option value="">本次不启用备用模型</option>
+                {models.filter(m => m.id !== selectedModelId).map(m => <option key={m.id} value={m.id}>备用 · {m.name}（发送时确认）</option>)}
+              </select>}
               <div className="composer-toolbar">
                 <div className="composer-tools-left">
                   <button

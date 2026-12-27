@@ -47,6 +47,7 @@ type ResolvedLLM struct {
 }
 
 type Coordinator struct {
+	health map[string]circuit
 	cfg    *config.Config
 	store  *store.Store
 	hub    *hub.Hub
@@ -589,15 +590,17 @@ type toolCall struct {
 }
 
 type chatCompletionReq struct {
-	Stream      bool             `json:"stream,omitempty"`
-	Model       string           `json:"model"`
-	Messages    []chatMsg        `json:"messages"`
-	Tools       []map[string]any `json:"tools,omitempty"`
-	Temperature *float64         `json:"temperature,omitempty"`
-	MaxTokens   int              `json:"max_tokens,omitempty"`
+	StreamOptions map[string]bool  `json:"stream_options,omitempty"`
+	Stream        bool             `json:"stream,omitempty"`
+	Model         string           `json:"model"`
+	Messages      []chatMsg        `json:"messages"`
+	Tools         []map[string]any `json:"tools,omitempty"`
+	Temperature   *float64         `json:"temperature,omitempty"`
+	MaxTokens     int              `json:"max_tokens,omitempty"`
 }
 
 type chatCompletionResp struct {
+	Usage   *modelUsage
 	Choices []struct {
 		Message      chatMsg `json:"message"`
 		FinishReason string  `json:"finish_reason"`
@@ -942,7 +945,12 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 }
 
 // RunAgentTurnWithAttachments runs one agent turn including uploaded images and files.
-func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment) {
+func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment, routes ...Route) {
+	started := time.Now()
+	route := Route{}
+	if len(routes) > 0 {
+		route = routes[0]
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("agent turn panic", "session_id", session.ID, "panic", r)
@@ -967,41 +975,48 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		Attachments: attachments,
 		CreatedAt:   time.Now().UnixMilli(),
 	}
-	_ = c.store.AppendMessage(context.WithoutCancel(ctx), uMsg)
-	c.broker.PublishSession(session.ID, "message", uMsg)
+	if !route.Resume {
+		_ = c.store.AppendMessage(context.WithoutCancel(ctx), uMsg)
+		c.broker.PublishSession(session.ID, "message", uMsg)
 
-	// Auto-title placeholder sessions from the first real instruction.
-	if strings.HasPrefix(session.Title, "会话 ·") || session.Title == "新对话" || strings.TrimSpace(session.Title) == "" {
-		candidate := strings.TrimSpace(strings.Join(strings.Fields(userPrompt), " "))
-		if candidate != "" {
-			runes := []rune(candidate)
-			if len(runes) > 26 {
-				candidate = string(runes[:26]) + "…"
-			}
-			if err := c.store.UpdateChatSessionTitle(ctx, session.ID, candidate); err == nil {
-				session.Title = candidate
-				c.broker.PublishSession(session.ID, "session_updated", session)
+		// Auto-title placeholder sessions from the first real instruction.
+		if strings.HasPrefix(session.Title, "会话 ·") || session.Title == "新对话" || strings.TrimSpace(session.Title) == "" {
+			candidate := strings.TrimSpace(strings.Join(strings.Fields(userPrompt), " "))
+			if candidate != "" {
+				runes := []rune(candidate)
+				if len(runes) > 26 {
+					candidate = string(runes[:26]) + "…"
+				}
+				if err := c.store.UpdateChatSessionTitle(ctx, session.ID, candidate); err == nil {
+					session.Title = candidate
+					c.broker.PublishSession(session.ID, "session_updated", session)
+				}
 			}
 		}
+
+		// Default prompt when the user only sends attachments without text.
+		if strings.TrimSpace(userPrompt) == "" {
+			hasImg := false
+			for _, a := range attachments {
+				if a.Kind == "image" {
+					hasImg = true
+					break
+				}
+			}
+			if hasImg {
+				userPrompt = "请查看我上传的图片，并结合图片内容帮助我分析或处理任务。"
+			} else {
+				userPrompt = "请查看并分析我上传的文件。"
+			}
+		}
+
 	}
-
-	// Default prompt when the user only sends attachments without text.
-	if strings.TrimSpace(userPrompt) == "" {
-		hasImg := false
-		for _, a := range attachments {
-			if a.Kind == "image" {
-				hasImg = true
-				break
-			}
-		}
-		if hasImg {
-			userPrompt = "请查看我上传的图片，并结合图片内容帮助我分析或处理任务。"
-		} else {
-			userPrompt = "请查看并分析我上传的文件。"
-		}
+	llm := route.Primary
+	var err error
+	if llm == nil {
+		llm, err = c.ResolveModel(ctx, modelID)
+		route.Primary = llm
 	}
-
-	llm, err := c.ResolveModel(ctx, modelID)
 	if ctx.Err() != nil {
 		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
 		return
@@ -1031,7 +1046,11 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		"provider":   llm.Provider,
 	})
 
-	history, _ := c.store.ListMessages(ctx, session.ID)
+	history, historyErr := c.store.ListMessages(ctx, session.ID)
+	if historyErr != nil {
+		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false})
+		return
+	}
 	rootsDesc := strings.Join(device.AllowedRoots, ", ")
 	if rootsDesc == "*" {
 		rootsDesc = "all drives/folders (*)"
@@ -1054,7 +1073,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	// OpenViking memory recall
 	memCfg, _ := c.store.GetMemoryConfig(ctx)
 	memClient := c.buildMemoryClient(memCfg)
-	if memClient != nil && memCfg.AutoRecall {
+	if !route.Resume && memClient != nil && memCfg.AutoRecall {
 		rCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		entries, rErr := memClient.RecallContext(rCtx, userPrompt, memCfg.RecallLimit, memCfg.RecallMaxTokens)
 		cancel()
@@ -1110,31 +1129,48 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		maxSteps = 16
 	}
 	tools := openAIToolsSchema()
-	mcpSchemas, mcpDispatch := c.discoverMCPTools(ctx)
-	if len(mcpSchemas) > 0 {
-		tools = append(tools, mcpSchemas...)
-	}
+	var mcpDispatch map[string]mcpToolTarget
+	if route.Resume {
+		tools = nil
+		msgs = append(msgs, chatMsg{Role: "user", Content: "根据已有结果和部分回答继续作答。仅输出文字，不执行任何操作。"})
+	} else {
+		var mcpSchemas []map[string]any
+		mcpSchemas, mcpDispatch = c.discoverMCPTools(ctx)
+		if len(mcpSchemas) > 0 {
+			tools = append(tools, mcpSchemas...)
+		}
 
+	}
+	var lastCreated int64
+	if len(history) > 0 {
+		lastCreated = history[len(history)-1].CreatedAt
+	}
 	visionFallbackNote := false
 	for step := 0; step < maxSteps; step++ {
-		if ctx.Err() != nil {
-			c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
-			return
-		}
 		messageID := auth.NewID("msg")
-		created := time.Now().UnixMilli()
+		created := max(time.Now().UnixMilli(), lastCreated+1)
+		lastCreated = created
 		emit := func(delta string) {
 			c.broker.PublishSession(session.ID, "assistant_delta", &store.Message{ID: messageID, SessionID: session.ID, Role: "assistant", Content: delta, CreatedAt: created})
 		}
-		respMsg, err := c.callLLM(ctx, llm, msgs, tools, emit)
+		trace := &ModelTrace{Owner: user.ID, PrepareMS: time.Since(started).Milliseconds()}
+		respMsg, err := c.complete(ctx, &route, msgs, tools, emit, trace, started)
 		if errors.Is(err, errVision) && step == 0 && hasImageParts(msgs) && respMsg.Content == "" && ctx.Err() == nil {
 			msgs = stripImagePartsForRetry(msgs)
-			respMsg, err = c.callLLM(ctx, llm, msgs, tools, emit)
+			respMsg, err = c.complete(ctx, &route, msgs, tools, emit, trace, started)
 			visionFallbackNote = true
 		}
+		if len(respMsg.ToolCalls) > 0 && (route.Resume || (step > 0 && len(trace.Attempts) > 1)) {
+			err = errors.New("恢复期间已阻止工具调用，请继续生成文字回答")
+			if len(trace.Attempts) > 0 {
+				trace.Attempts[len(trace.Attempts)-1].State = err.Error()
+			}
+		}
+		trace.Resume = err != nil
+		metadata, _ := json.Marshal(trace)
 		if err != nil {
 			partial, _ := respMsg.Content.(string)
-			errMsg := &store.Message{ID: messageID, SessionID: session.ID, Role: "assistant", Content: partial + "\n\n> " + err.Error(), CreatedAt: created}
+			errMsg := &store.Message{Trace: metadata, ID: messageID, SessionID: session.ID, Role: "assistant", Content: partial + "\n\n> " + err.Error(), CreatedAt: created}
 			_ = c.store.AppendMessage(context.WithoutCancel(ctx), errMsg)
 			c.broker.PublishSession(session.ID, "message", errMsg)
 			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": false, "error": err.Error()})
@@ -1149,6 +1185,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			respText += "\n\n> 💡 当前模型不支持直接读取图片内容，已自动转为文字/文件路径模式回答。如需直接看图分析，请切换支持视觉的模型。"
 		}
 		aMsg := &store.Message{
+			Trace:     metadata,
 			ID:        messageID,
 			SessionID: session.ID,
 			Role:      "assistant",
@@ -1165,7 +1202,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 				c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
 				return
 			}
-			if memClient != nil && memCfg.AutoSave && strings.TrimSpace(respText) != "" {
+			if !route.Resume && memClient != nil && memCfg.AutoSave && strings.TrimSpace(respText) != "" {
 				go func(sid, uText, aText string) {
 					sCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 					defer cancel()
@@ -1178,6 +1215,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			return
 		}
 
+		started = time.Now()
 		for _, tc := range respMsg.ToolCalls {
 			argsRaw := json.RawMessage(tc.Function.Arguments)
 			if len(argsRaw) == 0 {
@@ -1204,13 +1242,14 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			} else {
 				resultStr = truncateStr(rec.OutputText, 16000)
 			}
+			lastCreated = max(time.Now().UnixMilli(), lastCreated+1)
 			tMsg := &store.Message{
 				ID:         auth.NewID("msg"),
 				SessionID:  session.ID,
 				Role:       "tool",
 				Content:    resultStr,
 				ToolCallID: tc.ID,
-				CreatedAt:  time.Now().UnixMilli(),
+				CreatedAt:  lastCreated,
 			}
 			_ = c.store.AppendMessage(context.WithoutCancel(ctx), tMsg)
 			c.broker.PublishSession(session.ID, "message", tMsg)

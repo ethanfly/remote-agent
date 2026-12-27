@@ -313,12 +313,14 @@ export const api = {
       `/api/v1/sessions/${id}`
     ),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/v1/sessions/${id}`, { method: 'DELETE' }),
-  postMessage: (sessionId: string, content: string, model_id?: string, attachment_ids?: string[]) =>
+  postMessage: (sessionId: string, content: string, model_id?: string, attachment_ids?: string[], backup?: ModelProfile, resume_from?: string) =>
     req<{ accepted: boolean }>(`/api/v1/sessions/${sessionId}/messages`, {
       method: 'POST',
       body: JSON.stringify({
         content,
         ...(model_id ? { model_id } : {}),
+        resume_from,
+        authorized_backup: backup && { ID: backup.id, URL: backup.base_url, Model: backup.model },
         ...(attachment_ids && attachment_ids.length ? { attachment_ids } : {}),
       }),
     }),
