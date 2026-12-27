@@ -37,6 +37,8 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 	blockTool := make(chan struct{}, 1)
 	stopStream := make(chan struct{})
 	firstChunk := make(chan time.Time, 1)
+	taskStarted := make(chan bool, 3)
+	taskRelease := make(chan bool, 3)
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Tools    []json.RawMessage
@@ -46,6 +48,16 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if n := len(body.Messages); n > 0 && containsAll(string(body.Messages[n-1].Content), "task-probe") {
+			taskStarted <- true
+			select {
+			case <-taskRelease:
+				io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"task-ok"}}]}`)
+			case <-r.Context().Done():
+			case <-time.After(6 * time.Second):
+			}
+			return
+		}
 		if n := len(body.Messages); n > 0 && containsAll(string(body.Messages[n-1].Content), "perf15-probe") {
 			w.Header().Set("Content-Type", "text/event-stream")
 			select {
@@ -462,6 +474,131 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 				t.Fatal(query, got)
 			}
 		}
+	})
+	t.Run("BackgroundTasks", func(t *testing.T) {
+		url := ts.URL + "/api/v1/tasks"
+		postTask := func(token string, body any, want int) store.Task {
+			t.Helper()
+			code, data := doJSON(t, hc, "POST", url, token, body)
+			if code != want {
+				t.Fatalf("%d: %s", code, data)
+			}
+			var task store.Task
+			if want == 200 && (json.Unmarshal(data, &task) != nil || task.ID == "" || bytes.Contains(data, []byte("task-probe"))) {
+				t.Fatal(string(data))
+			}
+			return task
+		}
+		wait := func(id, state string) store.Task {
+			t.Helper()
+			for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				code, data := doJSON(t, hc, "GET", url+"?state="+state, tok, nil)
+				var rows []store.Task
+				if code != 200 || json.Unmarshal(data, &rows) != nil {
+					t.Fatal(string(data))
+				}
+				for _, row := range rows {
+					if row.State != state {
+						t.Fatal(row)
+					}
+					if row.ID == id {
+						return row
+					}
+				}
+			}
+			rows, _ := st.Tasks(cs.UserID, "", id)
+			t.Fatal(state, rows)
+			return store.Task{}
+		}
+		create := map[string]any{"Action": "create", "Key": "request-01", "Session": cs.ID, "Steps": []string{"task-probe", "/context"}}
+		postTask(bobTok, create, 403)
+		postTask(tok, map[string]string{"Action": "create"}, 400)
+		first := postTask(tok, create, 200)
+		if postTask(tok, create, 200).ID != first.ID {
+			t.Fatal("duplicate")
+		}
+		select {
+		case <-taskStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("model")
+		}
+		control := func(task store.Task, action string) map[string]any {
+			return map[string]any{"Action": action, "Revision": task.Revision, "ID": task.ID}
+		}
+		pause := control(wait(first.ID, "running"), "pause")
+		postTask(bobTok, pause, 404)
+		postTask(tok, pause, 200)
+		postTask(tok, pause, 409)
+		create["Key"] = "request-02"
+		second := postTask(tok, create, 200)
+		wait(second.ID, "queued")
+		taskRelease <- true
+		paused := wait(first.ID, "paused")
+		if paused.Done != 1 {
+			t.Fatal(paused)
+		}
+		select {
+		case <-taskStarted:
+		case <-time.After(4 * time.Second):
+			t.Fatal("second")
+		}
+		postTask(tok, control(wait(second.ID, "running"), "cancel"), 200)
+		wait(second.ID, "cancelled")
+		postTask(tok, control(paused, "resume"), 200)
+		if done := wait(first.ID, "completed"); done.Done != 2 || len(done.Log) < 6 {
+			t.Fatal(done)
+		}
+		model, _ := coord.ResolveModel(ctx, "")
+		interrupted := store.Task{ID: "interrupted", Owner: cs.UserID, Session: cs.ID, Done: 1, Total: 2, Input: store.TaskInput{Steps: []string{"task-probe", "/context"}, ModelID: model.ProfileID, Model: model.Model, URL: model.BaseURL}}
+		if err := st.SaveTask(&interrupted, "running", "test"); err != nil {
+			t.Fatal(err)
+		}
+		api.New(cfg, st, h, broker, coord, "restart", nil, nil)
+		pending := wait(interrupted.ID, "confirm")
+		postTask(tok, control(pending, "resume"), 409)
+		postTask(tok, control(pending, "confirm"), 200)
+		wait(interrupted.ID, "completed")
+		failed := interrupted
+		failed.ID = "failed-task"
+		failed.Revision = 0
+		failed.Input.ModelID = "missing"
+		if err := st.SaveTask(&failed, "queued", "test"); err != nil {
+			t.Fatal(err)
+		}
+		api.New(cfg, st, h, broker, coord, "restart", nil, nil)
+		failure := wait(failed.ID, "failed")
+		postTask(tok, control(failure, "retry"), 200)
+		if retried := wait(failed.ID, "failed"); retried.Revision <= failure.Revision || retried.Done != 1 {
+			t.Fatal(retried)
+		}
+		var jobs []store.Task
+		for i, id := range []string{"parallel-A", "parallel-B", "parallel-C"} {
+			session := cs
+			session.ID = id
+			if err := st.CreateChatSession(ctx, &session); err != nil {
+				t.Fatal(err)
+			}
+			create["Session"], create["Key"] = id, id
+			jobs = append(jobs, postTask(tok, create, 200))
+			if i < 2 {
+				select {
+				case <-taskStarted:
+				case <-time.After(4 * time.Second):
+					t.Fatal(id)
+				}
+			}
+		}
+		select {
+		case <-taskStarted:
+			t.Fatal("concurrency exceeded")
+		case <-time.After(120 * time.Millisecond):
+		}
+		postTask(tok, control(wait(jobs[2].ID, "queued"), "cancel"), 200)
+		for _, job := range jobs[:2] {
+			postTask(tok, control(wait(job.ID, "running"), "cancel"), 200)
+			wait(job.ID, "cancelled")
+		}
+
 	})
 	if os.Getenv("REMOTE_AGENT_PERF15") == "1" {
 		t.Run("Performance", func(t *testing.T) {

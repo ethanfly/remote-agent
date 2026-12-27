@@ -1,3 +1,4 @@
+import { TaskCenter } from './TaskCenter'
 import { connectEvents } from './events'
 import { useHistory } from './useHistory'
 import { VirtualList, ToolOutput } from './VirtualList'
@@ -1555,6 +1556,7 @@ function ConsoleView({
             </button>
           </div>
 
+          <TaskCenter session={activeSessionId || ''} model={selectedModelId || ''} />
           <div className="seg">
             <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>
               <IconChat size={12} /> AI 对话

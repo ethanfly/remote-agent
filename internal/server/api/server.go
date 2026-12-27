@@ -45,6 +45,7 @@ type Server struct {
 	store   *store.Store
 	hub     *hub.Hub
 	broker  *sse.Broker
+	tasks   taskQueue
 	coord   *agent.Coordinator
 	version string
 	logger  *slog.Logger
@@ -120,6 +121,7 @@ func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, co
 	h.SetUpdatePubKey(s.updatePublicKey())
 
 	s.router = s.buildRouter()
+	s.startTasks()
 	return s
 }
 
@@ -243,6 +245,8 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Delete("/sessions/{id}", s.handleDeleteSession)
 			pr.Post("/attachments", s.handleUploadAttachment)
 			pr.Get("/attachments/{id}", s.handleDownloadAttachment)
+			pr.Get("/tasks", s.handleTasks)
+			pr.Post("/tasks", s.handleTasks)
 			pr.Post("/sessions/{id}/messages", s.handlePostMessage)
 			pr.Post("/sessions/{id}/tool-run", s.handleToolRun)
 			pr.Post("/sessions/{id}/stop", s.handleStopTurn)

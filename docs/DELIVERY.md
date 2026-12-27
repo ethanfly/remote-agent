@@ -134,3 +134,16 @@ node --test web/stream.test.mjs web/performance.test.mjs
 浏览器复测入口为 web/measure-paint.js，在隔离的测试页面 DevTools Snippets 运行。保持前台，用有效输入点击发送，记录提交至按钮禁用或停止按钮出现后的双动画帧。切换到末条可见正文含 PERF-LAST 的 2000 条测试会话，记录点击到标记进入视口。将该标签离线，在另一测试客户端追加含 PERF-REPLAY 的消息，再上线，记录 online 到新标记进入视口。每组使用新的测试会话，重复 20 次，记录设备、浏览器、网络延迟、最大值及超时。双帧为绘制近似，实际帧用 Performance 时间线核对。调用 window.stopAgentPaintProbe() 结束。脚本仅完成 node --check，未实测手机、内网、代理、真实模型、PostgreSQL 和 Linux 实机。
 
 本地使用 bin/go-cache 和 bin 临时目录、GOPROXY=off、进程 PATH 排除 WindowsApps。专项通过，前端 6 项通过，npm.cmd --prefix web run build、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入提示拒绝访问。go test ./... 失败，bin/test15e.log 中 TestScreenCapturePrimary 报 BitBlt 失败，TestEndToEndControlPlaneAndDaemon 截屏 HTTP 502，待交互桌面复测。仅排除上述两项后回归通过，见 bin/test15e-rest.log。基准无需数据库迁移，版本元数据随 1.5 里程碑统一更新。
+
+## 1.6a 持久后台任务中心 · 2026-12-28
+
+本地专项通过，外部环境待验。版本元数据随 1.6 里程碑统一更新。internal/store/store.go、tasks.go 在启动时为 SQLite 和 PostgreSQL 增建 background_tasks 及状态、用户索引。旧版本回退前先停止或清空排队任务，保留表供升级恢复。按单控制服务实例运行。
+
+| 能力 | 实现与复验 | 本地证据 |
+|---|---|---|
+| 提交、持久化、过滤与日志 | web/src/App.tsx、TaskCenter.tsx、api.ts、styles.css → internal/server/api/server.go、tasks.go 的 GET/POST /api/v1/tasks。本人会话点任务，每行一条主模型指令，最多 20 步、请求体 32 KiB。切换状态，重开查看最近 100 条及每项最近 100 条 UTC 日志。详情输出见会话 | HTTP 重复提交返回同一 ID，状态筛选、非法参数、跨用户提交与控制、过期版本冲突通过。列表省略指令及模型配置 |
+| 排队、限流、锁屏继续 | 服务端独立上下文，每步复核用户、会话、设备操作权限及模型地址和名称，复用 internal/server/agent/runner.go 及原审批、审计。三会话同时提交，锁屏再打开查看进度 | 本地 HTTP 请求结束后仍执行，三会话仅两个进入阻塞模型，同会话串行。实际手机锁屏待验，服务和设备需在线，审批仍需人工处理 |
+| 暂停、继续、取消、重试 | 首步执行中暂停，完成后从下一步继续。取消排队任务或向运行轮次发停止信号。失败先核查工具记录再手动重试当前步 | SQLite + 本地 HTTP 模型验证暂停检查点、续跑、排队与运行取消、模型缺失失败及重试保留进度 |
+| 重启与未知副作用 | 调用前持久化运行态，成功后写完成步数。服务重启扫描队列，运行、暂停中、取消中转待确认。核对会话后选择确认重跑或取消 | 同库重新构造 API 服务，验证排队恢复、中断拒绝普通继续、显式确认后跳过已完成步。未做真实断电、多实例验证 |
+
+专项 go test ./internal/server/api -run TestAttachmentUploadAndMultimodalTurn/BackgroundTasks -count=2 通过，见 internal/server/api/attachment_test.go。npm.cmd --prefix web run build、node --test web/stream.test.mjs web/performance.test.mjs（既有 6 项）、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入提示拒绝访问。go test ./... 在 TestScreenCapturePrimary、TestEndToEndControlPlaneAndDaemon 因 Windows BitBlt 截屏失败及 HTTP 502 未通过（bin/test16a.log），仅排除这两项后通过（bin/test16a-rest.log）。未实测交互桌面、手机浏览器操作与断网、真实模型和设备、PostgreSQL、Linux 实机。

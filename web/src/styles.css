@@ -2313,7 +2313,10 @@ tbody tr:last-child td { border-bottom: none; }
 
 /* Mobile refinements */
 @media (max-width: 640px) {
-  .console-subbar { padding: 0 12px; height: 42px; }
+  .console-subbar { padding: 0 8px; min-height: 42px; height: auto; gap: 4px; flex-wrap: wrap; }
+  .console-subbar .row { flex: 1 1 90px; gap: 4px; }
+  .console-subbar .session-pill-select { min-width: 0; }
+  .console-subbar .seg button { padding-inline: 5px; white-space: nowrap; }
   .console-scroll { padding: 18px 12px 24px; }
   .composer-dock { padding: 6px 10px calc(var(--nav-h) + env(safe-area-inset-bottom) + 8px); }
   .composer-box { border-radius: var(--r-md); padding: 10px 10px 9px; }

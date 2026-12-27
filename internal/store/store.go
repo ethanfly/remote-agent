@@ -102,7 +102,7 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		return nil, fmt.Errorf("ping %s db: %w", dialect, err)
 	}
 
-	if err := runSchema(ctx, db, schema); err != nil {
+	if err := runSchema(ctx, db, schema+";"+taskSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate %s schema: %w", dialect, err)
 	}

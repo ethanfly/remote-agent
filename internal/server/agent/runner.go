@@ -975,7 +975,7 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 }
 
 // RunAgentTurnWithAttachments runs one agent turn including uploaded images and files.
-func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment, routes ...Route) {
+func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment, routes ...Route) (success bool) {
 	started := time.Now()
 	route := Route{}
 	if len(routes) > 0 {
@@ -1223,6 +1223,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			c.broker.PublishSession(session.ID, "message", m)
 		}
 		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": e == nil})
+		success = e == nil
 		return
 	}
 	if mcpStatus == "MCP" {
@@ -1282,7 +1283,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			ToolCalls: tcJSON,
 			CreatedAt: created,
 		}
-		_ = c.store.AppendMessage(context.WithoutCancel(ctx), aMsg)
+		saveErr := c.store.AppendMessage(context.WithoutCancel(ctx), aMsg)
 		c.broker.PublishSession(session.ID, "message", aMsg)
 		msgs = append(msgs, *respMsg)
 
@@ -1300,8 +1301,8 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 					}
 				}(session.ID, userPrompt, respText)
 			}
-			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": true})
-			return
+			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": saveErr == nil})
+			return saveErr == nil
 		}
 
 		started = time.Now()
@@ -1350,6 +1351,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		}
 	}
 	c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": ctx.Err() == nil, "cancelled": ctx.Err() != nil, "max_steps_reached": ctx.Err() == nil})
+	return false
 }
 
 func hasImageParts(msgs []chatMsg) bool {
