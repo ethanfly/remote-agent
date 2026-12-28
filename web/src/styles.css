@@ -2450,9 +2450,17 @@ tr.row-selected td { background: var(--surface-subtle); }
 
 /* Screen preview + remote input v1.4.0 */
 .modal.preview-modal-v14 {
+  overflow-y: auto;
   max-width: min(1180px, 96vw);
   width: min(1180px, 96vw);
   padding: 0;
+}
+.preview-modal-v14 > * { flex-shrink: 0; }
+.preview-modal-v14 .preview-stage-v14 { flex-shrink: 1; }
+.preview-modal-v14 .preview-img-wrap canvas { display: block; user-select: none; }
+@media (max-width: 720px) {
+  .preview-modal-v14 .preview-head > .row, .preview-modal-v14 .ic-tools-row > .row { max-width: 100%; flex-wrap: wrap; }
+  .preview-modal-v14 .preview-stage-v14 { min-height: 200px; flex-shrink: 0; }
 }
 .ic-bar {
   padding: 8px 16px; border-bottom: 1px solid var(--border);

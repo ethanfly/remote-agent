@@ -144,6 +144,10 @@ func TestScreenCaptureDedupAndPolicyGates(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("first capture failed: %d %v", code, m1)
 	}
+	imageURL := ts.URL + m1["url"].(string) + "&delta=1"
+	if status, _ := doJSON(t, hc, "GET", imageURL, ownerAuth.Token, nil); status != 200 || m1["frame_id"] == nil {
+		t.Fatal("missing authorized frame", status)
+	}
 	capturedAt1, _ := m1["captured_at"].(float64)
 	if capturedAt1 == 0 || m1["unchanged"] == true || m1["origin_x"] != nil && m1["origin_x"].(float64) != 0 {
 		t.Fatalf("unexpected first preview: %v", m1)
@@ -218,6 +222,9 @@ func TestScreenCaptureDedupAndPolicyGates(t *testing.T) {
 	pol.ScreenCaptureApproval = false
 	pol.ScreenCaptureOwnerOnly = true
 	_, _ = doJSON(t, hc, "PATCH", ts.URL+"/api/v1/devices/"+paired.DeviceID, ownerAuth.Token, map[string]any{"policy": pol})
+	if status, _ := doJSON(t, hc, "GET", imageURL, opAuth.Token, nil); status != 403 {
+		t.Fatal("owner-only image visible", status)
+	}
 	code, mo := capScreen(opAuth.Token, map[string]any{"monitor_index": 1})
 	if code != http.StatusForbidden || mo["code"] != "owner_only" {
 		t.Fatalf("owner_only expected 403 owner_only for non-owner operator, got %d %v", code, mo)

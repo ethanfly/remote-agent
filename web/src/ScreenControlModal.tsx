@@ -1,3 +1,5 @@
+import { bytesToBase64, joinChildPath, runDeviceToolTracked } from './toolRunner'
+import { beginFrame, canControl, profile, transfer, moveGate, drawFrame } from './screenStream'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import { IconExternal, IconMouse, IconRefresh, IconSend, IconShield, IconStop, IconTerminal, IconX } from './Icons'
@@ -32,13 +34,24 @@ export function ScreenControlModal({
 }) {
   const [preview, setPreview] = useState<ScreenPreview | null>(null)
   const [loading, setLoading] = useState(true)
-  const [imageLoading, setImageLoading] = useState(false)
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const frame = useRef({id:'', ms:0, bytes:0, times:[] as number[]})
+  const [stats,setStats] = useState('')
+  const [zoom,setZoom] = useState(1)
+  const [pad,setPad] = useState(false)
+  const cursor = useRef({x:0.5,y:0.5})
+  const touch = useRef({x:0,y:0,moved:false})
+  const throttle = useRef(moveGate())
+  const upload = useRef<AbortController|null>(null)
+  const [sending,setSending] = useState(false)
   const [failure, setFailure] = useState<{ kind: CaptureFailureKind; message: string } | null>(null)
   const [auto, setAuto] = useState(false)
+  const autoRef=useRef(auto)
+  autoRef.current=auto
   const [monitorSel, setMonitorSel] = useState<string>('1')
-  const [maxWidth, setMaxWidth] = useState('1920')
+  const [maxWidth, setMaxWidth] = useState('auto')
   const [monitorCount, setMonitorCount] = useState(1)
-  const inFlight = useRef(false)
+  const inFlight = useRef<AbortController|null>(null)
   const monitorSelRef = useRef(monitorSel)
   const maxWidthRef = useRef(maxWidth)
   monitorSelRef.current = monitorSel
@@ -115,11 +128,16 @@ export function ScreenControlModal({
 
   // If grant disappears/expired or paused, stop mouse/key modes.
   useEffect(() => {
+    if (!isHolder || !grant?.active) {
+      setTypeText('')
+      setPad(false)
+      upload.current?.abort()
+    }
     if (!isHolder) {
       setMouseEnabled(false)
       setCaptureKeys(false)
     }
-  }, [isHolder])
+  }, [isHolder, grant?.active])
 
   // Revoke own grant on unmount if enabled.
   useEffect(() => {
@@ -135,8 +153,10 @@ export function ScreenControlModal({
 
   const capture = useCallback(
     async (opts?: { skipUnchanged?: boolean; monitorOverride?: string }) => {
-      if (inFlight.current) return
-      inFlight.current = true
+      const controller = beginFrame(document.hidden,inFlight)
+      if (!controller) return
+      const started = performance.now()
+      const f = frame.current
       setLoading(true)
       if (!opts?.skipUnchanged) setFailure(null)
       const msel = opts?.monitorOverride ?? monitorSelRef.current
@@ -145,40 +165,58 @@ export function ScreenControlModal({
         const res = await api.captureScreen(device.id, {
           monitor_index: monIdx,
           all_monitors: monIdx === -1,
-          max_width: Number(maxWidthRef.current) || 1920,
-          skip_unchanged: opts?.skipUnchanged ?? false,
-        })
+          ...profile(maxWidthRef.current,(stageFocusRef.current?.clientWidth || window.innerWidth)*window.devicePixelRatio,f.ms),
+          skip_unchanged: !!opts?.skipUnchanged && !!f.id,
+        },controller.signal)
+        controller.signal.throwIfAborted()
+        const result = await drawFrame(canvas.current!,res.url,f.id,controller.signal,res.frame_id)
+        controller.signal.throwIfAborted()
+        const end = performance.now()
+        f.id = result.id
+        f.ms = Math.round(end-started)
+        f.bytes += result.bytes
+        f.times = f.times.filter(t=>end-t<10000)
+        if(result.bytes) f.times.push(end)
+        setStats(result.kind+' · '+f.ms+' ms · 图片累计 '+formatBytes(f.bytes))
         setPreview(res)
-        if (!res.unchanged) setImageLoading(true)
         if (res.monitors > 0) setMonitorCount(res.monitors)
         setFailure(null)
       } catch (err) {
+        if(controller.signal.aborted)return
+        f.id = ''
+        setPreview(null)
         const info = classifyCaptureError(err)
         setFailure(info)
       } finally {
         setLoading(false)
-        inFlight.current = false
+        inFlight.current = null
       }
     },
     [device.id]
   )
 
-  // Initial load: show last stored frame immediately, then take a fresh screenshot.
   useEffect(() => {
-    api.getScreenPreview(device.id)
-      .then((pv) => {
-        setPreview((cur) => (cur ? cur : pv))
-        if (pv.monitors > 0) setMonitorCount(pv.monitors)
-      })
-      .catch(() => {})
-    void capture({ skipUnchanged: false })
-  }, [capture])
+    let closed=false
+    const resume=()=>{
+      if(document.hidden) {
+        if(inFlight.current) frame.current.id=''
+        inFlight.current?.abort()
+      }
+      else if(!closed && (autoRef.current || !frame.current.id)) void capture()
+    }
+    document.addEventListener('visibilitychange',resume)
+    queueMicrotask(resume)
+    return ()=>{
+      closed=true
+      document.removeEventListener('visibilitychange',resume)
+      inFlight.current?.abort()
+      upload.current?.abort()
+    }
+  },[capture])
 
   useEffect(() => {
     if (!auto) return
-    const t = window.setInterval(() => {
-      void capture({ skipUnchanged: true })
-    }, 4000)
+    const t = window.setInterval(() => void capture({ skipUnchanged: true }), 1500)
     return () => window.clearInterval(t)
   }, [auto, capture])
 
@@ -240,20 +278,21 @@ export function ScreenControlModal({
 
   const sendInput = useCallback(
     async (args: InputControlArgsPayload, silent?: boolean) => {
-      if (actionBusy) return
-      setActionBusy(true)
+      const g=grantRef.current
+      if (!g || !canControl(!!g.active,g.user_id,myUserIdRef.current,g.expires_at) || document.hidden || (actionBusy && args.action!=='move')) return
+      if(args.action!=='move') setActionBusy(true)
       try {
         const res = await api.runInputControl(device.id, args)
         if (!res.ok && res.error) {
           setInputMsg({ text: `控制指令被拒绝：${res.error}`, ok: false })
           if (res.error.includes('grant')) void refreshGrant()
         } else if (!silent) {
-          setInputMsg({ text: `已发送：${args.action}${args.key ? ' ' + args.key : ''}${args.text ? ' 「' + args.text.slice(0, 24) + '」' : ''}`, ok: true })
+          setInputMsg({ text: `已发送：${args.action}${args.key ? ' ' + args.key : ''}${args.text ? '（文本已隐藏）' : ''}`, ok: true })
         }
       } catch (err) {
         setInputMsg({ text: `控制失败：${(err as Error).message}`, ok: false })
       } finally {
-        setActionBusy(false)
+        if(args.action!=='move') setActionBusy(false)
       }
     },
     [device.id, actionBusy, refreshGrant]
@@ -273,7 +312,7 @@ export function ScreenControlModal({
       lastWheelAt.current = now
       const rect = el.getBoundingClientRect()
       // Image is object-fit: contain inside el; compute the actual painted rect.
-      const img = el.querySelector('img')
+      const img = el.querySelector('canvas')
       const targetRect = img ? img.getBoundingClientRect() : rect
       const pv = preview
       if (!pv) return
@@ -294,19 +333,19 @@ export function ScreenControlModal({
     const rx = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
     const ry = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height))
     return {
-      x: Math.round((preview.origin_x || 0) + rx * preview.width),
-      y: Math.round((preview.origin_y || 0) + ry * preview.height),
+      x: Math.round((preview.origin_x || 0) + rx * (preview.width-1)),
+      y: Math.round((preview.origin_y || 0) + ry * (preview.height-1)),
     }
   }
 
-  const handleImgClick = (e: React.MouseEvent<HTMLImageElement>) => {
+  const handleImgClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!mouseEnabled || !isHolder) return
     const c = coordsFromEvent(e.clientX, e.clientY, e.currentTarget)
     if (c) void sendInput({ action: 'click', x: c.x, y: c.y, button: 'left' }, true)
     if (captureKeys) stageFocusRef.current?.focus()
   }
 
-  const handleContextMenu = (e: React.MouseEvent<HTMLImageElement>) => {
+  const handleContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!mouseEnabled || !isHolder) return
     e.preventDefault()
     const c = coordsFromEvent(e.clientX, e.clientY, e.currentTarget)
@@ -378,6 +417,50 @@ export function ScreenControlModal({
     }
   }
 
+  const padPoint=()=>({
+    x:(preview?.origin_x||0)+Math.round(cursor.current.x*((preview?.width||1)-1)),
+    y:(preview?.origin_y||0)+Math.round(cursor.current.y*((preview?.height||1)-1)),
+  })
+  const authorized=()=>{
+    const g=grantRef.current
+    return g && canControl(!!g.active,g.user_id,myUserIdRef.current,g.expires_at)
+  }
+  const readClipboard=async()=>{
+    if(!authorized() || !window.confirm('允许本次读取本机剪贴板纯文本到草稿？检查后点发送，将输入到远端当前窗口。'))return
+    try{
+      const value=await navigator.clipboard.readText()
+      if(!authorized())return
+      if(!value || value.length>1024)throw Error('仅支持 1–1024 个字符')
+      setTypeText(value)
+    }catch(err){setInputMsg({ok:false,text:'剪贴板读取失败 '+String(err)})}
+  }
+  const drop=async(e:React.DragEvent)=>{
+    e.preventDefault()
+    if(upload.current)return
+    const file=e.dataTransfer.files[0], root=device.allowed_roots?.[0]
+    if(!authorized() || !root || e.dataTransfer.files.length!==1){
+      setInputMsg({ok:false,text:'请先激活控制，配置授权目录，每次拖入一个文件'})
+      return
+    }
+    const directory=root==='*'?window.prompt('输入远端目标目录的绝对路径')?.trim():root
+    if(!directory)return
+    const path=joinChildPath(directory,file.name)
+    if(!window.confirm('上传至 '+device.name+' 的 '+path+'？不覆盖已有文件，中断可能保留部分内容。'))return
+    const controller=new AbortController()
+    upload.current=controller
+    setSending(true)
+    try{
+      await transfer(file,controller.signal,async(data,append)=>{
+        if(!authorized())throw Error('授权失效')
+        const res=await runDeviceToolTracked(device.id,'fs.write_base64',{
+          path,content_base64:await bytesToBase64(data),overwrite:false,append
+        },{signal:controller.signal,onUpdate:r=>setInputMsg({ok:true,text:'文件传输 '+r.status})})
+        if(res.status!=='succeeded')throw Error(res.error_text||res.status)
+      })
+      setInputMsg({ok:true,text:'已上传 '+path})
+    }catch(err){setInputMsg({ok:false,text:'传输未完成 '+String(err)})}
+    finally{upload.current=null;setSending(false)}
+  }
   const busyOverlay = loading && !preview
   const specialFailure = failure && failure.kind !== 'generic' && failure.kind !== 'approval' ? failure : null
 
@@ -401,7 +484,7 @@ export function ScreenControlModal({
             <select
               className="select"
               style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
-              value={monitorSel}
+              disabled={loading} value={monitorSel}
               onChange={(e) => {
                 setMonitorSel(e.target.value)
                 void capture({ skipUnchanged: false, monitorOverride: e.target.value })
@@ -417,21 +500,23 @@ export function ScreenControlModal({
             <select
               className="select mono"
               style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
-              value={maxWidth}
-              onChange={(e) => setMaxWidth(e.target.value)}
+              disabled={loading} value={maxWidth}
+              onChange={(e) => {maxWidthRef.current=e.target.value; setMaxWidth(e.target.value); void capture()}}
               title="截图最大输出宽度"
             >
-              <option value="1280">1280px</option>
+              <option value="auto">自适应</option><option value="hd">高清 4K</option><option value="1280">1280px</option>
               <option value="1600">1600px</option>
               <option value="1920">1920px</option>
               <option value="2560">2560px</option>
             </select>
-            <label className="toggle-inline" title="每 4 秒自动截屏；画面未变化时客户端直接复用缓存、不重复传输也不产生审计记录">
+            <label className="toggle-inline" title="每 1.5 秒自动截屏；画面未变化时客户端直接复用缓存、不重复传输也不产生审计记录">
               <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> 自动刷新
             </label>
             <button className="btn btn-sm" onClick={() => void capture({ skipUnchanged: false })} disabled={loading} title="强制重新截取（不走去重缓存）">
               <IconRefresh size={13} className={loading ? 'spin' : undefined} /> 刷新
             </button>
+            <label>缩放 <input type="range" min="1" max="4" step="0.25" value={zoom} onChange={e=>setZoom(Number(e.target.value))}/>{zoom}×</label>
+            <small>{stats} · {(frame.current.times.filter(t=>performance.now()-t<10000).length/10).toFixed(1)} FPS (10s)</small>
             {preview && (
               <a className="btn btn-sm" href={preview.url} target="_blank" rel="noreferrer" title="在新窗口查看原图">
                 <IconExternal size={13} /> 新窗口
@@ -518,25 +603,28 @@ export function ScreenControlModal({
                 </button>
               ))}
             </div>
+            <button className="btn btn-sm" disabled={!grant?.active} onClick={readClipboard}>读取本机剪贴板</button>
+            <label><input type="checkbox" disabled={!mouseEnabled} checked={pad} onChange={e=>setPad(e.target.checked)}/>触控板 · 轻点单击</label>
+            {sending?<button className="btn btn-sm" onClick={()=>upload.current?.abort()}>取消传输</button>:<small>拖文件到画面上传</small>}
             <form
               className="row"
               style={{ gap: 6, flex: 1, minWidth: 220, justifyContent: 'flex-end' }}
               onSubmit={(e) => {
                 e.preventDefault()
-                if (!typeText) return
+                if (!typeText || !authorized()) return
                 void sendInput({ action: 'type', text: typeText })
                 setTypeText('')
               }}
             >
-              <input
+              <textarea rows={2}
                 className="input"
                 style={{ maxWidth: 280, width: '100%', padding: '4px 9px', fontSize: 12.5 }}
-                value={typeText}
+                maxLength={1024} value={typeText}
                 onChange={(e) => setTypeText(e.target.value)}
-                placeholder="输入文本发送到远端（支持中文，回车发送）"
+                placeholder="输入文本发送到远端（支持中文，检查后发送）"
                 onKeyDown={(e) => e.stopPropagation()}
               />
-              <button type="submit" className="btn btn-sm" disabled={!typeText || actionBusy}>
+              <button type="submit" className="btn btn-sm" disabled={!grant?.active || !typeText || actionBusy}>
                 <IconSend size={12} /> 发送文本
               </button>
             </form>
@@ -545,6 +633,8 @@ export function ScreenControlModal({
 
         <div
           ref={stageFocusRef}
+          onDragOver={e=>e.preventDefault()} onDrop={drop}
+          style={{overflow:'auto',display:'block',maxHeight:'65dvh'}}
           tabIndex={0}
           className={`preview-stage preview-stage-v14 ${captureKeys ? 'capturing-keys' : ''} ${mouseEnabled && isHolder ? 'mouse-active' : ''}`}
           onKeyDown={handleKeyDown}
@@ -556,22 +646,35 @@ export function ScreenControlModal({
             if (mouseEnabled && isHolder) e.preventDefault()
           }}
         >
-          {preview && !specialFailure && (
-            <div ref={imgWrapRef} className="preview-img-wrap">
-              <img
-                key={preview.captured_at}
-                src={preview.url}
-                alt={`${device.name} 屏幕 ${formatTime(preview.captured_at)}`}
-                draggable={false}
-                onLoad={() => setImageLoading(false)}
-                onError={() => setImageLoading(false)}
-                onClick={handleImgClick}
-                onContextMenu={handleContextMenu}
-                style={{ cursor: mouseEnabled && isHolder ? 'crosshair' : 'default' }}
-              />
-              {captureKeys && <div className="key-capture-badge mono">键盘捕获已开启 · 正在向远端发送按键 · 按 Esc 退出捕获</div>}
-            </div>
-          )}
+          <div ref={imgWrapRef} className="preview-img-wrap" style={{display:preview&&!specialFailure?'flex':'none',width:zoom*100+'%'}}>
+            <canvas ref={canvas} aria-label={device.name+' 屏幕'}
+              style={{width:'100%',height:'auto',touchAction:pad?'none':'auto',cursor:mouseEnabled?'crosshair':'default'}}
+              onMouseMove={e=>{
+                if(!mouseEnabled || pad)return
+                const c=coordsFromEvent(e.clientX,e.clientY,e.currentTarget)
+                if(c)void throttle.current(performance.now(),()=>sendInput({action:'move',...c},true))
+              }}
+              onPointerDown={e=>{
+                if(!pad)return
+                e.currentTarget.setPointerCapture(e.pointerId)
+                touch.current={x:e.clientX,y:e.clientY,moved:false}
+              }}
+              onPointerMove={e=>{
+                if(!pad || !preview || !mouseEnabled || !e.currentTarget.hasPointerCapture(e.pointerId))return
+                const t=touch.current, dx=e.clientX-t.x, dy=e.clientY-t.y
+                if(!t.moved && Math.hypot(dx,dy)<4)return
+                touch.current={x:e.clientX,y:e.clientY,moved:true}
+                const c=cursor.current
+                c.x=Math.max(0,Math.min(1,c.x+dx/e.currentTarget.clientWidth))
+                c.y=Math.max(0,Math.min(1,c.y+dy/e.currentTarget.clientHeight))
+                void throttle.current(performance.now(),()=>sendInput({action:'move',...padPoint()},true))
+              }}
+              onPointerUp={()=>{
+                if(pad && mouseEnabled && preview)void sendInput({action:touch.current.moved?'move':'click',button:'left',...padPoint()},true)
+              }}
+              onClick={pad?undefined:handleImgClick} onContextMenu={pad?undefined:handleContextMenu}/>
+            {captureKeys && <div className="key-capture-badge mono">键盘捕获已开启 · 按 Esc 退出捕获</div>}
+          </div>
 
           {busyOverlay && !specialFailure && (
             <div className="preview-overlay"><IconRefresh size={16} className="spin" /> 正在向设备请求截屏…</div>
@@ -597,7 +700,7 @@ export function ScreenControlModal({
             </div>
           )}
 
-          {!preview && failure && !specialFailure && (
+          {failure && !specialFailure && (
             <div className="preview-empty" style={{ maxWidth: 620, lineHeight: 1.7 }}>
               <div style={{ marginBottom: 8, color: '#f2f1ed', fontWeight: 600 }}>
                 {failure.kind === 'approval' ? '当前策略要求截屏先经过审批' : '无法获取屏幕预览'}
@@ -633,8 +736,3 @@ export function ScreenControlModal({
     </div>
   )
 }
-
-function formatTime(ms: number) {
-  return ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : ''
-}
-

@@ -92,6 +92,7 @@ export interface Device {
 }
 
 export interface ScreenPreview {
+  frame_id?: string
   device_id: string
   device_name: string
   width: number

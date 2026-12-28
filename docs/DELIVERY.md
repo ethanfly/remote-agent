@@ -1,5 +1,17 @@
 # Remote Agent 交付记录
 
+## 1.7d 授权屏幕预览 · 2026-12-28
+
+| 验收项 | 实现与范围 | 本地证据 |
+| --- | --- | --- |
+| 自适应、高清、统计 | ScreenControlModal → captureScreen → 原截屏审批和设备策略。自适应按容器宽度、像素比和上帧耗时选 640–1920px、质量 55/70/82。高清请求上限 3840px、质量 92，实际受设备和载荷限制。统计请求至绘制耗时、近 10 秒绘制 FPS、累计图片正文流量，不含协议和设备上行 | web/screenStream.test.mjs 测自适应、固定档、高清。TestScreenCaptureDedupAndPolicyGates 覆盖 HTTP、WS、策略、去重及审计 |
+| 变化区域与重连 | 已授权图片 GET 使用 delta=1、X-Frame-Base。服务端按设备缓存最多 8 份各 4 MiB 以内的 JPEG。相同帧 204，小变化发送带偏移的 PNG，尺寸变化、缓存失配或收益不足回整帧。浏览器校验帧标识与边界，错误后重新取整帧。设备至服务端沿用 JPEG 和原整帧去重 | TestFrameRecovery 检查重复、跨设备、局部、失配、坏图与尺寸变化。HTTP 测试补充所有者策略下图片访问 403。前端模拟画布测试错帧、越界、取消和重连 |
+| 后台、单飞、移动与手机 | 自动刷新默认关闭，开启后 1.5 秒轮询，隐藏中止，恢复重取。单飞覆盖取图和解码。移动间隔 100ms 且在途丢弃。手机 1–4 倍缩放、滚动查看，鼠标授权后可切换相对触控板，轻点单击 | 前端隐藏、重入、移动限速与授权测试。TestHubInputGrantLifecycleOverWS 验证授权生命周期 |
+| 文本剪贴板 | 仅活跃授权持有人逐次确认读取本机纯文本，最多 1024 个 UTF-16 单元，预览后手动发送到远端焦点窗口。无后台同步，不读取远端剪贴板。输入审计隐藏正文 | TestScreenAuditPrivacy 与前端授权过期、非本人、未激活测试 |
+| 拖放 | 激活控制后单文件拖入画面，确认目标目录，首个授权根或通配根时指定路径。最大 32 MiB，复用 fs.write_base64 审批与路径检查，768 KiB 分块，首块不覆盖，取消可能留下部分文件。短文件审计也隐藏载荷 | TestFileManagerOpsAndChunking、TestScreenAuditPrivacy、前端文件名拒绝、分块追加及取消测试 |
+
+本地执行使用工作树 .cache/go-cache、bin 临时目录及不含 WindowsApps 的进程 PATH。Go 四包专项通过（bin/screen17specific.log），node --test web/*.test.mjs 27/27（bin/screen17web.log），npm.cmd --prefix web run build 通过（大包提示），go vet ./...、Linux amd64 CGO_ENABLED=0 go build ./...（模块版本缓存拒写提示）、git diff --check 通过。go test ./... 未全绿（bin/screen17final.log），TestScreenCapturePrimary 报 BitBlt 失败，TestEndToEndControlPlaneAndDaemon 关联截屏 502。真实交互桌面、手机浏览器手势、系统剪贴板权限、人工审批与跨机传输、实际带宽及 Linux 运行未验。无数据库迁移，版本随里程碑更新。
+
 ## 1.7c 项目 Git · 2026-12-28
 
 | 验收项 | 入口和范围 | 本地证据 |

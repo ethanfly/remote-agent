@@ -43,6 +43,7 @@ const (
 )
 
 type Server struct {
+	frames        frameCache
 	native        nativeRuns
 	wx            weixinService
 	notifyMu      sync.Mutex

@@ -171,9 +171,10 @@ export const api = {
       all_monitors?: boolean
       monitor_index?: number
       skip_unchanged?: boolean
-    }
+    }, signal?: AbortSignal
   ) =>
     req<ScreenPreview>(`/api/v1/devices/${id}/screen-capture`, {
+      signal,
       method: 'POST',
       body: JSON.stringify(opts || {}),
     }),

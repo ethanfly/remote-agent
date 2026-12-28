@@ -639,6 +639,17 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 // compactAuditArgs strips bulky base64 file bodies from audit DB rows, approval
 // records, and SSE events while preserving hashes computed over the real args.
 func compactAuditArgs(tool string, args json.RawMessage) json.RawMessage {
+	if tool == proto.ToolInputControl {
+		var a proto.InputControlArgs
+		if json.Unmarshal(args, &a) != nil {
+			return json.RawMessage("{}")
+		}
+		if a.Text != "" {
+			a.Text = "[redacted]"
+		}
+		b, _ := json.Marshal(a)
+		return b
+	}
 	if tool != proto.ToolFSWriteBase64 {
 		return args
 	}
@@ -646,7 +657,7 @@ func compactAuditArgs(tool string, args json.RawMessage) json.RawMessage {
 	if err := json.Unmarshal(args, &m); err != nil {
 		return args
 	}
-	if b64, ok := m["content_base64"].(string); ok && len(b64) > 64 {
+	if b64, ok := m["content_base64"].(string); ok && len(b64) > 0 {
 		m["content_base64"] = fmt.Sprintf("<omitted base64 payload: %d chars>", len(b64))
 	}
 	b, err := json.Marshal(m)
