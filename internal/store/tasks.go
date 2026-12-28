@@ -75,12 +75,21 @@ func (s *Store) SaveTask(t *Task, state, reason string) error {
 		defer tx.Rollback()
 		v := t.Input.Workflow[0]
 		key := t.ScheduleID + "/" + v.Device + "/" + v.Session + "/" + v.ProjectHash
-		var previous string
-		err = tx.QueryRow(s.q("SELECT health FROM service_health WHERE owner_id=? AND monitor=?"), t.Owner, key).Scan(&previous)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		// Serialize concurrent observations even when this is the first sample.
+		_, err = tx.Exec(s.q("INSERT INTO service_health(owner_id,monitor,observed,health) VALUES(?,?,-1,'') ON CONFLICT(owner_id,monitor) DO NOTHING"), t.Owner, key)
+		if err != nil {
 			return err
 		}
-		r, err := tx.Exec(s.q("INSERT INTO service_health(owner_id,monitor,observed,health) VALUES(?,?,?,?) ON CONFLICT(owner_id,monitor) DO UPDATE SET observed=excluded.observed,health=excluded.health WHERE service_health.observed < excluded.observed"), t.Owner, key, t.Created, t.Plan[0].Health)
+		query := "SELECT health FROM service_health WHERE owner_id=? AND monitor=?"
+		if s.dialect == "postgres" {
+			query += " FOR UPDATE"
+		}
+		var previous string
+		err = tx.QueryRow(s.q(query), t.Owner, key).Scan(&previous)
+		if err != nil {
+			return err
+		}
+		r, err := tx.Exec(s.q("UPDATE service_health SET observed=?,health=? WHERE owner_id=? AND monitor=? AND observed<?"), t.Created, t.Plan[0].Health, t.Owner, key, t.Created)
 		if err != nil {
 			return err
 		}

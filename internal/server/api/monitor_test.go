@@ -7,6 +7,18 @@ import (
 	"testing"
 )
 
+func TestMonitorTrailingBreaker(t *testing.T) {
+	var trace agent.ModelTrace
+	if err := json.Unmarshal([]byte(`{"PrepareMS":3,"TotalMS":35,"Attempts":[{"Model":"a","State":"超时","MS":32},{"Model":"b","State":"熔断中"},null]}`), &trace); err != nil {
+		t.Fatal(err)
+	}
+	groups := map[string]*metrics{}
+	aggregate(groups, trace, nil)
+	if len(groups) != 1 || groups["a"] == nil || groups["a"].Prepare.Sum != 3 || groups["a"].Total.Sum != 35 || groups["a"].Timeout != 1 {
+		t.Fatal(groups)
+	}
+}
+
 func TestMonitorRetriesAndMissingUsage(t *testing.T) {
 	var trace agent.ModelTrace
 	if err := json.Unmarshal([]byte(`{"PrepareMS":2,"TotalMS":80,"FirstMS":50,"Attempts":[

@@ -29,7 +29,8 @@ func latestSlot(a store.Schedule, now time.Time) (string, bool) {
 	}
 	local := now.In(loc)
 	clock := local.Format("15:04")
-	day := local
+	// Subtract civil days without normalizing through missing local midnights.
+	day := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
 	if clock < a.At {
 		day = day.AddDate(0, 0, -1)
 	}
@@ -240,6 +241,7 @@ func advanceFlow(t *store.Task, reason string) (string, string) {
 	return "completed", reason
 }
 func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	u := currentUser(r)
 	items, e := s.store.Schedules(u.ID)
 	if e != nil {

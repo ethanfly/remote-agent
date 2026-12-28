@@ -29,6 +29,10 @@ type metrics struct {
 }
 
 func aggregate(groups map[string]*metrics, t agent.ModelTrace, prices map[string]store.Price) {
+	last := len(t.Attempts) - 1
+	for last >= 0 && (t.Attempts[last] == nil || t.Attempts[last].State == "熔断中") {
+		last--
+	}
 	for i, a := range t.Attempts {
 		if a == nil || a.State == "熔断中" || a.Model == "" || scheduleSecret.MatchString(a.Model) {
 			continue
@@ -49,7 +53,7 @@ func aggregate(groups map[string]*metrics, t agent.ModelTrace, prices map[string
 			g.Timeout++
 		}
 		g.Call.add(&a.MS)
-		if i == len(t.Attempts)-1 {
+		if i == last {
 			g.First.add(t.FirstMS)
 			g.Prepare.add(&t.PrepareMS)
 			g.Total.add(&t.TotalMS)

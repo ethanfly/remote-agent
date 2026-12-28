@@ -14,6 +14,7 @@ func TestScheduleCalendar(t *testing.T) {
 		zone, at, utc, date string
 		week, exact         bool
 	}{
+		{"America/Sao_Paulo", "09:00", "2018-11-05T02:30:00Z", "2018-11-04", false, false},
 		{"Asia/Shanghai", "08:00", "2026-12-28T00:00:00Z", "2026-12-28", true, true},
 		{"Asia/Shanghai", "08:00", "2026-12-27T00:00:00Z", "2026-12-25", true, false},
 		{"America/New_York", "01:30", "2026-11-01T05:30:00Z", "2026-11-01", false, true},
@@ -110,6 +111,41 @@ func TestServiceSignals(t *testing.T) {
 		t.Fatal(step)
 	}
 }
+func TestServiceConcurrentRecovery(t *testing.T) {
+	db, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "parallel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	start := make(chan struct{})
+	results := make(chan string, 2)
+	for i, id := range []string{"down", "up1", "up2"} {
+		task := store.Task{ID: id, ScheduleID: "daily", Owner: "alice", Created: int64(i + 1), Plan: make([]store.TaskStep, 1), Input: store.TaskInput{Workflow: []store.WorkflowStep{{Kind: "health"}}}}
+		if err := db.SaveTask(&task, "running", "start"); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			task.Plan[0].Health = "down"
+			if err := db.SaveTask(&task, "failed", "end"); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		go func() {
+			<-start
+			task.Plan[0].Health = "up"
+			if err := db.SaveTask(&task, "completed", "end"); err != nil {
+				t.Error(err)
+			}
+			results <- taskEvent(task)
+		}()
+	}
+	close(start)
+	if a, b := <-results, <-results; a+b != "recovered" {
+		t.Fatal(a, b)
+	}
+}
+
 func TestServiceRecovery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")
 	for _, c := range []struct {

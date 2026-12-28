@@ -1,5 +1,19 @@
 # Remote Agent 交付记录
 
+## 1.8-review · 2026-12-28
+
+以下复核沿用下文各项操作步骤和限制。任务中心 TaskCenter.tsx 已挂载 Schedules 与 ModelMonitor，server.go 注册两个登录态 GET/POST 路由，cmd/server/main.go 启动 RunSchedules。专项日志 bin/r18target.log，含本地 SQLite、HTTP、WS 和模拟模型的 TestV14FeaturesEndToEnd/ScheduleHTTP。
+
+| 项目 | 本轮修复与复验 | 结果 |
+|---|---|---|
+| 1.8a | 生成草案后确认、停启、查看运行历史。api/schedules.go 使用当地年月日做独立日历运算，避免跨越缺失的午夜时多退一天。计划响应禁止缓存 | TestScheduleCalendar 含圣保罗 2018-11-05 00:30 回看前一天，TestScheduleRestart、TestScheduleDependencies、ScheduleHTTP 通过 |
+| 1.8b | 异常后让两条健康样本并发完成，核对仅一次恢复事件。store/tasks.go 在任务事务内先确保监控行存在，PostgreSQL 加行锁后读取前态，旧样本不覆盖新状态 | TestServiceConcurrentRecovery、TestServiceRecovery、TestServiceSignals 通过，覆盖 SQLite 并发、重启、报告隔离、取消及非法信号。未真实发送通知，PostgreSQL 锁行为待实测 |
+| 1.8c | 刷新监控并核对末次实际请求超时、备用模型熔断时的阶段均值。api/monitor.go 跳过末尾空记录和熔断项后归属耗时 | TestMonitorTrailingBreaker、TestMonitorRetriesAndMissingUsage、ScheduleHTTP 通过。internal/store/upgrade18_test.go 的 TestUpgrade18SQLite 以旧任务表夹具升级并重开，旧任务及新增计划、价格均保留。未使用完整旧库或实测备份回退 |
+
+核对服务端、agentd、Makefile、构建和发布脚本、Web 包与锁文件、App 版本提示均为 1.8.0。升级回退步骤见下文。未发布或部署。手机浏览器、跨网多设备、真实模型和通知渠道、Linux 实机、PostgreSQL 与生产数据迁移仍待验。
+
+本轮 GOPROXY=off，测试进程 PATH 排除 WindowsApps。go test ./... 仅 TestScreenCapturePrimary 的 BitBlt 和 TestEndToEndControlPlaneAndDaemon 截屏 HTTP 502 失败，需可交互桌面重验。仅跳过这两项复跑通过。node --test web/*.test.mjs 31/31、npm.cmd --prefix web run build、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，Go 用户目录版本缓存拒写警告。日志见 bin/r18full.log、r18rest.log、r18web.log、r18build.log、r18vet.log、r18linux.log。
+
 ## 1.8c 模型监控与升级回退 · 2026-12-28
 
 本地专项通过，全量回归有两项桌面环境失败。服务端、agentd、Makefile、构建与发布脚本默认值、Web 包、锁文件和 App 版本提示统一至 1.8.0。未发布、未部署。
