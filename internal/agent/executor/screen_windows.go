@@ -13,6 +13,13 @@ import (
 	"github.com/ethanfly/remote-agent/proto"
 )
 
+func captureGDIError(op string, err error) error {
+	if code, ok := err.(syscall.Errno); ok && code != 0 {
+		return fmt.Errorf("%s 失败（Win32 %d）: %w", op, code, code)
+	}
+	return fmt.Errorf("%s 失败，系统未提供错误码", op)
+}
+
 // Zero-CGO Win32 GDI screen capture: BitBlt from the desktop DC into a
 // top-down 32-bit DIB, then convert BGRA -> RGBA.
 var (
@@ -136,16 +143,25 @@ func enumMonitors() []monitorBox {
 	return boxes
 }
 
+func checkDIBRows(got uintptr, height int, err error) error {
+	if got == 0 {
+		return captureGDIError("GetDIBits", err)
+	}
+	if got != uintptr(height) {
+		return fmt.Errorf("GetDIBits 返回行数异常（%d/%d）", got, height)
+	}
+	return nil
+}
+
 // capturePlatformScreen grabs a specific monitor (1-based; 0 = primary) or the
 // whole virtual desktop in native pixels. DPI awareness is per-thread so the OS
 // thread is locked for the duration.
 func capturePlatformScreen(a proto.ScreenCaptureArgs) (*capturedRegion, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if err := checkInteractiveDesktop(); err != nil {
 		return nil, err
 	}
-
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 
 	restoreDPI := false
 	if procSetThreadDpiAwarenessContext.Find() == nil {
@@ -187,25 +203,46 @@ func capturePlatformScreen(a proto.ScreenCaptureArgs) (*capturedRegion, error) {
 		return nil, fmt.Errorf("GetDC(desktop) failed")
 	}
 	defer procReleaseDC.Call(0, hDC)
+	img, err := copyGDIRegion(hDC, x, y, w, h)
+	if err != nil {
+		return nil, err
+	}
+	return &capturedRegion{
+		img:          img,
+		monitors:     len(boxes),
+		monitorIndex: selIndex,
+		originX:      x,
+		originY:      y,
+	}, nil
+}
 
+func copyGDIRegion(hDC uintptr, x, y, w, h int) (*image.RGBA, error) {
 	mDC, _, _ := procCreateCompatibleDC.Call(hDC)
 	if mDC == 0 {
 		return nil, fmt.Errorf("CreateCompatibleDC failed")
 	}
-	defer procDeleteDC.Call(mDC)
-
 	bmp, _, _ := procCreateCompatibleBitmap.Call(hDC, uintptr(w), uintptr(h))
 	if bmp == 0 {
+		procDeleteDC.Call(mDC)
 		return nil, fmt.Errorf("CreateCompatibleBitmap(%dx%d) failed", w, h)
 	}
+	// Release the DC first in case restoring its previous bitmap fails.
 	defer procDeleteObject.Call(bmp)
+	defer procDeleteDC.Call(mDC)
 
-	prevObj, _, _ := procSelectObject.Call(mDC, bmp)
-	defer procSelectObject.Call(mDC, prevObj)
+	prevObj, _, selectErr := procSelectObject.Call(mDC, bmp)
+	if prevObj == 0 {
+		return nil, captureGDIError("SelectObject", selectErr)
+	}
 
-	ok, _, _ := procBitBlt.Call(mDC, 0, 0, uintptr(w), uintptr(h), hDC, uintptr(x), uintptr(y), srccopy)
+	ok, _, bltErr := procBitBlt.Call(mDC, 0, 0, uintptr(w), uintptr(h), hDC, uintptr(x), uintptr(y), srccopy)
+	// GetDIBits requires the source bitmap to be deselected, even on a memory DC.
+	restored, _, restoreErr := procSelectObject.Call(mDC, prevObj)
 	if ok == 0 {
-		return nil, fmt.Errorf("BitBlt failed (desktop may be locked or secure desktop active)")
+		return nil, captureGDIError("BitBlt", bltErr)
+	}
+	if restored == 0 {
+		return nil, captureGDIError("SelectObject(restore)", restoreErr)
 	}
 
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -219,9 +256,9 @@ func capturePlatformScreen(a proto.ScreenCaptureArgs) (*capturedRegion, error) {
 			BiCompression: biRGB,
 		},
 	}
-	got, _, _ := procGetDIBits.Call(mDC, bmp, 0, uintptr(h), uintptr(unsafe.Pointer(&img.Pix[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors)
-	if got == 0 {
-		return nil, fmt.Errorf("GetDIBits failed")
+	got, _, readErr := procGetDIBits.Call(mDC, bmp, 0, uintptr(h), uintptr(unsafe.Pointer(&img.Pix[0])), uintptr(unsafe.Pointer(&bi)), dibRGBColors)
+	if err := checkDIBRows(got, h, readErr); err != nil {
+		return nil, err
 	}
 
 	// Convert BGRA -> RGBA in place.
@@ -230,11 +267,5 @@ func capturePlatformScreen(a proto.ScreenCaptureArgs) (*capturedRegion, error) {
 		img.Pix[i+3] = 255
 	}
 
-	return &capturedRegion{
-		img:          img,
-		monitors:     len(boxes),
-		monitorIndex: selIndex,
-		originX:      x,
-		originY:      y,
-	}, nil
+	return img, nil
 }

@@ -34,6 +34,7 @@ web/dist/
 .vite/
 
 # Go test artifacts
+/.cache/go-cache/
 *.test
 *.out
 coverage.txt

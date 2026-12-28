@@ -3,6 +3,7 @@ module github.com/ethanfly/remote-agent
 go 1.27.4
 
 require (
+	github.com/boombuler/barcode v1.0.2
 	github.com/coder/websocket v1.8.17
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/jackc/pgx/v5 v5.13.0

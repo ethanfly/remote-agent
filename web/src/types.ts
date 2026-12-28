@@ -53,6 +53,8 @@ export interface DevicePolicy {
   block_screen_capture?: boolean
   screen_capture_approval?: boolean
   screen_capture_owner_only?: boolean
+  agent_center_owner?: string
+  terminal_owner?: string
   allow_remote_input?: boolean
 }
 
@@ -90,6 +92,7 @@ export interface Device {
 }
 
 export interface ScreenPreview {
+  frame_id?: string
   device_id: string
   device_name: string
   width: number
@@ -257,7 +260,9 @@ export interface DeviceGrant {
   created_at: number
 }
 
+export type Project = Record<'ID'|'Name'|'Root'|'Branch'|'Stack'|'Build'|'Test'|'Commands'|'Model'|'Rules'|'Skills'|'Memory'|'Env', string>
 export interface ChatSession {
+  project?: Project
   id: string
   user_id: string
   device_id: string
@@ -280,7 +285,24 @@ export interface Attachment {
   thumb_url?: string
 }
 
+export interface ModelUsage {
+  prompt_tokens?: number
+  completion_tokens?: number
+  total_tokens?: number
+  prompt_cache_hit_tokens?: number
+  prompt_tokens_details?: { cached_tokens?: number }
+}
+
 export interface Message {
+  trace?: {
+    Context?: string
+    Command?: string
+    Resume: boolean
+    PrepareMS: number
+    FirstMS: number | null
+    TotalMS: number
+    Attempts: { ID: string; Model: string; State: string; MS: number; Usage?: ModelUsage }[]
+  }
   id: string
   session_id: string
   role: 'user' | 'assistant' | 'tool' | 'system'
@@ -304,6 +326,7 @@ export interface ToolCallRecord {
   risk_level: RiskLevel
   status: string
   approval_id?: string
+  output_pending?: boolean
   output_text: string
   exit_code?: number | null
   error_text?: string

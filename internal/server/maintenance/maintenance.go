@@ -131,7 +131,7 @@ func RunBackup(ctx context.Context, st *store.Store, cfg *config.Config) (string
 	defer mu.Unlock()
 
 	state := loadState(ctx, st)
-	ts := time.Now().Format("20060102-150405")
+	ts := time.Now().Format("20060102-150405.000000000")
 	dir := BackupsDir(st, cfg)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err

@@ -27,6 +27,8 @@ type UserSession struct {
 }
 
 type Device struct {
+	storedRoots  string
+	storedPolicy string             // Original JSON for conditional policy updates, including legacy rows.
 	ID           string             `json:"id"`
 	OwnerID      string             `json:"owner_id"`
 	Name         string             `json:"name"`
@@ -76,15 +78,17 @@ type DeviceGrant struct {
 }
 
 type ChatSession struct {
-	ID        string `json:"id"`
-	UserID    string `json:"user_id"`
-	DeviceID  string `json:"device_id"`
-	Title     string `json:"title"`
-	CreatedAt int64  `json:"created_at"`
-	UpdatedAt int64  `json:"updated_at"`
+	Project   *Project `json:"project,omitempty"`
+	ID        string   `json:"id"`
+	UserID    string   `json:"user_id"`
+	DeviceID  string   `json:"device_id"`
+	Title     string   `json:"title"`
+	CreatedAt int64    `json:"created_at"`
+	UpdatedAt int64    `json:"updated_at"`
 }
 
 type Message struct {
+	Trace       json.RawMessage `json:"trace,omitempty"`
 	ID          string          `json:"id"`
 	SessionID   string          `json:"session_id"`
 	Role        string          `json:"role"` // "user" | "assistant" | "tool" | "system"
@@ -116,19 +120,20 @@ type Attachment struct {
 }
 
 type ToolCallRecord struct {
-	ID         string          `json:"id"`
-	SessionID  string          `json:"session_id"`
-	DeviceID   string          `json:"device_id"`
-	DeviceName string          `json:"device_name,omitempty"`
-	UserID     string          `json:"user_id"`
-	Username   string          `json:"username,omitempty"`
-	Tool       string          `json:"tool"`
-	Args       json.RawMessage `json:"args"`
-	ArgsHash   string          `json:"args_hash"`
-	RiskLevel  proto.RiskLevel `json:"risk_level"`
-	Status     string          `json:"status"`
-	ApprovalID string          `json:"approval_id,omitempty"`
-	OutputText string          `json:"output_text"`
+	ID            string          `json:"id"`
+	SessionID     string          `json:"session_id"`
+	DeviceID      string          `json:"device_id"`
+	DeviceName    string          `json:"device_name,omitempty"`
+	UserID        string          `json:"user_id"`
+	Username      string          `json:"username,omitempty"`
+	Tool          string          `json:"tool"`
+	Args          json.RawMessage `json:"args"`
+	ArgsHash      string          `json:"args_hash"`
+	RiskLevel     proto.RiskLevel `json:"risk_level"`
+	Status        string          `json:"status"`
+	ApprovalID    string          `json:"approval_id,omitempty"`
+	OutputPending bool            `json:"output_pending,omitempty"`
+	OutputText    string          `json:"output_text"`
 	// RawOutput is transient (never persisted to DB): full tool output before
 	// OutputSink compaction, returned to synchronous/polling tool-run callers.
 	RawOutput  json.RawMessage `json:"-"`

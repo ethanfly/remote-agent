@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +45,7 @@ type ScreenPreview struct {
 	OriginX      int    `json:"origin_x"`
 	OriginY      int    `json:"origin_y"`
 	Unchanged    bool   `json:"unchanged,omitempty"`
+	FrameID      string `json:"frame_id,omitempty"`
 }
 
 const (
@@ -168,6 +170,7 @@ func (s *Server) saveScreenPreview(device *store.Device, by string, raw []byte, 
 		OriginX:      res.OriginX,
 		OriginY:      res.OriginY,
 		Bytes:        len(raw),
+		FrameID:      fmt.Sprintf("%x", sha256.Sum256(raw)),
 		CapturedAt:   now,
 		CapturedBy:   by,
 	}
@@ -217,6 +220,21 @@ func (s *Server) canPreviewDevice(w http.ResponseWriter, r *http.Request) (*stor
 		writeError(w, http.StatusForbidden, "需要 operator 及以上权限才能查看设备屏幕")
 		return nil, false
 	}
+	user := currentUser(r)
+	if d.Policy.BlockScreenCapture {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "截屏已被设备策略禁用（block_screen_capture 已开启），请在「策略与共享」中关闭「禁止截屏」后再试",
+			"code":  "screen_blocked",
+		})
+		return nil, false
+	}
+	if d.Policy.ScreenCaptureOwnerOnly && user.ID != d.OwnerID && user.Role != "admin" {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "设备策略限制「仅设备所有者可截屏」（screen_capture_owner_only）",
+			"code":  "owner_only",
+		})
+		return nil, false
+	}
 	return d, true
 }
 
@@ -226,20 +244,6 @@ func (s *Server) handleScreenCapture(w http.ResponseWriter, r *http.Request) {
 	user := currentUser(r)
 	d, ok := s.canPreviewDevice(w, r)
 	if !ok {
-		return
-	}
-	if d.Policy.BlockScreenCapture {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error": "截屏已被设备策略禁用（block_screen_capture 已开启），请在「策略与共享」中关闭「禁止截屏」后再试",
-			"code":  "screen_blocked",
-		})
-		return
-	}
-	if d.Policy.ScreenCaptureOwnerOnly && user.ID != d.OwnerID && user.Role != "admin" {
-		writeJSON(w, http.StatusForbidden, map[string]string{
-			"error": "设备策略限制「仅设备所有者可截屏」（screen_capture_owner_only）",
-			"code":  "owner_only",
-		})
 		return
 	}
 	if !s.hub.IsOnline(d.ID) {
@@ -311,6 +315,7 @@ func (s *Server) handleScreenCapture(w http.ResponseWriter, r *http.Request) {
 // handleGetScreenPreview returns the most recent stored frame without touching
 // the device (404 when none exists yet).
 func (s *Server) handleGetScreenPreview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	d, ok := s.canPreviewDevice(w, r)
 	if !ok {
 		return
@@ -325,6 +330,8 @@ func (s *Server) handleGetScreenPreview(w http.ResponseWriter, r *http.Request) 
 
 // handleScreenPreviewImage serves the stored JPEG (or its thumbnail).
 func (s *Server) handleScreenPreviewImage(w http.ResponseWriter, r *http.Request) {
+	// Device sharing and preview policy may change between requests.
+	w.Header().Set("Cache-Control", "private, no-store")
 	d, ok := s.canPreviewDevice(w, r)
 	if !ok {
 		return
@@ -341,9 +348,17 @@ func (s *Server) handleScreenPreviewImage(w http.ResponseWriter, r *http.Request
 		}
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "private, max-age=600")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox default-src 'none'; img-src 'self'; style-src 'unsafe-inline'")
+	if name == "latest.jpg" && r.URL.Query().Get("delta") == "1" {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		s.frames.serve(w, d.ID, r.Header.Get("X-Frame-Base"), raw)
+		return
+	}
 	http.ServeFile(w, r, filepath.Join(dir, name))
 }
 

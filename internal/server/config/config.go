@@ -21,6 +21,10 @@ type Config struct {
 	BehindHTTPSProxy   bool
 	CORSOrigins        []string
 	SessionTTL         time.Duration
+	LLMConnectTimeout  time.Duration
+	LLMFirstTimeout    time.Duration
+	LLMIdleTimeout     time.Duration
+	LLMTotalTimeout    time.Duration
 	OpenAIBaseURL      string
 	OpenAIAPIKey       string
 	OpenAIModel        string
@@ -105,6 +109,10 @@ func LoadFromEnv() (*Config, error) {
 		BehindHTTPSProxy:   envBool("BEHIND_HTTPS_PROXY", false),
 		CORSOrigins:        cors,
 		SessionTTL:         sessionTTL,
+		LLMConnectTimeout:  time.Duration(envInt("LLM_CONNECT_TIMEOUT_SECONDS", 10)) * time.Second,
+		LLMFirstTimeout:    time.Duration(envInt("LLM_FIRST_TIMEOUT_SECONDS", 180)) * time.Second,
+		LLMIdleTimeout:     time.Duration(envInt("LLM_IDLE_TIMEOUT_SECONDS", 90)) * time.Second,
+		LLMTotalTimeout:    time.Duration(envInt("LLM_TOTAL_TIMEOUT_SECONDS", 600)) * time.Second,
 		OpenAIBaseURL:      strings.TrimRight(envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
 		OpenAIAPIKey:       strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
 		OpenAIModel:        envOr("OPENAI_MODEL", "gpt-4o-mini"),

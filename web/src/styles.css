@@ -2313,7 +2313,10 @@ tbody tr:last-child td { border-bottom: none; }
 
 /* Mobile refinements */
 @media (max-width: 640px) {
-  .console-subbar { padding: 0 12px; height: 42px; }
+  .console-subbar { padding: 0 8px; min-height: 42px; height: auto; gap: 4px; flex-wrap: wrap; }
+  .console-subbar .row { flex: 1 1 90px; gap: 4px; }
+  .console-subbar .session-pill-select { min-width: 0; }
+  .console-subbar .seg button { padding-inline: 5px; white-space: nowrap; }
   .console-scroll { padding: 18px 12px 24px; }
   .composer-dock { padding: 6px 10px calc(var(--nav-h) + env(safe-area-inset-bottom) + 8px); }
   .composer-box { border-radius: var(--r-md); padding: 10px 10px 9px; }
@@ -2447,9 +2450,17 @@ tr.row-selected td { background: var(--surface-subtle); }
 
 /* Screen preview + remote input v1.4.0 */
 .modal.preview-modal-v14 {
+  overflow-y: auto;
   max-width: min(1180px, 96vw);
   width: min(1180px, 96vw);
   padding: 0;
+}
+.preview-modal-v14 > * { flex-shrink: 0; }
+.preview-modal-v14 .preview-stage-v14 { flex-shrink: 1; }
+.preview-modal-v14 .preview-img-wrap canvas { display: block; user-select: none; }
+@media (max-width: 720px) {
+  .preview-modal-v14 .preview-head > .row, .preview-modal-v14 .ic-tools-row > .row { max-width: 100%; flex-wrap: wrap; }
+  .preview-modal-v14 .preview-stage-v14 { min-height: 200px; flex-shrink: 0; }
 }
 .ic-bar {
   padding: 8px 16px; border-bottom: 1px solid var(--border);
@@ -2500,3 +2511,9 @@ tr.row-selected td { background: var(--surface-subtle); }
   .preview-modal-v14 .preview-stage img { max-height: calc(88dvh - 290px); min-height: 180px; }
   .fm-name { max-width: 160px; }
 }
+
+.projects { width: min(92vw, 460px); max-height: 85dvh; margin: auto; padding: 18px; border: 0; border-radius: 14px; background: var(--panel, white); color: inherit; overflow-wrap: anywhere; }
+.projects::backdrop { background: #11182780; }
+.projects :is(button,summary) { padding: 9px; cursor: pointer; margin: 3px; }
+.projects :is(label,textarea,select) { display: block; width: 100%; margin: 6px 0; }
+.projects :is(textarea,select) { padding: 8px; font-size: 16px; }

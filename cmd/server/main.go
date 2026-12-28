@@ -23,7 +23,7 @@ import (
 	"github.com/ethanfly/remote-agent/web"
 )
 
-var Version = "1.0.0"
+var Version = "1.8.0"
 
 func main() {
 	envFile := flag.String("env", "", "Path to .env config file (optional; handy for Baota Panel Go Project / Supervisor)")
@@ -79,6 +79,7 @@ func main() {
 
 	// Background alert evaluation (delayed offline thresholds, recovery, cooldowns).
 	go apiSrv.Alerts().Run(ctx)
+	go apiSrv.RunSchedules(ctx)
 	// Daily SQLite online backup (VACUUM INTO + signing key archival) & audit retention cleanup.
 	go maintenance.RunDailyLoop(ctx, st, cfg, apiSrv.UploadRootDir(), logger.Info)
 
@@ -125,5 +126,6 @@ func main() {
 	logger.Info("shutting down gracefully...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	apiSrv.StopWeixin()
 	_ = httpSrv.Shutdown(shutdownCtx)
 }

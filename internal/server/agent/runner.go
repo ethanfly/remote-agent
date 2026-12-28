@@ -12,7 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+
 	"net/http"
 	"os"
 	"regexp"
@@ -47,11 +47,15 @@ type ResolvedLLM struct {
 }
 
 type Coordinator struct {
-	cfg    *config.Config
-	store  *store.Store
-	hub    *hub.Hub
-	broker *sse.Broker
-	httpC  *http.Client
+	ApprovalNotice func(owner, id string)
+	skills         map[string]skillEntry
+	recallHealth   map[string]circuit
+	health         map[string]circuit
+	cfg            *config.Config
+	store          *store.Store
+	hub            *hub.Hub
+	broker         *sse.Broker
+	httpC          *http.Client
 
 	// OutputSink lets the API layer take ownership of bulky binary tool outputs
 	// (e.g. screen.capture JPEG payloads) and replace what gets persisted in the
@@ -61,6 +65,7 @@ type Coordinator struct {
 
 	mu       sync.Mutex
 	waiters  map[string]chan approvalResult
+	turns    map[string]context.CancelFunc
 	cancels  map[string]context.CancelFunc
 	mcpCache map[string]mcpCacheEntry
 }
@@ -82,7 +87,8 @@ func NewCoordinator(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse
 		store:    st,
 		hub:      h,
 		broker:   broker,
-		httpC:    &http.Client{Timeout: 180 * time.Second},
+		httpC:    modelClient(),
+		turns:    make(map[string]context.CancelFunc),
 		waiters:  make(map[string]chan approvalResult),
 		cancels:  make(map[string]context.CancelFunc),
 		mcpCache: make(map[string]mcpCacheEntry),
@@ -94,7 +100,11 @@ func (c *Coordinator) InvalidateMCPCache(serverID string) {
 	if serverID == "" {
 		c.mcpCache = make(map[string]mcpCacheEntry)
 	} else {
-		delete(c.mcpCache, serverID)
+		for key := range c.mcpCache {
+			if strings.HasPrefix(key, serverID+"/") {
+				delete(c.mcpCache, key)
+			}
+		}
 	}
 	c.mu.Unlock()
 }
@@ -210,18 +220,80 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 	if !proto.IsValidTool(tool) {
 		return nil, fmt.Errorf("unsupported tool: %s", tool)
 	}
+	return c.executeValidated(parentCtx, user, device, sessionID, tool, args, callID)
+}
+
+type taskScope struct{}
+
+func WithTask(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, taskScope{}, id)
+}
+
+type nativeStream struct{}
+
+func (c *Coordinator) InstallAgent(ctx context.Context, u *store.User, d *store.Device, args json.RawMessage, apply bool, emit func(string)) (*store.ToolCallRecord, error) {
+	tool := proto.AgentPreview
+	if apply {
+		tool = proto.AgentInstall
+	}
+	return c.executeValidated(context.WithValue(ctx, nativeStream{}, emit), u, d, "", tool, args, "")
+}
+func agentTool(tool string) bool {
+	return tool == proto.AgentPreview || tool == proto.AgentInstall || tool == proto.AgentProbe || tool == proto.AgentHistory || tool == proto.AgentChat
+}
+func (c *Coordinator) AgentChat(ctx context.Context, u *store.User, d *store.Device, args json.RawMessage, id string, emit func(string)) (*store.ToolCallRecord, error) {
+	return c.executeValidated(context.WithValue(ctx, nativeStream{}, emit), u, d, "", proto.AgentChat, args, id)
+}
+func (c *Coordinator) AgentHistory(ctx context.Context, user *store.User, device *store.Device, args json.RawMessage) (*store.ToolCallRecord, error) {
+	return c.executeValidated(ctx, user, device, "", proto.AgentHistory, args, "")
+}
+
+func (c *Coordinator) ProbeAgents(ctx context.Context, user *store.User, device *store.Device) (*store.ToolCallRecord, error) {
+	return c.executeValidated(ctx, user, device, "", proto.AgentProbe, json.RawMessage("{}"), "")
+}
+
+func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.User, device *store.Device, sessionID, tool string, args json.RawMessage, callID string) (*store.ToolCallRecord, error) {
 	// Refresh device policy from store so live changes (e.g. full_control) apply mid-turn.
 	if latest, err := c.store.GetDeviceByID(parentCtx, device.ID); err == nil && latest != nil {
 		device = latest
+	} else if agentTool(tool) {
+		return nil, errors.New("cannot verify device")
+	} else if parentCtx.Value(wechatApproval{}) != nil {
+		return nil, errors.New("无法核验微信设备权限")
 	}
 	if user == nil {
 		return nil, errors.New("user is required")
+	}
+	if parentCtx.Value(wechatApproval{}) != nil && (device.OwnerID != user.ID || device.RevokedAt != 0 || device.Status == "revoked" || device.Paused || device.Policy.FullControl) {
+		return nil, errors.New("微信设备授权已失效")
 	}
 	if len(args) == 0 {
 		args = json.RawMessage("{}")
 	}
 	if callID == "" {
 		callID = auth.NewID("call")
+	}
+	var scope *proto.ProjectScope
+	workbench := tool == proto.ToolProjectRead || tool == proto.ToolProjectChange
+	if sessionID != "" {
+		cs, err := c.store.GetChatSession(parentCtx, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if cs.Project != nil && (cs.UserID != user.ID || cs.DeviceID != device.ID) {
+			return nil, errors.New("项目会话不匹配")
+		}
+		if p := cs.Project; p != nil {
+			task, _ := parentCtx.Value(taskScope{}).(string)
+			scope = &proto.ProjectScope{User: user.ID, Device: device.ID, Project: p.ID, Root: p.Root, Session: sessionID, Task: task}
+		}
+		args, err = cs.Project.ToolArgs(device, tool, args)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if workbench && scope == nil {
+		return nil, errors.New("project required")
 	}
 	argsHash, err := proto.ComputeArgsHash(callID, device.ID, tool, args)
 	if err != nil {
@@ -234,6 +306,10 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 	// Hard policy gates (cannot be bypassed by FullControl or approval tokens).
 	policyDeny := ""
 	switch tool {
+	case proto.AgentProbe, proto.AgentHistory, proto.AgentChat, proto.AgentPreview, proto.AgentInstall:
+		if device.OwnerID != user.ID || device.Policy.AgentCenterOwner != user.ID || device.RevokedAt != 0 || device.Paused {
+			policyDeny = "agent center disabled"
+		}
 	case proto.ToolScreenCapture:
 		if device.Policy.BlockScreenCapture {
 			policyDeny = "screen capture is blocked by device policy (block_screen_capture)"
@@ -253,6 +329,9 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 		}
 	}
 
+	if parentCtx.Value(wechatApproval{}) != nil {
+		needsApproval = true
+	}
 	// Hard execution deadline so a wedged connection or agent can never hang a
 	// caller forever on context.Background(). Approval wait has its own TTL below.
 	maxSec := device.Policy.Normalize().MaxCommandTimeoutSec
@@ -286,6 +365,14 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 		initialStatus = proto.CallStatusPendingApproval
 	}
 	auditArgs := compactAuditArgs(tool, args)
+	if workbench {
+		var meta struct{ Path, Action, ID string }
+		_ = json.Unmarshal(args, &meta)
+		auditArgs, _ = json.Marshal(meta)
+	}
+	if tool == proto.AgentChat {
+		auditArgs = json.RawMessage("{}")
+	}
 	rec := &store.ToolCallRecord{
 		ID:         callID,
 		SessionID:  sessionID,
@@ -354,6 +441,9 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 		}()
 
 		c.broker.PublishSession(sessionID, "approval_created", ap)
+		if c.ApprovalNotice != nil {
+			c.ApprovalNotice(user.ID, approvalID)
+		}
 		c.broker.BroadcastUsers("approval_created", ap)
 		_ = c.hub.NotifyApproval(context.Background(), device.ID, proto.ApprovalNotifyPayload{
 			ApprovalID:   ap.ID,
@@ -394,6 +484,7 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 			c.broker.PublishSession(sessionID, "tool_done", rec)
 			return rec, nil
 		case <-callCtx.Done():
+			_, _ = c.ResolveApproval(context.Background(), ap.ID, proto.ApprovalDenied, "system", "cancelled")
 			now := time.Now().UnixMilli()
 			_ = c.store.UpdateToolCallStatus(context.Background(), callID, proto.CallStatusCancelled, "", "cancelled while awaiting approval", nil, 0, now)
 			rec.Status = proto.CallStatusCancelled
@@ -413,6 +504,15 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 	var chunkMu sync.Mutex
 	var liveOut strings.Builder
 	onChunk := func(ch proto.ToolChunkPayload) {
+		if tool == proto.AgentChat || tool == proto.AgentInstall || tool == proto.AgentPreview {
+			if emit, ok := parentCtx.Value(nativeStream{}).(func(string)); ok {
+				emit(ch.Data)
+			}
+			return
+		}
+		if agentTool(tool) {
+			return
+		}
 		chunkMu.Lock()
 		if liveOut.Len() < 512*1024 {
 			liveOut.WriteString(ch.Data)
@@ -428,7 +528,12 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 	if tool == proto.ToolInputControl && timeoutMS > 25000 {
 		timeoutMS = 25000
 	}
+	var requesterID string
+	if agentTool(tool) {
+		requesterID = user.ID
+	}
 	outcome, err := c.hub.CallTool(callCtx, device.ID, proto.ToolCallPayload{
+		Workspace: scope, RequesterID: requesterID,
 		CallID:        callID,
 		Tool:          tool,
 		Args:          args,
@@ -469,6 +574,9 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 		rec.OutputText = liveOut.String()
 		rec.ExitCode = outcome.Error.ExitCode
 		rec.ErrorText = outcome.Error.Message
+		if agentTool(tool) {
+			rec.ErrorText = "agent probe failed"
+		}
 		rec.FinishedAt = finishedAt
 		_ = c.store.UpdateToolCallStatus(context.Background(), callID, status, rec.OutputText, rec.ErrorText, rec.ExitCode, startedAt, finishedAt)
 		c.broker.PublishSession(sessionID, "tool_done", rec)
@@ -477,7 +585,20 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 
 	rec.RawOutput = outcome.Result.Output
 	outputStr := string(outcome.Result.Output)
-	if c.OutputSink != nil {
+	if workbench {
+		outputStr = "project files checked"
+	} else if agentTool(tool) {
+		outputStr = "agent inventory checked"
+		if tool == proto.AgentInstall || tool == proto.AgentPreview {
+			outputStr = "agent package checked"
+		}
+		if tool == proto.AgentChat {
+			outputStr = "native chat completed"
+		}
+		if tool == proto.AgentHistory {
+			outputStr = "agent history checked"
+		}
+	} else if c.OutputSink != nil {
 		if summary, sinkErr := c.OutputSink(user, device, sessionID, tool, outcome.Result.Output); sinkErr == nil && summary != "" {
 			outputStr = summary
 		} else if sinkErr != nil {
@@ -485,6 +606,19 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 		}
 	}
 	rec.Status = proto.CallStatusSucceeded
+	if tool == proto.AgentInstall || tool == proto.AgentPreview {
+		var result struct{ Status string }
+		_ = json.Unmarshal(rec.RawOutput, &result)
+		switch result.Status {
+		case "ready", "installed", "unconfigured", "integrity", "busy", "denied", "changed", "storage", "occupied", "dependency", "home":
+			outputStr = "agent package: " + result.Status
+		default:
+			outputStr = "invalid package response"
+		}
+		if tool == proto.AgentInstall && result.Status != "installed" {
+			rec.Status = proto.CallStatusFailed
+		}
+	}
 	rec.OutputText = outputStr
 	rec.ExitCode = outcome.Result.ExitCode
 	rec.FinishedAt = finishedAt
@@ -505,6 +639,17 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 // compactAuditArgs strips bulky base64 file bodies from audit DB rows, approval
 // records, and SSE events while preserving hashes computed over the real args.
 func compactAuditArgs(tool string, args json.RawMessage) json.RawMessage {
+	if tool == proto.ToolInputControl {
+		var a proto.InputControlArgs
+		if json.Unmarshal(args, &a) != nil {
+			return json.RawMessage("{}")
+		}
+		if a.Text != "" {
+			a.Text = "[redacted]"
+		}
+		b, _ := json.Marshal(a)
+		return b
+	}
 	if tool != proto.ToolFSWriteBase64 {
 		return args
 	}
@@ -512,7 +657,7 @@ func compactAuditArgs(tool string, args json.RawMessage) json.RawMessage {
 	if err := json.Unmarshal(args, &m); err != nil {
 		return args
 	}
-	if b64, ok := m["content_base64"].(string); ok && len(b64) > 64 {
+	if b64, ok := m["content_base64"].(string); ok && len(b64) > 0 {
 		m["content_base64"] = fmt.Sprintf("<omitted base64 payload: %d chars>", len(b64))
 	}
 	b, err := json.Marshal(m)
@@ -586,14 +731,17 @@ type toolCall struct {
 }
 
 type chatCompletionReq struct {
-	Model       string           `json:"model"`
-	Messages    []chatMsg        `json:"messages"`
-	Tools       []map[string]any `json:"tools,omitempty"`
-	Temperature *float64         `json:"temperature,omitempty"`
-	MaxTokens   int              `json:"max_tokens,omitempty"`
+	StreamOptions map[string]bool  `json:"stream_options,omitempty"`
+	Stream        bool             `json:"stream,omitempty"`
+	Model         string           `json:"model"`
+	Messages      []chatMsg        `json:"messages"`
+	Tools         []map[string]any `json:"tools,omitempty"`
+	Temperature   *float64         `json:"temperature,omitempty"`
+	MaxTokens     int              `json:"max_tokens,omitempty"`
 }
 
 type chatCompletionResp struct {
+	Usage   *modelUsage
 	Choices []struct {
 		Message      chatMsg `json:"message"`
 		FinishReason string  `json:"finish_reason"`
@@ -746,8 +894,11 @@ func (c *Coordinator) buildMCPConfig(srv *store.MCPServer) mcp.ServerConfig {
 	return cfg
 }
 
-func (c *Coordinator) discoverMCPTools(ctx context.Context) ([]map[string]any, map[string]mcpToolTarget) {
+func (c *Coordinator) discoverMCPTools(ctx context.Context, scope string, status *string) ([]map[string]any, map[string]mcpToolTarget) {
 	servers, err := c.store.ListEnabledMCPServers(ctx)
+	if err != nil {
+		*status = "MCP 读取失败"
+	}
 	if err != nil || len(servers) == 0 {
 		return nil, nil
 	}
@@ -761,14 +912,16 @@ func (c *Coordinator) discoverMCPTools(ctx context.Context) ([]map[string]any, m
 	for i := range servers {
 		srv := &servers[i]
 		cfg := c.buildMCPConfig(srv)
+		key := srv.ID + "/" + scope + "/" + fingerprint(cfg)
 
 		c.mu.Lock()
-		entry, ok := c.mcpCache[srv.ID]
+		entry, ok := c.mcpCache[key]
 		c.mu.Unlock()
 
 		var tools []mcp.ToolInfo
 		if ok && time.Since(entry.fetchedAt) < mcpCacheTTL {
 			tools = entry.tools
+			*status += " · " + srv.Name + " 缓存"
 		} else {
 			tCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 			discovered, dErr := mcp.ListTools(tCtx, cfg)
@@ -777,15 +930,16 @@ func (c *Coordinator) discoverMCPTools(ctx context.Context) ([]map[string]any, m
 			if dErr != nil {
 				slog.Warn("mcp discover failed", "server", srv.Name, "err", dErr)
 				_ = c.store.UpdateMCPServerStatus(context.Background(), srv.ID, srv.ToolCount, "error", truncateStr(dErr.Error(), 300), now)
-				if ok {
-					tools = entry.tools
-				} else {
-					continue
-				}
+				*status += " · " + srv.Name + " 不可用"
+				continue
 			} else {
+				*status += " · " + srv.Name + " 已刷新"
 				tools = discovered
 				c.mu.Lock()
-				c.mcpCache[srv.ID] = mcpCacheEntry{tools: discovered, fetchedAt: time.Now()}
+				if len(c.mcpCache) >= 512 {
+					clear(c.mcpCache)
+				}
+				c.mcpCache[key] = mcpCacheEntry{tools: discovered, fetchedAt: time.Now()}
 				c.mu.Unlock()
 				_ = c.store.UpdateMCPServerStatus(context.Background(), srv.ID, len(discovered), "ok", "", now)
 			}
@@ -861,7 +1015,11 @@ func (c *Coordinator) executeMCPTool(ctx context.Context, user *store.User, devi
 	out, isErr, err := mcp.CallTool(tCtx, target.cfg, target.toolName, args)
 	finishedAt := time.Now().UnixMilli()
 	rec.FinishedAt = finishedAt
-	if err != nil {
+	if ctx.Err() != nil {
+		rec.Status = proto.CallStatusCancelled
+		rec.ErrorText = errStopped.Error()
+		rec.OutputText = out
+	} else if err != nil {
 		rec.Status = proto.CallStatusFailed
 		rec.ErrorText = err.Error()
 		rec.OutputText = out
@@ -878,11 +1036,24 @@ func (c *Coordinator) executeMCPTool(ctx context.Context, user *store.User, devi
 	return rec, err
 }
 
-func (c *Coordinator) buildSkillsPrompt(ctx context.Context) string {
+func (c *Coordinator) buildSkillsPrompt(ctx context.Context, scope string, status *string) string {
 	skills, err := c.store.ListEnabledAgentSkills(ctx)
-	if err != nil || len(skills) == 0 {
+	if err != nil {
+		*status = "Skills 读取失败"
 		return ""
 	}
+	key := fingerprint(skills)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(skills) == 0 {
+		delete(c.skills, scope)
+		return ""
+	}
+	if cached := c.skills[scope]; cached.key == key {
+		*status = "Skills 缓存"
+		return cached.body
+	}
+	*status = "Skills 已刷新"
 	var b strings.Builder
 	b.WriteString("## Enabled Server Agent Skills\n")
 	b.WriteString("Follow these skills when relevant to the user's task:\n\n")
@@ -915,7 +1086,12 @@ func (c *Coordinator) buildSkillsPrompt(ctx context.Context) string {
 			b.WriteString("\n")
 		}
 	}
-	return strings.TrimSpace(b.String())
+	body := strings.TrimSpace(b.String())
+	if c.skills == nil || len(c.skills) >= 256 {
+		c.skills = map[string]skillEntry{}
+	}
+	c.skills[scope] = skillEntry{key, body}
+	return body
 }
 
 func (c *Coordinator) buildMemoryClient(mc *store.MemoryConfig) *memory.Client {
@@ -933,8 +1109,19 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 	c.RunAgentTurnWithAttachments(ctx, user, device, session, userPrompt, modelID, nil)
 }
 
+type wechatApproval struct{}
+
+func WechatContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, wechatApproval{}, true)
+}
+
 // RunAgentTurnWithAttachments runs one agent turn including uploaded images and files.
-func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment) {
+func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment, routes ...Route) (success bool) {
+	started := time.Now()
+	route := Route{}
+	if len(routes) > 0 {
+		route = routes[0]
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("agent turn panic", "session_id", session.ID, "panic", r)
@@ -959,41 +1146,58 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		Attachments: attachments,
 		CreatedAt:   time.Now().UnixMilli(),
 	}
-	_ = c.store.AppendMessage(ctx, uMsg)
-	c.broker.PublishSession(session.ID, "message", uMsg)
+	if !route.Resume {
+		_ = c.store.AppendMessage(context.WithoutCancel(ctx), uMsg)
+		c.broker.PublishSession(session.ID, "message", uMsg)
 
-	// Auto-title placeholder sessions from the first real instruction.
-	if strings.HasPrefix(session.Title, "会话 ·") || session.Title == "新对话" || strings.TrimSpace(session.Title) == "" {
-		candidate := strings.TrimSpace(strings.Join(strings.Fields(userPrompt), " "))
-		if candidate != "" {
-			runes := []rune(candidate)
-			if len(runes) > 26 {
-				candidate = string(runes[:26]) + "…"
-			}
-			if err := c.store.UpdateChatSessionTitle(ctx, session.ID, candidate); err == nil {
-				session.Title = candidate
-				c.broker.PublishSession(session.ID, "session_updated", session)
+		// Auto-title placeholder sessions from the first real instruction.
+		if strings.HasPrefix(session.Title, "会话 ·") || session.Title == "新对话" || strings.TrimSpace(session.Title) == "" {
+			candidate := strings.TrimSpace(strings.Join(strings.Fields(userPrompt), " "))
+			if candidate != "" {
+				runes := []rune(candidate)
+				if len(runes) > 26 {
+					candidate = string(runes[:26]) + "…"
+				}
+				if err := c.store.UpdateChatSessionTitle(ctx, session.ID, candidate); err == nil {
+					session.Title = candidate
+					c.broker.PublishSession(session.ID, "session_updated", session)
+				}
 			}
 		}
+
+		// Default prompt when the user only sends attachments without text.
+		if strings.TrimSpace(userPrompt) == "" {
+			hasImg := false
+			for _, a := range attachments {
+				if a.Kind == "image" {
+					hasImg = true
+					break
+				}
+			}
+			if hasImg {
+				userPrompt = "请查看我上传的图片，并结合图片内容帮助我分析或处理任务。"
+			} else {
+				userPrompt = "请查看并分析我上传的文件。"
+			}
+		}
+
 	}
-
-	// Default prompt when the user only sends attachments without text.
-	if strings.TrimSpace(userPrompt) == "" {
-		hasImg := false
-		for _, a := range attachments {
-			if a.Kind == "image" {
-				hasImg = true
-				break
-			}
-		}
-		if hasImg {
-			userPrompt = "请查看我上传的图片，并结合图片内容帮助我分析或处理任务。"
-		} else {
-			userPrompt = "请查看并分析我上传的文件。"
-		}
+	command := !route.Resume && len(attachments) == 0 && isCommand(userPrompt)
+	llm := route.Primary
+	var err error
+	if llm == nil {
+		llm, err = c.ResolveModel(ctx, modelID)
+		route.Primary = llm
 	}
-
-	llm, err := c.ResolveModel(ctx, modelID)
+	if ctx.Err() != nil {
+		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+		return
+	}
+	if command && llm == nil {
+		llm = &ResolvedLLM{}
+		route.Primary = llm
+		err = nil
+	}
 	if err != nil || llm == nil {
 		text := "尚未配置大模型。请前往「模型」页面添加你的 vLLM 或 OpenAI 兼容模型地址（支持无 Key 的本地 vLLM），也可以在输入框上方切换到「直连工具」直接执行命令。"
 		if err != nil {
@@ -1019,7 +1223,54 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		"provider":   llm.Provider,
 	})
 
-	history, _ := c.store.ListMessages(ctx, session.ID)
+	history, historyErr := c.store.ListMessages(ctx, session.ID)
+	if historyErr != nil {
+		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false})
+		return
+	}
+	lastCreated := int64(0)
+	if len(history) > 0 {
+		lastCreated = history[len(history)-1].CreatedAt
+	}
+	history = activeHistory(history)
+	scope := fingerprint([]string{user.ID, device.ID})
+	memCfg, memErr := c.store.GetMemoryConfig(ctx)
+	memClient := c.buildMemoryClient(memCfg)
+	if session.Project != nil {
+		memClient = nil
+		scope = fingerprint([]string{user.ID, device.ID, session.Project.ID})
+	}
+	memStatus := "记忆未启用"
+	if memErr != nil {
+		memStatus = "记忆配置不可用"
+	}
+	memoryText := ""
+	var recall sync.WaitGroup
+	if !command && !route.Resume && memClient != nil && memCfg.AutoRecall {
+		key := scope + fingerprint(*memCfg)
+		if !c.recallAllowed(key, time.Now()) {
+			memStatus = "记忆熔断中"
+		} else {
+			recall.Go(func() {
+				rCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				defer cancel()
+				entries, e := memClient.RecallContext(rCtx, userPrompt, memCfg.RecallLimit, memCfg.RecallMaxTokens)
+				if ctx.Err() != nil {
+					return
+				}
+				c.recordRecall(key, e != nil, time.Now())
+				if e != nil {
+					memStatus = "记忆不可用，已降级"
+					return
+				}
+				memStatus = fmt.Sprintf("记忆召回 %d 条", len(entries))
+				if len(entries) > 0 {
+					memoryText = "\n\n" + memory.FormatContextMarkdown(entries)
+					c.broker.PublishSession(session.ID, "memory_recalled", map[string]any{"count": len(entries), "entries": entries})
+				}
+			})
+		}
+	}
 	rootsDesc := strings.Join(device.AllowedRoots, ", ")
 	if rootsDesc == "*" {
 		rootsDesc = "all drives/folders (*)"
@@ -1035,26 +1286,13 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	if strings.TrimSpace(llm.SystemPrompt) != "" {
 		sysPrompt += "\n\n" + strings.TrimSpace(llm.SystemPrompt)
 	}
-	if skillsBlock := c.buildSkillsPrompt(ctx); skillsBlock != "" {
+	skillStatus, mcpStatus := "Skills 未启用", "MCP"
+	if p := session.Project; p != nil {
+		config, _ := json.Marshal(p)
+		sysPrompt += "\n当前项目配置（Branch 是预期分支，执行前核实；Env 只引用变量名，禁止输出变量值）：" + string(config)
+		skillStatus = "项目 Skills"
+	} else if skillsBlock := c.buildSkillsPrompt(ctx, scope, &skillStatus); skillsBlock != "" {
 		sysPrompt += "\n\n" + skillsBlock
-	}
-
-	// OpenViking memory recall
-	memCfg, _ := c.store.GetMemoryConfig(ctx)
-	memClient := c.buildMemoryClient(memCfg)
-	if memClient != nil && memCfg.AutoRecall {
-		rCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		entries, rErr := memClient.RecallContext(rCtx, userPrompt, memCfg.RecallLimit, memCfg.RecallMaxTokens)
-		cancel()
-		if rErr != nil {
-			slog.Warn("openviking recall failed", "err", rErr)
-		} else if len(entries) > 0 {
-			sysPrompt += "\n\n" + memory.FormatContextMarkdown(entries)
-			c.broker.PublishSession(session.ID, "memory_recalled", map[string]any{
-				"count":   len(entries),
-				"entries": entries,
-			})
-		}
 	}
 
 	// Build current turn's attachment parts first (priority for vision budget & device sync),
@@ -1063,7 +1301,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	attachBlockByMsg := make(map[string][]map[string]any)
 	for i := len(history) - 1; i >= 0; i-- {
 		m := history[i]
-		if m.Role != "user" || len(m.Attachments) == 0 {
+		if command || m.Role != "user" || len(m.Attachments) == 0 {
 			continue
 		}
 		isCurrent := m.ID == uMsg.ID
@@ -1098,38 +1336,85 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		maxSteps = 16
 	}
 	tools := openAIToolsSchema()
-	mcpSchemas, mcpDispatch := c.discoverMCPTools(ctx)
-	if len(mcpSchemas) > 0 {
-		tools = append(tools, mcpSchemas...)
-	}
+	var mcpDispatch map[string]mcpToolTarget
+	if route.Resume {
+		tools = nil
+		msgs = append(msgs, chatMsg{Role: "user", Content: "根据已有结果和部分回答继续作答。仅输出文字，不执行任何操作。"})
+	} else if !command && ctx.Value(wechatApproval{}) == nil {
+		var mcpSchemas []map[string]any
+		mcpSchemas, mcpDispatch = c.discoverMCPTools(ctx, scope, &mcpStatus)
+		if len(mcpSchemas) > 0 {
+			tools = append(tools, mcpSchemas...)
+		}
 
+	}
+	recall.Wait()
+	msgs[0].Content = sysPrompt + memoryText
+	limit := inputBudget(route)
+	if command {
+		marker := contextMarker{Command: userPrompt}
+		total := 0
+		for _, m := range msgs[1:] {
+			total += cost(m)
+		}
+		reply := fmt.Sprintf("历史文本及工具约 %d Token，模型输入预算 %d Token（含系统提示、附件和工具定义）。", total, limit)
+		switch userPrompt {
+		case "/compact":
+			marker.Summary = summary(msgs[1:])
+			reply = "历史已压缩为摘要，原件保留。\n\n" + marker.Summary
+		case "/clear":
+			reply = "会话上下文已清空，原件保留。"
+		}
+		trace, _ := json.Marshal(marker)
+		m := &store.Message{ID: auth.NewID("msg"), SessionID: session.ID, Role: "assistant", Content: reply, Trace: trace, CreatedAt: max(time.Now().UnixMilli(), lastCreated+1)}
+		e := c.store.AppendMessage(ctx, m)
+		if e == nil {
+			c.broker.PublishSession(session.ID, "message", m)
+		}
+		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": e == nil})
+		success = e == nil
+		return
+	}
+	if mcpStatus == "MCP" {
+		mcpStatus = "MCP 未加载"
+	}
 	visionFallbackNote := false
 	for step := 0; step < maxSteps; step++ {
-		respMsg, err := c.callLLM(ctx, llm, msgs, tools)
-		if err != nil && step == 0 && hasImageParts(msgs) {
-			// Retry once without inline image parts in case the selected model does not support vision.
-			stripped := stripImagePartsForRetry(msgs)
-			if r2, err2 := c.callLLM(ctx, llm, stripped, tools); err2 == nil {
-				msgs = stripped
-				respMsg = r2
-				err = nil
-				visionFallbackNote = true
+		messageID := auth.NewID("msg")
+		created := max(time.Now().UnixMilli(), lastCreated+1)
+		lastCreated = created
+		emit := func(delta string) {
+			c.broker.PublishSession(session.ID, "assistant_delta", &store.Message{ID: messageID, SessionID: session.ID, Role: "assistant", Content: delta, CreatedAt: created})
+		}
+		trace := &ModelTrace{Owner: user.ID, PrepareMS: time.Since(started).Milliseconds()}
+		packed, used, err := pack(msgs, tools, limit)
+		trace.Context = fmt.Sprintf("输入约 %d / %d Token · %s · %s · %s", used, limit, memStatus, skillStatus, mcpStatus)
+		respMsg := &chatMsg{}
+		if err == nil {
+			respMsg, err = c.complete(ctx, &route, packed, tools, emit, trace, started)
+		}
+		if errors.Is(err, errVision) && step == 0 && hasImageParts(msgs) && respMsg.Content == "" && ctx.Err() == nil {
+			msgs = stripImagePartsForRetry(msgs)
+			packed = stripImagePartsForRetry(packed)
+			respMsg, err = c.complete(ctx, &route, packed, tools, emit, trace, started)
+			visionFallbackNote = true
+		}
+		if len(respMsg.ToolCalls) > 0 && (route.Resume || (step > 0 && len(trace.Attempts) > 1)) {
+			err = errors.New("恢复期间已阻止工具调用，请继续生成文字回答")
+			if len(trace.Attempts) > 0 {
+				trace.Attempts[len(trace.Attempts)-1].State = err.Error()
 			}
 		}
+		trace.Resume = err != nil
+		metadata, _ := json.Marshal(trace)
 		if err != nil {
-			errMsg := &store.Message{
-				ID:        auth.NewID("msg"),
-				SessionID: session.ID,
-				Role:      "assistant",
-				Content:   fmt.Sprintf("调用模型 **%s** (`%s`) 失败：%s\n\n> 如果你发送了图片，可能是当前模型不支持视觉（图片）输入。可以尝试在输入框左下角切换到支持图片的模型（如 gpt-4o、claude 系列、qwen-vl 等）。", llm.Name, llm.Model, err.Error()),
-				CreatedAt: time.Now().UnixMilli(),
-			}
-			_ = c.store.AppendMessage(ctx, errMsg)
+			partial, _ := respMsg.Content.(string)
+			errMsg := &store.Message{Trace: metadata, ID: messageID, SessionID: session.ID, Role: "assistant", Content: partial + "\n\n> " + err.Error(), CreatedAt: created}
+			_ = c.store.AppendMessage(context.WithoutCancel(ctx), errMsg)
 			c.broker.PublishSession(session.ID, "message", errMsg)
 			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
-
 		tcJSON, _ := json.Marshal(respMsg.ToolCalls)
 		if len(respMsg.ToolCalls) == 0 {
 			tcJSON = nil
@@ -1139,19 +1424,24 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			respText += "\n\n> 💡 当前模型不支持直接读取图片内容，已自动转为文字/文件路径模式回答。如需直接看图分析，请切换支持视觉的模型。"
 		}
 		aMsg := &store.Message{
-			ID:        auth.NewID("msg"),
+			Trace:     metadata,
+			ID:        messageID,
 			SessionID: session.ID,
 			Role:      "assistant",
 			Content:   respText,
 			ToolCalls: tcJSON,
-			CreatedAt: time.Now().UnixMilli(),
+			CreatedAt: created,
 		}
-		_ = c.store.AppendMessage(ctx, aMsg)
+		saveErr := c.store.AppendMessage(context.WithoutCancel(ctx), aMsg)
 		c.broker.PublishSession(session.ID, "message", aMsg)
 		msgs = append(msgs, *respMsg)
 
 		if len(respMsg.ToolCalls) == 0 {
-			if memClient != nil && memCfg.AutoSave && strings.TrimSpace(respText) != "" {
+			if ctx.Err() != nil {
+				c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+				return
+			}
+			if !route.Resume && memClient != nil && memCfg.AutoSave && strings.TrimSpace(respText) != "" {
 				go func(sid, uText, aText string) {
 					sCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 					defer cancel()
@@ -1160,18 +1450,24 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 					}
 				}(session.ID, userPrompt, respText)
 			}
-			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": true})
-			return
+			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": saveErr == nil})
+			if route.Answer != nil {
+				*route.Answer = respText
+			}
+			return saveErr == nil
 		}
 
-		for _, tc := range respMsg.ToolCalls {
+		started = time.Now()
+		results := runBatch(respMsg.ToolCalls, func(tc toolCall) string {
 			argsRaw := json.RawMessage(tc.Function.Arguments)
 			if len(argsRaw) == 0 {
 				argsRaw = json.RawMessage("{}")
 			}
 			var rec *store.ToolCallRecord
 			var execErr error
-			if builtin, ok := builtinToolMap[tc.Function.Name]; ok {
+			if ctx.Err() != nil {
+				execErr = errStopped
+			} else if builtin, ok := builtinToolMap[tc.Function.Name]; ok {
 				rec, execErr = c.ExecuteTool(ctx, user, device, session.ID, builtin, argsRaw)
 			} else if target, ok := mcpDispatch[tc.Function.Name]; ok {
 				rec, execErr = c.executeMCPTool(ctx, user, device, session.ID, target, argsRaw)
@@ -1182,78 +1478,32 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			if execErr != nil && rec == nil {
 				resultStr = fmt.Sprintf(`{"error":%q}`, execErr.Error())
 			} else if execErr != nil {
-				resultStr = fmt.Sprintf(`{"status":%q,"error":%q,"output":%q}`, rec.Status, execErr.Error(), truncateStr(rec.OutputText, 12000))
+				resultStr = fmt.Sprintf(`{"status":%q,"error":%q,"output":%q}`, rec.Status, execErr.Error(), rec.OutputText)
 			} else if rec.ErrorText != "" {
-				resultStr = fmt.Sprintf(`{"status":%q,"error":%q,"output":%q}`, rec.Status, rec.ErrorText, truncateStr(rec.OutputText, 12000))
+				resultStr = fmt.Sprintf(`{"status":%q,"error":%q,"output":%q}`, rec.Status, rec.ErrorText, rec.OutputText)
 			} else {
-				resultStr = truncateStr(rec.OutputText, 16000)
+				resultStr = rec.OutputText
 			}
+			return resultStr
+		})
+		for i, tc := range respMsg.ToolCalls {
+			resultStr := results[i]
+			lastCreated = max(time.Now().UnixMilli(), lastCreated+1)
 			tMsg := &store.Message{
 				ID:         auth.NewID("msg"),
 				SessionID:  session.ID,
 				Role:       "tool",
 				Content:    resultStr,
 				ToolCallID: tc.ID,
-				CreatedAt:  time.Now().UnixMilli(),
+				CreatedAt:  lastCreated,
 			}
-			_ = c.store.AppendMessage(ctx, tMsg)
+			_ = c.store.AppendMessage(context.WithoutCancel(ctx), tMsg)
 			c.broker.PublishSession(session.ID, "message", tMsg)
 			msgs = append(msgs, chatMsg{Role: "tool", Content: resultStr, ToolCallID: tc.ID})
 		}
 	}
-	c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": true, "max_steps_reached": true})
-}
-
-func (c *Coordinator) callLLM(ctx context.Context, llm *ResolvedLLM, msgs []chatMsg, tools []map[string]any) (*chatMsg, error) {
-	reqBody := chatCompletionReq{
-		Model:    llm.Model,
-		Messages: msgs,
-		Tools:    tools,
-	}
-	if llm.Temperature > 0 {
-		t := llm.Temperature
-		reqBody.Temperature = &t
-	}
-	if llm.MaxTokens > 0 {
-		reqBody.MaxTokens = llm.MaxTokens
-	}
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, err
-	}
-	endpoint := strings.TrimRight(llm.BaseURL, "/") + "/chat/completions"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if strings.TrimSpace(llm.APIKey) != "" {
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(llm.APIKey))
-	}
-	resp, err := c.httpC.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-	if err != nil {
-		return nil, err
-	}
-	var parsed chatCompletionResp
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, truncateStr(string(raw), 300))
-	}
-	if parsed.Error != nil {
-		return nil, errors.New(parsed.Error.Message)
-	}
-	if resp.StatusCode >= 300 || len(parsed.Choices) == 0 {
-		if parsed.Detail != nil {
-			return nil, fmt.Errorf("LLM HTTP %d: %v", resp.StatusCode, parsed.Detail)
-		}
-		return nil, fmt.Errorf("LLM HTTP %d: %s", resp.StatusCode, truncateStr(string(raw), 300))
-	}
-	m := parsed.Choices[0].Message
-	return &m, nil
+	c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": ctx.Err() == nil, "cancelled": ctx.Err() != nil, "max_steps_reached": ctx.Err() == nil})
+	return false
 }
 
 func hasImageParts(msgs []chatMsg) bool {

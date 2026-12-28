@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -33,13 +34,18 @@ import (
 	"github.com/ethanfly/remote-agent/proto"
 )
 
-var Version = "1.0.0"
+var Version = "1.8.0"
 
 type multiFlag []string
 
 func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
+func confirmPackage(ctx context.Context, reason string, args []byte) bool {
+	promptCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	return exec.CommandContext(promptCtx, "/usr/bin/zenity", "--question", "--no-markup", "--default-cancel", "--text="+reason+"\n"+string(args)).Run() == nil
+}
 func main() {
 	updater.CleanupOld()
 
@@ -215,6 +221,7 @@ func runCmd(args []string) {
 	if resolvedCfgPath == "" {
 		resolvedCfgPath, _ = config.DefaultPath()
 	}
+	ex.ProjectHistory(resolvedCfgPath+".history", token)
 	pendingStatePath := updater.DefaultPendingPath(resolvedCfgPath)
 
 	// Startup recovery: if a pending-update record exists and the running binary
@@ -361,6 +368,13 @@ func runCmd(args []string) {
 			}
 		},
 		OnApprovalNotify: func(a proto.ApprovalNotifyPayload) {
+			if runtime.GOOS == "linux" && a.Tool == proto.AgentInstall && a.RequireLocal {
+				go func() {
+					approved := confirmPackage(ctx, a.Reason, a.Args)
+					_ = ws.SendApprovalDecision(a.ApprovalID, a.CallID, approved, "local package approval")
+				}()
+				return
+			}
 			if tr != nil {
 				tr.NotifyApproval(a)
 			}
@@ -442,6 +456,9 @@ func runCmd(args []string) {
 			tr.Notify("Remote Agent 屏幕预览", fmt.Sprintf("%s 正在查看此设备的屏幕画面。", by), false)
 		},
 		ConfirmLocal: func(call proto.ToolCallPayload, risk proto.RiskLevel, reason string) bool {
+			if runtime.GOOS == "linux" && (call.Tool == proto.AgentInstall || call.Tool == proto.TerminalCapability) {
+				return confirmPackage(ctx, reason, call.Args)
+			}
 			if tr == nil || *noTray {
 				return false
 			}

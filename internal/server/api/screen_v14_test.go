@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -144,6 +145,44 @@ func TestScreenCaptureDedupAndPolicyGates(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("first capture failed: %d %v", code, m1)
 	}
+	imageURL := ts.URL + m1["url"].(string) + "&delta=1"
+	t.Run("PreviewAndAudit", func(t *testing.T) {
+		full := ts.URL + m1["url"].(string)
+		meta := ts.URL + "/api/v1/devices/" + paired.DeviceID + "/screen-preview"
+		for _, target := range []string{meta, full, full + "&thumb=1", imageURL} {
+			req, err := http.NewRequest(http.MethodGet, target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+ownerAuth.Token)
+			resp, err := hc.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 || resp.Header.Get("Cache-Control") != "private, no-store" {
+				t.Fatalf("%s: status %d cache %q", target, resp.StatusCode, resp.Header.Get("Cache-Control"))
+			}
+			if target == meta {
+				continue
+			}
+			img, err := jpeg.Decode(resp.Body)
+			if err != nil || resp.Header.Get("Content-Type") != "image/jpeg" {
+				t.Fatalf("%s: invalid JPEG response: %v", target, err)
+			}
+			if target == full && img.Bounds().Size() != image.Pt(320, 200) {
+				t.Fatalf("unexpected full frame size %v", img.Bounds())
+			}
+		}
+		status, raw := doJSON(t, hc, "GET", ts.URL+"/api/v1/audit?device_id="+paired.DeviceID+"&tool=screen.capture", ownerAuth.Token, nil)
+		var rows []store.ToolCallRecord
+		if status != 200 || json.Unmarshal(raw, &rows) != nil || len(rows) != 1 || rows[0].Status != proto.CallStatusSucceeded || strings.Contains(string(raw), "data_base64") {
+			t.Fatal("expected one successful capture audit without image data")
+		}
+	})
+	if status, _ := doJSON(t, hc, "GET", imageURL, ownerAuth.Token, nil); status != 200 || m1["frame_id"] == nil {
+		t.Fatal("missing authorized frame", status)
+	}
 	capturedAt1, _ := m1["captured_at"].(float64)
 	if capturedAt1 == 0 || m1["unchanged"] == true || m1["origin_x"] != nil && m1["origin_x"].(float64) != 0 {
 		t.Fatalf("unexpected first preview: %v", m1)
@@ -218,6 +257,12 @@ func TestScreenCaptureDedupAndPolicyGates(t *testing.T) {
 	pol.ScreenCaptureApproval = false
 	pol.ScreenCaptureOwnerOnly = true
 	_, _ = doJSON(t, hc, "PATCH", ts.URL+"/api/v1/devices/"+paired.DeviceID, ownerAuth.Token, map[string]any{"policy": pol})
+	full := ts.URL + m1["url"].(string)
+	for _, target := range []string{imageURL, full, full + "&thumb=1", ts.URL + "/api/v1/devices/" + paired.DeviceID + "/screen-preview"} {
+		if status, _ := doJSON(t, hc, "GET", target, opAuth.Token, nil); status != 403 {
+			t.Fatalf("owner-only preview %s returned %d to operator", target, status)
+		}
+	}
 	code, mo := capScreen(opAuth.Token, map[string]any{"monitor_index": 1})
 	if code != http.StatusForbidden || mo["code"] != "owner_only" {
 		t.Fatalf("owner_only expected 403 owner_only for non-owner operator, got %d %v", code, mo)

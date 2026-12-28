@@ -42,7 +42,7 @@ export class ApiError extends Error {
   }
 }
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+export async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     credentials: 'include',
     ...init,
@@ -171,9 +171,10 @@ export const api = {
       all_monitors?: boolean
       monitor_index?: number
       skip_unchanged?: boolean
-    }
+    }, signal?: AbortSignal
   ) =>
     req<ScreenPreview>(`/api/v1/devices/${id}/screen-capture`, {
+      signal,
       method: 'POST',
       body: JSON.stringify(opts || {}),
     }),
@@ -306,19 +307,23 @@ export const api = {
 
   listSessions: (deviceId?: string) =>
     req<ChatSession[]>(`/api/v1/sessions${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`),
-  createSession: (device_id: string, title?: string) =>
-    req<ChatSession>('/api/v1/sessions', { method: 'POST', body: JSON.stringify({ device_id, title }) }),
-  getSession: (id: string) =>
-    req<{ session: ChatSession; device: Device; messages: Message[]; tool_calls: ToolCallRecord[] }>(
-      `/api/v1/sessions/${id}`
+  createSession: (device_id: string, title?: string, clone?: string, project?: Partial<ChatSession['project']>) =>
+    req<ChatSession>('/api/v1/sessions', { method: 'POST', body: JSON.stringify({ device_id, title, clone, project }) }),
+  toolOutput: (id: string, call: string, signal: AbortSignal) =>
+    req<{ output_text: string }>(`/api/v1/sessions/${id}?output=${encodeURIComponent(call)}`, { signal }),
+  getSession: (id: string, before = '', signal?: AbortSignal) =>
+    req<{ session: ChatSession; device: Device; next_cursor: string; turn_active?: boolean; messages: Message[]; tool_calls: ToolCallRecord[] }>(
+      `/api/v1/sessions/${id}?limit=50&before=${encodeURIComponent(before)}`, { signal }
     ),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/v1/sessions/${id}`, { method: 'DELETE' }),
-  postMessage: (sessionId: string, content: string, model_id?: string, attachment_ids?: string[]) =>
+  postMessage: (sessionId: string, content: string, model_id?: string, attachment_ids?: string[], backup?: ModelProfile, resume_from?: string) =>
     req<{ accepted: boolean }>(`/api/v1/sessions/${sessionId}/messages`, {
       method: 'POST',
       body: JSON.stringify({
         content,
         ...(model_id ? { model_id } : {}),
+        resume_from,
+        authorized_backup: backup && { ID: backup.id, URL: backup.base_url, Model: backup.model },
         ...(attachment_ids && attachment_ids.length ? { attachment_ids } : {}),
       }),
     }),
@@ -355,11 +360,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ tool, args }),
     }),
+  stopTurn: (sessionId: string) =>
+    req<{ cancelled: boolean }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' }),
+
   cancelCall: (sessionId: string, callId: string) =>
     req<{ ok: boolean }>(`/api/v1/sessions/${sessionId}/calls/${callId}/cancel`, { method: 'POST' }),
 
-  listApprovals: (state?: string) =>
-    req<Approval[]>(`/api/v1/approvals${state ? `?state=${encodeURIComponent(state)}` : ''}`),
+  listApprovals: (state = '', target = '') =>
+    req<Approval[]>('/api/v1/approvals?' + new URLSearchParams({ state, target })),
   decideApproval: (id: string, decision: 'approved' | 'denied') =>
     req<Approval>(`/api/v1/approvals/${id}/decide`, {
       method: 'POST',

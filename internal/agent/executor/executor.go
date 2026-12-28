@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/ethanfly/remote-agent/internal/agent/encoding"
 	"github.com/ethanfly/remote-agent/internal/agent/guard"
+	"github.com/ethanfly/remote-agent/internal/agent/localagents"
 	"github.com/ethanfly/remote-agent/proto"
 )
 
@@ -44,6 +46,7 @@ var ignoredDirs = map[string]bool{
 type ChunkCallback func(stream, data string)
 
 type Executor struct {
+	revisions     journal
 	guard         *guard.Guard
 	shell         ShellInfo
 	screenMu      sync.Mutex
@@ -77,6 +80,71 @@ func (te *ToolError) Error() string { return te.Message }
 
 func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk ChunkCallback) (json.RawMessage, *int, bool, error) {
 	switch call.Tool {
+	case proto.ToolProjectRead, proto.ToolProjectChange, proto.ToolFSWrite, proto.ToolFSEdit, proto.ToolFSWriteBase64, proto.ToolFSRemove:
+		e.revisions.Lock()
+		defer e.revisions.Unlock()
+		if call.Workspace != nil || call.Tool == proto.ToolProjectRead || call.Tool == proto.ToolProjectChange {
+			return e.projectRun(ctx, call, onChunk)
+		}
+	}
+	return e.run(ctx, call, onChunk)
+}
+func (e *Executor) run(ctx context.Context, call proto.ToolCallPayload, onChunk ChunkCallback) (json.RawMessage, *int, bool, error) {
+	switch call.Tool {
+	case proto.AgentPreview, proto.AgentInstall:
+		var q localagents.InstallRequest
+		apply := call.Tool == proto.AgentInstall
+		allowed := func() bool { return call.RequesterID != "" && call.RequesterID == e.guard.Policy().AgentCenterOwner }
+		if !allowed() || json.Unmarshal(call.Args, &q) != nil || !q.Valid(apply) {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "installation disabled"}
+		}
+		result := localagents.Install(ctx, q, apply, allowed, func(stage string) {
+			if onChunk != nil {
+				onChunk("stdout", stage)
+			}
+		})
+		if !allowed() || ctx.Err() != nil {
+			return nil, nil, false, &ToolError{Code: "cancelled", Message: "installation interrupted"}
+		}
+		raw, err := json.Marshal(result)
+		return raw, nil, false, err
+	case proto.AgentChat:
+		var q localagents.Chat
+		roots := e.guard.Roots()
+		authorized := func() bool {
+			return call.RequesterID != "" && call.RequesterID == e.guard.Policy().AgentCenterOwner && slices.Equal(roots, e.guard.Roots())
+		}
+		if !authorized() || json.Unmarshal(call.Args, &q) != nil {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "chat disabled"}
+		}
+		result, err := localagents.RunChat(ctx, q, roots, authorized, func(s string) { onChunk("stdout", s) })
+		if err != nil || !authorized() {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "native chat unavailable"}
+		}
+		raw, err := json.Marshal(result)
+		return raw, nil, false, err
+	case proto.AgentHistory:
+		var q localagents.HistoryQuery
+		if call.RequesterID == "" || call.RequesterID != e.guard.Policy().AgentCenterOwner || json.Unmarshal(call.Args, &q) != nil {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "history disabled"}
+		}
+		roots := e.guard.Roots()
+		result, err := localagents.ReadHistory(ctx, q, roots)
+		if err != nil || call.RequesterID != e.guard.Policy().AgentCenterOwner || !slices.Equal(roots, e.guard.Roots()) {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "history unavailable"}
+		}
+		raw, err := json.Marshal(result)
+		return raw, nil, false, err
+	case proto.AgentProbe:
+		if call.RequesterID == "" || call.RequesterID != e.guard.Policy().AgentCenterOwner || string(call.Args) != "{}" {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "agent center disabled"}
+		}
+		cards, err := localagents.Probe(ctx)
+		if err != nil || e.guard.Policy().AgentCenterOwner != call.RequesterID {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "probe interrupted"}
+		}
+		raw, err := json.Marshal(cards)
+		return raw, nil, false, err
 	case proto.ToolFSRead:
 		var a proto.FSReadArgs
 		if err := json.Unmarshal(call.Args, &a); err != nil {
@@ -118,7 +186,7 @@ func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk 
 		if err := json.Unmarshal(call.Args, &a); err != nil {
 			return nil, nil, false, &ToolError{Code: "invalid_args", Message: err.Error()}
 		}
-		res, err := e.fsEdit(a)
+		res, err := e.fsEditBounded(a, call.Workspace != nil)
 		if err != nil {
 			return nil, nil, false, wrapErr(err)
 		}
@@ -433,6 +501,9 @@ func (e *Executor) fsWriteBase64(a proto.FSWriteBase64Args) (*proto.FSWriteResul
 }
 
 func (e *Executor) fsEdit(a proto.FSEditArgs) (*proto.FSEditResult, error) {
+	return e.fsEditBounded(a, false)
+}
+func (e *Executor) fsEditBounded(a proto.FSEditArgs, bounded bool) (*proto.FSEditResult, error) {
 	if strings.TrimSpace(a.Path) == "" {
 		return nil, fmt.Errorf("%w: path is required", guard.ErrBadPath)
 	}
@@ -470,6 +541,9 @@ func (e *Executor) fsEdit(a proto.FSEditArgs) (*proto.FSEditResult, error) {
 	if count > 1 && !a.ReplaceAll {
 		return nil, fmt.Errorf("old_string matched %d times; provide more context or set replace_all=true", count)
 	}
+	if bounded && len(normContent)+count*(len(newStr)-len(oldStr)) > maxReadFileBytes {
+		return nil, errors.New("file too large")
+	}
 	var updated string
 	replacements := count
 	if a.ReplaceAll {
@@ -480,6 +554,9 @@ func (e *Executor) fsEdit(a proto.FSEditArgs) (*proto.FSEditResult, error) {
 	}
 	if useCRLF {
 		updated = strings.ReplaceAll(updated, "\n", "\r\n")
+	}
+	if bounded && len(updated) > maxReadFileBytes {
+		return nil, errors.New("file too large")
 	}
 	if err := atomicWriteFile(p, []byte(updated)); err != nil {
 		return nil, err

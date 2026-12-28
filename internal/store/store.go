@@ -102,12 +102,14 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 		return nil, fmt.Errorf("ping %s db: %w", dialect, err)
 	}
 
-	if err := runSchema(ctx, db, schema); err != nil {
+	if err := runSchema(ctx, db, schema+";"+taskSchema+";"+weixinSchema+";"+monitorSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate %s schema: %w", dialect, err)
 	}
 	// Additive column migrations for existing databases.
 	for _, stmt := range []string{
+		"ALTER TABLE chat_sessions ADD COLUMN project_json TEXT NOT NULL DEFAULT 'null'",
+		"ALTER TABLE messages ADD COLUMN trace_json TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
 		"ALTER TABLE devices ADD COLUMN group_name TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE devices ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
@@ -423,10 +425,12 @@ func scanDevice(sc scanner) (*Device, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(rootsJSON), &d.AllowedRoots)
+	d.storedRoots = rootsJSON
 	if d.AllowedRoots == nil {
 		d.AllowedRoots = []string{}
 	}
 	d.Policy = proto.DefaultDevicePolicy()
+	d.storedPolicy = policyJSON
 	if policyJSON != "" && policyJSON != "{}" {
 		_ = json.Unmarshal([]byte(policyJSON), &d.Policy)
 	}
@@ -536,7 +540,7 @@ func (s *Store) MarkAllDevicesOffline(ctx context.Context) error {
 	return err
 }
 
-func (s *Store) UpdateDeviceConfig(ctx context.Context, id, name string, allowedRoots []string, policy proto.DevicePolicy) error {
+func (s *Store) UpdateDeviceConfig(ctx context.Context, device *Device, name string, allowedRoots []string, policy proto.DevicePolicy, audit *ToolCallRecord) error {
 	if allowedRoots == nil {
 		allowedRoots = []string{}
 	}
@@ -548,11 +552,34 @@ func (s *Store) UpdateDeviceConfig(ctx context.Context, id, name string, allowed
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, s.q(`
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, s.q(`
 		UPDATE devices SET name = ?, allowed_roots_json = ?, policy_json = ?
-		WHERE id = ? AND revoked_at = 0
-	`), name, string(rootsJSON), string(policyJSON), id)
-	return err
+		WHERE id = ? AND owner_id = ? AND policy_json = ? AND allowed_roots_json = ? AND revoked_at = 0
+	`), name, string(rootsJSON), string(policyJSON), device.ID, device.OwnerID, device.storedPolicy, device.storedRoots)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return ErrConflict
+	}
+	if policy.TerminalOwner != device.Policy.TerminalOwner {
+		if audit == nil || audit.DeviceID != device.ID || audit.UserID != device.OwnerID {
+			return ErrConflict
+		}
+		if err := s.insertToolCall(ctx, tx, audit); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RevokeDevice(ctx context.Context, id string, nowMS int64) error {
@@ -619,18 +646,18 @@ func (s *Store) CreateChatSession(ctx context.Context, cs *ChatSession) error {
 		cs.UpdatedAt = now
 	}
 	_, err := s.db.ExecContext(ctx, s.q(`
-		INSERT INTO chat_sessions (id, user_id, device_id, title, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`), cs.ID, cs.UserID, cs.DeviceID, cs.Title, cs.CreatedAt, cs.UpdatedAt)
+		INSERT INTO chat_sessions (id, user_id, device_id, title, created_at, updated_at, project_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`), cs.ID, cs.UserID, cs.DeviceID, cs.Title, cs.CreatedAt, cs.UpdatedAt, projectJSON(cs.Project))
 	return err
 }
 
 func (s *Store) GetChatSession(ctx context.Context, id string) (*ChatSession, error) {
 	var cs ChatSession
 	err := s.db.QueryRowContext(ctx, s.q(`
-		SELECT id, user_id, device_id, title, created_at, updated_at
+		SELECT id, user_id, device_id, title, created_at, updated_at, project_json
 		FROM chat_sessions WHERE id = ?
-	`), id).Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt)
+	`), id).Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt, projectScanner{&cs.Project})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -641,7 +668,7 @@ func (s *Store) GetChatSession(ctx context.Context, id string) (*ChatSession, er
 }
 
 func (s *Store) ListChatSessions(ctx context.Context, userID, deviceID string) ([]ChatSession, error) {
-	query := `SELECT id, user_id, device_id, title, created_at, updated_at FROM chat_sessions WHERE user_id = ?`
+	query := `SELECT id, user_id, device_id, title, created_at, updated_at, project_json FROM chat_sessions WHERE user_id = ?`
 	args := []any{userID}
 	if deviceID != "" {
 		query += ` AND device_id = ?`
@@ -656,7 +683,7 @@ func (s *Store) ListChatSessions(ctx context.Context, userID, deviceID string) (
 	var out []ChatSession
 	for rows.Next() {
 		var cs ChatSession
-		if err := rows.Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt); err != nil {
+		if err := rows.Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt, projectScanner{&cs.Project}); err != nil {
 			return nil, err
 		}
 		out = append(out, cs)
@@ -683,6 +710,14 @@ func (s *Store) AppendMessage(ctx context.Context, m *Message) error {
 	if m.CreatedAt == 0 {
 		m.CreatedAt = time.Now().UnixMilli()
 	}
+	// Previous streaming steps can be several milliseconds ahead of the wall clock.
+	if m.Role == "user" {
+		var last int64
+		if err := s.db.QueryRowContext(ctx, s.q("SELECT COALESCE(MAX(created_at),0) FROM messages WHERE session_id = ?"), m.SessionID).Scan(&last); err != nil {
+			return err
+		}
+		m.CreatedAt = max(m.CreatedAt, last+1)
+	}
 	tc := ""
 	if len(m.ToolCalls) > 0 {
 		tc = string(m.ToolCalls)
@@ -695,9 +730,9 @@ func (s *Store) AppendMessage(ctx context.Context, m *Message) error {
 		}
 	}
 	_, err := s.db.ExecContext(ctx, s.q(`
-		INSERT INTO messages (id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`), m.ID, m.SessionID, m.Role, m.Content, tc, m.ToolCallID, attJSON, m.CreatedAt)
+		INSERT INTO messages (id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at,trace_json)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), m.ID, m.SessionID, m.Role, m.Content, tc, m.ToolCallID, attJSON, m.CreatedAt, string(m.Trace))
 	if err != nil {
 		return err
 	}
@@ -705,10 +740,14 @@ func (s *Store) AppendMessage(ctx context.Context, m *Message) error {
 }
 
 func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`
-		SELECT id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at
+	return s.queryMessages(ctx, `
+		SELECT id, session_id, role, content, tool_calls_json, tool_call_id, attachments_json, created_at,trace_json
 		FROM messages WHERE session_id = ? ORDER BY created_at ASC
-	`), sessionID)
+	`, sessionID)
+}
+
+func (s *Store) queryMessages(ctx context.Context, query string, args ...any) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -717,9 +756,12 @@ func (s *Store) ListMessages(ctx context.Context, sessionID string) ([]Message, 
 	var ids []string
 	for rows.Next() {
 		var m Message
-		var tc, attJSON string
-		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &tc, &m.ToolCallID, &attJSON, &m.CreatedAt); err != nil {
+		var tc, attJSON, trace string
+		if err := rows.Scan(&m.ID, &m.SessionID, &m.Role, &m.Content, &tc, &m.ToolCallID, &attJSON, &m.CreatedAt, &trace); err != nil {
 			return nil, err
+		}
+		if trace != "" {
+			m.Trace = json.RawMessage(trace)
 		}
 		if tc != "" {
 			m.ToolCalls = json.RawMessage(tc)
@@ -841,6 +883,12 @@ func (s *Store) UpdateAttachmentText(ctx context.Context, id, text string) error
 // ---------- Tool Calls (Audit) ----------
 
 func (s *Store) CreateToolCall(ctx context.Context, tc *ToolCallRecord) error {
+	return s.insertToolCall(ctx, s.db, tc)
+}
+
+func (s *Store) insertToolCall(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, tc *ToolCallRecord) error {
 	if tc.CreatedAt == 0 {
 		tc.CreatedAt = time.Now().UnixMilli()
 	}
@@ -848,7 +896,7 @@ func (s *Store) CreateToolCall(ctx context.Context, tc *ToolCallRecord) error {
 	if len(tc.Args) > 0 {
 		argsStr = string(tc.Args)
 	}
-	_, err := s.db.ExecContext(ctx, s.q(`
+	_, err := db.ExecContext(ctx, s.q(`
 		INSERT INTO tool_calls (id, session_id, device_id, user_id, tool, args_json, args_hash, risk_level, status, approval_id, output_text, exit_code, error_text, started_at, finished_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`), tc.ID, tc.SessionID, tc.DeviceID, tc.UserID, tc.Tool, argsStr, tc.ArgsHash, string(tc.RiskLevel), tc.Status, tc.ApprovalID, tc.OutputText, tc.ExitCode, tc.ErrorText, tc.StartedAt, tc.FinishedAt, tc.CreatedAt)
@@ -887,7 +935,7 @@ func (s *Store) SetToolCallApproval(ctx context.Context, callID, approvalID stri
 }
 
 func (s *Store) ListToolCallsBySession(ctx context.Context, sessionID string) ([]ToolCallRecord, error) {
-	rows, err := s.db.QueryContext(ctx, s.q(`
+	return s.queryCalls(ctx, `
 		SELECT t.id, t.session_id, t.device_id, COALESCE(d.name, ''), t.user_id, COALESCE(u.username, ''),
 		       t.tool, t.args_json, t.args_hash, t.risk_level, t.status, t.approval_id,
 		       t.output_text, t.exit_code, t.error_text, t.started_at, t.finished_at, t.created_at
@@ -896,7 +944,11 @@ func (s *Store) ListToolCallsBySession(ctx context.Context, sessionID string) ([
 		LEFT JOIN users u ON u.id = t.user_id
 		WHERE t.session_id = ?
 		ORDER BY t.created_at ASC
-	`), sessionID)
+	`, sessionID)
+}
+
+func (s *Store) queryCalls(ctx context.Context, query string, args ...any) ([]ToolCallRecord, error) {
+	rows, err := s.db.QueryContext(ctx, s.q(query), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1025,6 +1077,10 @@ func (s *Store) GetApproval(ctx context.Context, id string) (*Approval, error) {
 }
 
 func (s *Store) ListApprovalsForUser(ctx context.Context, user *User, state string) ([]Approval, error) {
+	return s.ApprovalsWithTarget(ctx, user, state, "")
+}
+
+func (s *Store) ApprovalsWithTarget(ctx context.Context, user *User, state, target string) ([]Approval, error) {
 	var conds []string
 	var args []any
 	if user.Role != "admin" {
@@ -1046,7 +1102,12 @@ func (s *Store) ListApprovalsForUser(ctx context.Context, user *User, state stri
 	if len(conds) > 0 {
 		query += " WHERE " + strings.Join(conds, " AND ")
 	}
-	query += " ORDER BY a.created_at DESC LIMIT 100"
+	if target != "" {
+		query += " ORDER BY CASE WHEN a.id = ? THEN 0 ELSE 1 END, a.created_at DESC LIMIT 101"
+		args = append(args, target)
+	} else {
+		query += " ORDER BY a.created_at DESC LIMIT 100"
+	}
 
 	rows, err := s.db.QueryContext(ctx, s.q(query), args...)
 	if err != nil {

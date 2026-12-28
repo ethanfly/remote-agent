@@ -14,7 +14,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/coder/websocket"
 	"github.com/go-chi/chi/v5"
@@ -41,16 +43,22 @@ const (
 )
 
 type Server struct {
-	cfg     *config.Config
-	store   *store.Store
-	hub     *hub.Hub
-	broker  *sse.Broker
-	coord   *agent.Coordinator
-	version string
-	logger  *slog.Logger
-	spaFS   fs.FS
-	router  chi.Router
-	alerts  *alert.Manager
+	frames        frameCache
+	native        nativeRuns
+	wx            weixinService
+	notifyMu      sync.Mutex
+	notifications *http.Client
+	cfg           *config.Config
+	store         *store.Store
+	hub           *hub.Hub
+	broker        *sse.Broker
+	tasks         taskQueue
+	coord         *agent.Coordinator
+	version       string
+	logger        *slog.Logger
+	spaFS         fs.FS
+	router        chi.Router
+	alerts        *alert.Manager
 }
 
 func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, coord *agent.Coordinator, version string, spaFS fs.FS, logger *slog.Logger) *Server {
@@ -58,14 +66,15 @@ func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, co
 		logger = slog.Default()
 	}
 	s := &Server{
-		cfg:     cfg,
-		store:   st,
-		hub:     h,
-		broker:  broker,
-		coord:   coord,
-		version: version,
-		logger:  logger,
-		spaFS:   spaFS,
+		notifications: noticeClient,
+		cfg:           cfg,
+		store:         st,
+		hub:           h,
+		broker:        broker,
+		coord:         coord,
+		version:       version,
+		logger:        logger,
+		spaFS:         spaFS,
 	}
 	s.alerts = alert.New(st, broker, cfg, logger)
 
@@ -117,9 +126,12 @@ func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, co
 		},
 	})
 	coord.OutputSink = s.persistToolOutput
+	coord.ApprovalNotice = func(owner, id string) { go s.notify(owner, id, "approval", 0) }
 	h.SetUpdatePubKey(s.updatePublicKey())
 
+	s.initWeixin()
 	s.router = s.buildRouter()
+	s.startTasks()
 	return s
 }
 
@@ -208,6 +220,12 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Get("/devices/{id}/grants", s.handleListGrants)
 			pr.Post("/devices/{id}/grants", s.handleUpsertGrant)
 			pr.Delete("/devices/{id}/grants/{userID}", s.handleDeleteGrant)
+			pr.Post("/devices/{id}/agents/install", s.handleAgentInstall)
+			pr.Get("/devices/{id}/terminal", s.handleTerminal)
+			pr.Get("/devices/{id}/terminal/sessions", s.handleTerminalSessions)
+			pr.Post("/devices/{id}/agents/probe", s.handleAgentProbe)
+			pr.Post("/devices/{id}/agents/history", s.handleAgentHistory)
+			pr.Post("/devices/{id}/agents/chat", s.handleNative)
 			pr.Post("/devices/{id}/screen-capture", s.handleScreenCapture)
 			pr.Get("/devices/{id}/screen-preview", s.handleGetScreenPreview)
 			pr.Get("/devices/{id}/screen-preview/image", s.handleScreenPreviewImage)
@@ -243,8 +261,19 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Delete("/sessions/{id}", s.handleDeleteSession)
 			pr.Post("/attachments", s.handleUploadAttachment)
 			pr.Get("/attachments/{id}", s.handleDownloadAttachment)
+			pr.Get("/monitor", s.handleMonitor)
+			pr.Post("/monitor", s.handleMonitor)
+			pr.Get("/schedules", s.handleSchedules)
+			pr.Post("/schedules", s.handleSchedules)
+			pr.Get("/tasks", s.handleTasks)
+			pr.Get("/weixin", s.handleWeixin)
+			pr.Post("/weixin", s.handleWeixin)
+			pr.Get("/notifications", s.handleNotifications)
+			pr.Post("/notifications", s.handleNotifications)
+			pr.Post("/tasks", s.handleTasks)
 			pr.Post("/sessions/{id}/messages", s.handlePostMessage)
 			pr.Post("/sessions/{id}/tool-run", s.handleToolRun)
+			pr.Post("/sessions/{id}/stop", s.handleStopTurn)
 			pr.Post("/sessions/{id}/calls/{callID}/cancel", s.handleCancelCall)
 			pr.Get("/sessions/{id}/events", s.handleSessionSSE)
 
@@ -960,8 +989,36 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 	policy := d.Policy
 	if req.Policy != nil {
 		policy = req.Policy.Normalize()
+		if policy.AgentCenterOwner != d.Policy.AgentCenterOwner && (currentUser(r).ID != d.OwnerID || policy.AgentCenterOwner != "" && policy.AgentCenterOwner != d.OwnerID) {
+			writeError(w, http.StatusForbidden, "仅设备所有者可授权 Agent 中心")
+			return
+		}
 	}
-	if err := s.store.UpdateDeviceConfig(r.Context(), d.ID, name, roots, policy); err != nil {
+	if policy.TerminalOwner != "" && (!policy.FullControl || len(roots) != 1 || roots[0] != "*") {
+		if d.Policy.TerminalOwner == "" {
+			writeError(w, http.StatusForbidden, "受限设备无法授权原始终端")
+			return
+		}
+		policy.TerminalOwner = ""
+	}
+	var audit *store.ToolCallRecord
+	if policy.TerminalOwner != d.Policy.TerminalOwner {
+		if currentUser(r).ID != d.OwnerID || policy.TerminalOwner != "" && policy.TerminalOwner != d.OwnerID {
+			writeError(w, http.StatusForbidden, "仅设备所有者可变更终端授权")
+			return
+		}
+		now := time.Now().UnixMilli()
+		args, _ := json.Marshal(map[string]bool{"enabled": policy.TerminalOwner != ""})
+		audit = &store.ToolCallRecord{ID: auth.NewID("call"), DeviceID: d.ID, UserID: d.OwnerID,
+			Tool: "terminal.policy", RiskLevel: proto.RiskCritical, Args: args, Status: proto.CallStatusSucceeded,
+			StartedAt: now, FinishedAt: now, CreatedAt: now}
+		audit.ArgsHash, _ = proto.ComputeArgsHash(audit.ID, d.ID, audit.Tool, args)
+	}
+	if err := s.store.UpdateDeviceConfig(r.Context(), d, name, roots, policy, audit); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "设备策略已变化，请刷新后重试")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1113,23 +1170,51 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 32768)
 	var req struct {
-		DeviceID string `json:"device_id"`
-		Title    string `json:"title"`
+		Project  *store.Project `json:"project"`
+		Clone    string         `json:"clone"`
+		DeviceID string         `json:"device_id"`
+		Title    string         `json:"title"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	d, _, ok := s.loadDeviceWithRole(w, r, req.DeviceID)
+	d, role, ok := s.loadDeviceWithRole(w, r, req.DeviceID)
 	if !ok {
 		return
+	}
+	if req.Clone != "" {
+		source, err := s.store.GetChatSession(r.Context(), req.Clone)
+		if err != nil || source.UserID != currentUser(r).ID || source.DeviceID != d.ID || source.Project == nil {
+			writeError(w, 403, "项目不可用")
+			return
+		}
+		req.Project = source.Project
+	} else if req.Project != nil {
+		req.Project.ID = auth.NewID("project")
+	}
+	if p := req.Project; p != nil {
+		if !role.CanOperate() {
+			writeError(w, 403, "需要设备操作权限")
+			return
+		}
+		if !p.Valid(d) {
+			writeError(w, 400, "请检查授权目录、项目名称、环境引用及配置大小")
+			return
+		}
+		m, err := s.coord.ResolveModel(r.Context(), p.Model)
+		if err != nil || m == nil || m.ProfileID != p.Model {
+			writeError(w, 400, "请选择可用模型")
+			return
+		}
 	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = "会话 · " + d.Name
 	}
 	cs := &store.ChatSession{
-		ID:       auth.NewID("chat"),
+		ID: auth.NewID("chat"), Project: req.Project,
 		UserID:   currentUser(r).ID,
 		DeviceID: d.ID,
 		Title:    title,
@@ -1139,32 +1224,6 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, cs)
-}
-
-func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
-	cs, d, _, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
-	if !ok {
-		return
-	}
-	msgs, _ := s.store.ListMessages(r.Context(), cs.ID)
-	calls, _ := s.store.ListToolCallsBySession(r.Context(), cs.ID)
-	if msgs == nil {
-		msgs = []store.Message{}
-	}
-	if calls == nil {
-		calls = []store.ToolCallRecord{}
-	}
-	if s.hub.IsOnline(d.ID) {
-		d.Status = "online"
-	} else if d.RevokedAt == 0 {
-		d.Status = "offline"
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"session":    cs,
-		"device":     d,
-		"messages":   msgs,
-		"tool_calls": calls,
-	})
 }
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
@@ -1189,9 +1248,11 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Content       string   `json:"content"`
-		ModelID       string   `json:"model_id"`
-		AttachmentIDs []string `json:"attachment_ids"`
+		Content       string                           `json:"content"`
+		Resume        string                           `json:"resume_from"`
+		Backup        *struct{ ID, URL, Model string } `json:"authorized_backup"`
+		ModelID       string                           `json:"model_id"`
+		AttachmentIDs []string                         `json:"attachment_ids"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024*1024)
 	defer r.Body.Close()
@@ -1199,12 +1260,44 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
+	if cs.Project != nil {
+		if !cs.Project.Valid(d) {
+			writeError(w, 403, "项目目录授权失效")
+			return
+		}
+		req.ModelID = cs.Project.Model
+	}
 	content := strings.TrimSpace(req.Content)
 	if len(req.AttachmentIDs) > maxMessageFiles {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("一次最多发送 %d 个附件", maxMessageFiles))
 		return
 	}
-	if content == "" && len(req.AttachmentIDs) == 0 {
+	route := agent.Route{Resume: req.Resume != ""}
+	if route.Resume && (content != "" || len(req.AttachmentIDs) > 0 || len(req.Resume) > 128) {
+		writeError(w, 400, "继续时仅允许指定断点和模型")
+		return
+	}
+	if req.Backup != nil || route.Resume {
+		primary, err := s.coord.ResolveModel(r.Context(), req.ModelID)
+		if err != nil || primary == nil {
+			writeError(w, 400, "请选择有效模型")
+			return
+		}
+		route.Primary = primary
+		if b := req.Backup; b != nil {
+			if strings.TrimSpace(b.ID) == "" || len(b.ID) > 128 {
+				writeError(w, 400, "备用模型无效")
+				return
+			}
+			backup, err := s.coord.ResolveModel(r.Context(), b.ID)
+			if err != nil || backup == nil || backup.ProfileID == primary.ProfileID || backup.BaseURL != strings.TrimRight(b.URL, "/") || backup.Model != b.Model {
+				writeError(w, 400, "备用模型授权不匹配，请重新选择")
+				return
+			}
+			route.Backup = backup
+		}
+	}
+	if !route.Resume && content == "" && len(req.AttachmentIDs) == 0 {
 		writeError(w, http.StatusBadRequest, "content or attachments cannot be empty")
 		return
 	}
@@ -1245,9 +1338,27 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	_ = s.store.BindAttachmentsToMessage(r.Context(), user.ID, req.AttachmentIDs, cs.ID)
+	ctx, finish := s.coord.BeginTurn(cs.ID)
+	if finish == nil {
+		writeError(w, http.StatusConflict, "当前会话正在执行，请先停止")
+		return
+	}
+	if route.Resume {
+		history, err := s.store.ListMessages(r.Context(), cs.ID)
+		var trace agent.ModelTrace
+		if err != nil || len(history) == 0 || history[len(history)-1].ID != req.Resume || json.Unmarshal(history[len(history)-1].Trace, &trace) != nil || !trace.Resume || trace.Owner != user.ID {
+			finish()
+			writeError(w, 409, "断点已失效或无权继续")
+			return
+		}
+	} else {
+		_ = s.store.BindAttachmentsToMessage(r.Context(), user.ID, req.AttachmentIDs, cs.ID)
+	}
 
-	go s.coord.RunAgentTurnWithAttachments(context.Background(), user, d, cs, content, req.ModelID, atts)
+	go func() {
+		defer finish()
+		s.coord.RunAgentTurnWithAttachments(ctx, user, d, cs, content, req.ModelID, atts, route)
+	}()
 	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
 }
 
@@ -1271,11 +1382,45 @@ func (s *Server) handleToolRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "unsupported tool")
 		return
 	}
+	if _, err := cs.Project.ToolArgs(d, req.Tool, req.Args); err != nil {
+		writeError(w, 400, err.Error())
+		return
+	}
 	user := currentUser(r)
+	if req.Tool == proto.ToolProjectRead || req.Tool == proto.ToolProjectChange {
+		if cs.Project == nil || cs.UserID != user.ID {
+			writeError(w, 403, "project session required")
+			return
+		}
+		rec, err := s.coord.ExecuteTool(r.Context(), user, d, cs.ID, req.Tool, req.Args)
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
+		if rec.Status != proto.CallStatusSucceeded {
+			writeError(w, 409, rec.ErrorText)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, rec.RawOutput)
+		return
+	}
 	go func() {
 		_, _ = s.coord.ExecuteTool(context.Background(), user, d, cs.ID, req.Tool, req.Args)
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+}
+
+func (s *Server) handleStopTurn(w http.ResponseWriter, r *http.Request) {
+	cs, _, role, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	if !role.CanOperate() {
+		writeError(w, http.StatusForbidden, "operator role required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": s.coord.StopTurn(cs.ID)})
 }
 
 func (s *Server) handleCancelCall(w http.ResponseWriter, r *http.Request) {
@@ -1293,56 +1438,10 @@ func (s *Server) handleCancelCall(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "local_cancelled": cancelled})
 }
 
-func (s *Server) handleSessionSSE(w http.ResponseWriter, r *http.Request) {
-	cs, _, _, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
-	if !ok {
-		return
-	}
-	ch, unsub := s.broker.SubscribeSession(cs.ID)
-	defer unsub()
-	s.streamSSE(w, r, ch)
-}
-
-func (s *Server) handleUserSSE(w http.ResponseWriter, r *http.Request) {
-	ch, unsub := s.broker.SubscribeUser(currentUser(r).ID)
-	defer unsub()
-	s.streamSSE(w, r, ch)
-}
-
-func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, ch chan sse.Event) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("Connection", "keep-alive")
-	// Disable proxy buffering in Baota Nginx / Caddy so SSE chunks arrive instantly.
-	w.Header().Set("X-Accel-Buffering", "no")
-	_, _ = w.Write([]byte(": connected\n\n"))
-	flusher.Flush()
-
-	ping := time.NewTicker(15 * time.Second)
-	defer ping.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case ev := <-ch:
-			_, _ = w.Write(ev.Encode())
-			flusher.Flush()
-		case <-ping.C:
-			_, _ = w.Write([]byte(": ping\n\n"))
-			flusher.Flush()
-		}
-	}
-}
-
 // ---------- Approvals & Audit ----------
 
 func (s *Server) handleListApprovals(w http.ResponseWriter, r *http.Request) {
-	list, err := s.store.ListApprovalsForUser(r.Context(), currentUser(r), r.URL.Query().Get("state"))
+	list, err := s.store.ApprovalsWithTarget(r.Context(), currentUser(r), r.URL.Query().Get("state"), r.URL.Query().Get("target"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1483,7 +1582,7 @@ func (s *Server) loadSessionAccess(w http.ResponseWriter, r *http.Request, sessi
 	if !ok {
 		return nil, nil, "", false
 	}
-	if cs.UserID != currentUser(r).ID && !role.CanManage() {
+	if cs.UserID != currentUser(r).ID && (cs.Project != nil || !role.CanManage()) {
 		writeError(w, http.StatusForbidden, "no access to this session")
 		return nil, nil, "", false
 	}

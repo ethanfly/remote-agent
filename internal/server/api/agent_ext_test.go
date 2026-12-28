@@ -19,6 +19,10 @@ import (
 )
 
 func TestAgentExtensionsAndOpenVikingIntegration(t *testing.T) {
+	t.Run("json", func(t *testing.T) { runExtensionsTurn(t, false) })
+	t.Run("stream", func(t *testing.T) { runExtensionsTurn(t, true) })
+}
+func runExtensionsTurn(t *testing.T, stream bool) {
 	ctx := context.Background()
 
 	// Mock MCP Streamable HTTP server.
@@ -103,6 +107,14 @@ func TestAgentExtensionsAndOpenVikingIntegration(t *testing.T) {
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
+			if body["query"] == "slow recall" {
+				mu.Unlock()
+				select {
+				case <-r.Context().Done():
+				case <-time.After(4 * time.Second):
+				}
+				return
+			}
 			if _, has := body["max_chars"]; has {
 				ovGotMaxChars = true
 			}
@@ -175,6 +187,9 @@ func TestAgentExtensionsAndOpenVikingIntegration(t *testing.T) {
 		mu.Lock()
 		llmStep++
 		step := llmStep
+		if step == 3 && (len(body.Messages) != 2 || body.Messages[1]["content"] != "slow recall") {
+			t.Error("cleared context leaked into model request")
+		}
 		if step == 1 && len(body.Messages) > 0 {
 			sys, _ := body.Messages[0]["content"].(string)
 			llmSawSkill = strings.Contains(sys, "Always run go test before deploying.")
@@ -187,6 +202,19 @@ func TestAgentExtensionsAndOpenVikingIntegration(t *testing.T) {
 		}
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		if step == 1 && stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Write([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"mcp__echo__echo_msg","arguments":"{\"text\":\"hello-"}}]}}]}
+
+`))
+			w.(http.Flusher).Flush()
+			w.Write([]byte(`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"mcp\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+`))
+			return
+		}
 		if step == 1 {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"choices": []map[string]any{
@@ -365,6 +393,17 @@ func TestAgentExtensionsAndOpenVikingIntegration(t *testing.T) {
 	}
 	coord.RunAgentTurn(ctx, adminUser, dev, sess, "test mcp and memory", "")
 
+	for _, command := range []string{"/context", "/compact", "/clear"} {
+		coord.RunAgentTurn(ctx, adminUser, dev, sess, command, "")
+		rows, err := st.ListMessages(ctx, sess.ID)
+		if err != nil || len(rows) < 2 {
+			t.Fatal(err)
+		}
+		last := rows[len(rows)-1]
+		if !strings.Contains(string(last.Trace), command) || last.Content == "" {
+			t.Fatalf("missing persisted %s: %s", command, last.Trace)
+		}
+	}
 	// Wait briefly for async SaveTurn goroutine.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -377,6 +416,23 @@ func TestAgentExtensionsAndOpenVikingIntegration(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	if !stream {
+		cfg, err := st.GetMemoryConfig(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.AutoSave = false
+		if err = st.SaveMemoryConfig(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		coord.RunAgentTurn(ctx, adminUser, dev, sess, "slow recall", "")
+		elapsed := time.Since(start)
+		rows, err := st.ListMessages(ctx, sess.ID)
+		if err != nil || elapsed < 1400*time.Millisecond || elapsed > 3*time.Second || !strings.Contains(string(rows[len(rows)-1].Trace), "已降级") {
+			t.Fatalf("memory fallback after %v: %v", elapsed, err)
+		}
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if !llmSawSkill || !llmSawMemory || !llmSawMCPTool {

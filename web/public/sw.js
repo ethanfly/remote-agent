@@ -1,5 +1,19 @@
 const CACHE_NAME = 'remote-agent-v3';
 
+self.addEventListener('push', event => {
+  const { Title, URL: link } = event.data.json();
+  const hash = new URL(link).hash;
+  if (!/^#(task|approval)=[\w-]+$/.test(hash)) return;
+  event.waitUntil(self.registration.showNotification(Title, {
+    body: '登录 Remote Agent 查看详情', icon: '/icon.svg', data: hash, tag: hash + Title
+  }));
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil(self.clients.openWindow('/' + event.notification.data));
+});
+
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(

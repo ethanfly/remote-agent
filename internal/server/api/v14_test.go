@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -128,6 +129,7 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 	// Connect real daemon.
 	g := guard.New([]string{workDir}, pol)
 	ex := executor.New(g)
+	ex.ProjectHistory(t.TempDir(), paired.DeviceToken)
 	notifyCh := make(chan proto.UpdateNotifyPayload, 8)
 	mkClient := func(ctx context.Context) *wsclient.Client {
 		cli := wsclient.New(&agentcfg.Config{
@@ -143,6 +145,256 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 	mkClient(agentCtx)
 	waitOnline(t, h, paired.DeviceID, true)
 
+	t.Run("ScheduleHTTP", func(t *testing.T) {
+		cs := &store.ChatSession{ID: "scheduled_fixture", DeviceID: paired.DeviceID, UserID: aliceAuth.User.ID, Project: &store.Project{ID: "scheduled", Root: workDir, Name: "fixture", Test: "echo scheduled"}}
+		if err := st.CreateChatSession(ctx, cs); err != nil {
+			t.Fatal(err)
+		}
+		_, body := doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/pair-code", aliceAuth.Token, map[string]any{"device_name": "Second", "allowed_roots": []string{workDir}})
+		var secondCode struct{ Code string }
+		if json.Unmarshal(body, &secondCode) != nil {
+			t.Fatal("pair code")
+		}
+		_, body = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/pair", "", map[string]any{"code": secondCode.Code, "name": "Second", "os": runtime.GOOS, "arch": "amd64", "version": "1.3.2"})
+		second := paired
+		if json.Unmarshal(body, &second) != nil || second.DeviceID == paired.DeviceID {
+			t.Fatal("second device")
+		}
+		secondCtx, disconnect := context.WithCancel(ctx)
+		defer disconnect()
+		guard2 := guard.New([]string{workDir}, pol)
+		client := wsclient.New(&agentcfg.Config{ServerURL: ts.URL, DeviceID: second.DeviceID, DeviceName: "Second", AllowedRoots: []string{workDir}}, second.DeviceToken, "1.3.2", guard2, executor.New(guard2), wsclient.Hooks{}, nil)
+		go func() { _ = client.Run(secondCtx) }()
+		waitOnline(t, h, second.DeviceID, true)
+		diagnoses := make(chan string, 10)
+		called := make(chan bool, 1)
+		model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			if bytes.Contains(b, []byte("服务巡检异常")) {
+				diagnoses <- string(b)
+			}
+			if bytes.Contains(b, []byte("scheduled-summary")) {
+				select {
+				case called <- true:
+				default:
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_cache_hit_tokens":2},"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`)
+		}))
+		defer model.Close()
+		if err := st.CreateModelProfile(ctx, &store.ModelProfile{ID: "scheduled-model", Name: "local", Provider: "vllm", BaseURL: model.URL + "/v1", Model: "fixture", CreatedBy: cs.UserID}); err != nil {
+			t.Fatal(err)
+		}
+		cs2 := &store.ChatSession{ID: "second-fixture", DeviceID: second.DeviceID, UserID: cs.UserID, Project: &store.Project{ID: "second", Root: workDir, Name: "second", Model: "scheduled-model"}}
+		if err := st.CreateChatSession(ctx, cs2); err != nil {
+			t.Fatal(err)
+		}
+		item := store.Schedule{ID: "schedule-test", Name: "测试", At: "09:00", Zone: "UTC", CatchUp: true, Steps: []store.WorkflowStep{{Kind: "test", Session: cs.ID}, {Kind: "ai", Session: cs2.ID, Text: "scheduled-summary", Depends: 1}}}
+		post := func(token, action string, confirm bool, want int) {
+			t.Helper()
+			status, b := doJSON(t, hc, "POST", ts.URL+"/api/v1/schedules", token, map[string]any{"Action": action, "Item": item, "Confirmed": confirm})
+			if status != want {
+				t.Fatalf("%d %s", status, b)
+			}
+		}
+		post(bobAuth.Token, "create", true, 403)
+		post(aliceAuth.Token, "create", false, 400)
+		post(aliceAuth.Token, "create", true, 200)
+		post(aliceAuth.Token, "create", true, 409)
+		read := func() store.Schedule {
+			a, e := st.Schedules(cs.UserID)
+			if e != nil || len(a) != 1 {
+				t.Fatal(e, a)
+			}
+			return a[0]
+		}
+		item = read()
+		post(bobAuth.Token, "delete", true, 409)
+		item.Steps[1].Depends = 2
+		post(aliceAuth.Token, "edit", true, 403)
+		item.Steps[1].Depends = 1
+		item.Name = "更新后"
+		post(aliceAuth.Token, "edit", true, 200)
+		post(aliceAuth.Token, "edit", true, 409)
+		item = read()
+		if item.Name != "更新后" {
+			t.Fatal("edit lost")
+		}
+		post(aliceAuth.Token, "pause", false, 200)
+		item = read()
+		post(aliceAuth.Token, "resume", true, 200)
+		item = read()
+		item.Last = "2000-01-01"
+		if e := st.SaveSchedule(cs.UserID, item, false, nil); e != nil {
+			t.Fatal(e)
+		}
+		run, stop := context.WithCancel(ctx)
+		defer stop()
+		go srv.RunSchedules(run)
+		for range 200 {
+			item = read()
+			if len(item.History) > 0 {
+				tasks, e := st.Tasks(cs.UserID, "", item.History[0].Task)
+				if e != nil || len(tasks) != 1 {
+					t.Fatal(e)
+				}
+				if tasks[0].State == "completed" {
+					if tasks[0].Session != cs2.ID || tasks[0].Done != 2 || len(called) == 0 {
+						t.Fatal("missing second device AI turn")
+					}
+					post(aliceAuth.Token, "delete", false, 200)
+					day := time.Now().UTC().Format(time.DateOnly)
+					url := ts.URL + "/api/v1/monitor?from=" + day + "&to=" + day
+					for _, suffix := range []string{"&from=" + day, "&to=2000-01-01", "&extra=%ZZ"} {
+						if code, _ := doJSON(t, hc, "GET", url+suffix, aliceAuth.Token, nil); code != 400 {
+							t.Fatalf("invalid monitor query %q returned %d", suffix, code)
+						}
+					}
+					if status, data := doJSON(t, hc, "GET", ts.URL+"/api/v1/monitor?from=2000-01-01&to=2000-01-01", aliceAuth.Token, nil); status != 200 || strings.TrimSpace(string(data)) != "{}" {
+						t.Fatal(status, string(data))
+					}
+					if status, _ := doJSON(t, hc, "POST", url, aliceAuth.Token, map[string]any{"Model": "fixture", "Input": -1, "Cache": 0, "Output": 4}); status != 400 {
+						t.Fatal(status)
+					}
+					price := map[string]any{"Model": "fixture", "Input": 2, "Cache": 1, "Output": 4}
+					for _, token := range []string{bobAuth.Token, aliceAuth.Token, aliceAuth.Token} {
+						want := 200
+						if token == bobAuth.Token {
+							want = 400
+						}
+						if status, data := doJSON(t, hc, "POST", url, token, price); status != want {
+							t.Fatal(status, string(data))
+						}
+					}
+					if status, data := doJSON(t, hc, "GET", url, bobAuth.Token, nil); status != 200 || strings.TrimSpace(string(data)) != "{}" {
+						t.Fatal(status, string(data))
+					}
+					if status, data := doJSON(t, hc, "GET", url, aliceAuth.Token, nil); status != 200 || !bytes.Contains(data, []byte(`"Cost":0.000038`)) || !bytes.Contains(data, []byte(`"Success":1`)) {
+						t.Fatal(status, string(data))
+					}
+					if status, _ := doJSON(t, hc, "GET", url+"&owner=bob", aliceAuth.Token, nil); status != 400 {
+						t.Fatal(status)
+					}
+					pending := tasks[0]
+					pending.ID = "scheduled-cancel"
+					pending.Revision = 0
+					pending.Done = 0
+					pending.Session = cs.ID
+					if e := st.SaveTask(&pending, "paused", "fixture"); e != nil {
+						t.Fatal(e)
+					}
+					status, b := doJSON(t, hc, "POST", ts.URL+"/api/v1/tasks", aliceAuth.Token, map[string]any{"Action": "cancel", "ID": pending.ID, "Revision": pending.Revision})
+					if status != 200 || !bytes.Contains(b, []byte("cancelled")) {
+						t.Fatal(status, string(b))
+					}
+					stop()
+					for _, signal := range []string{"UP", "TIMEOUT", "report"} {
+						kind := "health_ai"
+						if signal == "report" {
+							kind = "report"
+						}
+						session := &store.ChatSession{ID: "probe_" + signal, DeviceID: paired.DeviceID, UserID: cs.UserID, Project: &store.Project{ID: "monitor", Name: "monitor", Root: workDir, Test: "echo " + signal, Model: "scheduled-model"}}
+						if e := st.CreateChatSession(ctx, session); e != nil {
+							t.Fatal(e)
+						}
+						item = store.Schedule{ID: "monitor-" + signal, Name: "巡检", Zone: "UTC", At: "08:00", CatchUp: true, Steps: []store.WorkflowStep{{Kind: kind, Session: session.ID}}}
+						post(bobAuth.Token, "create", true, 403)
+						post(aliceAuth.Token, "create", true, 200)
+						item = read()
+						item.Last = "2000-01-01"
+						if e := st.SaveSchedule(cs.UserID, item, false, nil); e != nil {
+							t.Fatal(e)
+						}
+						scan, cancel := context.WithCancel(ctx)
+						defer cancel()
+						go srv.RunSchedules(scan)
+						var result store.Task
+						for range 200 {
+							item = read()
+							if len(item.History) > 0 {
+								list, e := st.Tasks(cs.UserID, "", item.History[0].Task)
+								if e != nil || len(list) != 1 {
+									t.Fatal(e)
+								}
+								result = list[0]
+								if result.State == "completed" || result.State == "failed" {
+									break
+								}
+							}
+							time.Sleep(50 * time.Millisecond)
+						}
+						cancel()
+						post(aliceAuth.Token, "delete", false, 200)
+						if len(result.Plan) != 1 {
+							t.Fatal(result.Log)
+						}
+						switch signal {
+						case "UP":
+							if result.State != "completed" || result.Plan[0].Health != "up" || len(diagnoses) != 0 {
+								t.Fatal(result.Log)
+							}
+						case "TIMEOUT":
+							if result.State != "failed" || !strings.Contains(result.Plan[0].Summary, "done") || len(diagnoses) != 1 {
+								t.Fatal(result.Log)
+							}
+							today := time.Now().UTC().Format(time.DateOnly)
+							if status, data := doJSON(t, hc, "GET", ts.URL+"/api/v1/monitor?from="+today+"&to="+today, aliceAuth.Token, nil); status != 200 || !bytes.Contains(data, []byte(`"Priced":2`)) {
+								t.Fatal(status, string(data))
+							}
+							body := <-diagnoses
+							if strings.Contains(body, "scheduled-summary") || strings.Contains(body, "tools") || !strings.Contains(body, "TIMEOUT") {
+								t.Fatal("unexpected model context")
+							}
+						case "report":
+							if result.State != "completed" || !strings.Contains(result.Plan[0].Summary, "工作报告") || len(diagnoses) != 0 {
+								t.Fatal(result.Log)
+							}
+						}
+					}
+					return
+				}
+				if tasks[0].State == "failed" {
+					t.Fatal(tasks[0].Log)
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("schedule timeout")
+	})
+	t.Run("ProjectHTTP", func(t *testing.T) {
+		cs := &store.ChatSession{ID: "chat_fixture", DeviceID: paired.DeviceID, UserID: aliceAuth.User.ID, Project: &store.Project{ID: "project_fixture", Root: workDir, Name: "files"}}
+		if err := st.CreateChatSession(ctx, cs); err != nil {
+			t.Fatal(err)
+		}
+		call := func(token, tool, action, path string, want int) []byte {
+			t.Helper()
+			status, out := doJSON(t, hc, "POST", ts.URL+"/api/v1/sessions/"+cs.ID+"/tool-run", token, map[string]any{"tool": tool, "args": map[string]string{"path": path, "action": action, "content": "sample", "version": "missing"}})
+			if status != want {
+				t.Fatalf("%s %d %s", action, status, out)
+			}
+			return out
+		}
+		call(bobAuth.Token, proto.ToolProjectRead, "history", ".", 403)
+		call(aliceAuth.Token, proto.ToolProjectRead, "open", "../outside", 400)
+		call(aliceAuth.Token, proto.ToolProjectChange, "save", "sample.txt", 200)
+		call(aliceAuth.Token, proto.ToolProjectChange, "save", "sample.txt", 409)
+		var rows []struct{ Path string }
+		if json.Unmarshal(call(aliceAuth.Token, proto.ToolProjectRead, "history", ".", 200), &rows) != nil || len(rows) != 1 || rows[0].Path != "sample.txt" {
+			t.Fatal(rows)
+		}
+		initRepo := exec.Command("git", "init", "-b", "fixture")
+		initRepo.Dir = workDir
+		initRepo.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
+		if err := initRepo.Run(); err != nil {
+			t.Fatal(err)
+		}
+		call(bobAuth.Token, proto.ToolProjectRead, "git.status", ".", 403)
+		if !bytes.Contains(call(aliceAuth.Token, proto.ToolProjectRead, "git.status", ".", 200), []byte("sample.txt")) {
+			t.Fatal("missing git status")
+		}
+		call(aliceAuth.Token, proto.ToolProjectChange, "git.commit", ".", 409)
+	})
 	// Viewer forbidden on tools/run; whitelist rejects input.control on tools/run.
 	code, _ = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/tools/run", bobAuth.Token, map[string]any{
 		"tool": "fs.list", "args": map[string]any{"path": workDir},

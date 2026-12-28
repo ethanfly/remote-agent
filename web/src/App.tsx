@@ -1,3 +1,11 @@
+import { analysisDraft } from './terminalSelection'
+import { AgentCenter } from './AgentCenter'
+import { Projects } from './Projects'
+import { TaskCenter } from './TaskCenter'
+import { connectEvents } from './events'
+import { useHistory } from './useHistory'
+import { VirtualList, ToolOutput } from './VirtualList'
+import { usageText } from './stream'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import {
@@ -49,9 +57,12 @@ import {
 } from './Attachments'
 import { Markdown } from './Markdown'
 import { ModelsView } from './ModelsView'
+import { ProjectFiles } from './ProjectFiles'
+import { ProjectGit } from './ProjectGit'
 import { FilesView } from './FilesView'
 import { BatchExecModal, ReleaseHistoryModal } from './DeviceOps'
 import { ScreenControlModal } from './ScreenControlModal'
+import { WeixinSettings } from './WeixinSettings'
 import { AlertsSettings } from './AlertsSettings'
 import { saveBlobDownload } from './toolRunner'
 import type {
@@ -278,7 +289,8 @@ export default function App() {
   const [meta, setMeta] = useState<Meta | null>(null)
   const [user, setUser] = useState<User | null>(null)
   const [booting, setBooting] = useState(true)
-  const [tab, setTab] = useState<Tab>('console')
+  const [approvalTarget, setApprovalTarget] = useState(() => new URLSearchParams(location.hash.slice(1)).get('approval'))
+  const [tab, setTab] = useState<Tab>(approvalTarget ? 'approvals' : 'console')
   const [theme, setTheme] = useState<Theme>(readInitialTheme)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
@@ -336,9 +348,9 @@ export default function App() {
   }, [])
 
   const refreshApprovals = useCallback(async () => {
-    const list = await api.listApprovals()
+    const list = await api.listApprovals('', approvalTarget || '')
     setApprovals(list)
-  }, [])
+  }, [approvalTarget])
 
   const refreshSessions = useCallback(async (devId?: string) => {
     const list = await api.listSessions(devId)
@@ -372,22 +384,6 @@ export default function App() {
     [activeSessionId, activeDeviceId, refreshSessions, flash]
   )
 
-  const loadSessionDetail = useCallback(async (sid: string) => {
-    if (!sid) {
-      setMessages([])
-      setCalls([])
-      return
-    }
-    const detail = await api.getSession(sid)
-    setMessages((prev) => {
-      const pendingOpt = prev.filter(
-        (m) => m.id.startsWith('opt-') && !detail.messages.some((dm) => dm.role === 'user' && dm.content === m.content)
-      )
-      return pendingOpt.length ? [...detail.messages, ...pendingOpt] : detail.messages
-    })
-    setCalls(detail.tool_calls)
-  }, [])
-
   const autoCreatedSessionRef = useRef<string>('')
   useEffect(() => {
     const handler = (e: Event) => {
@@ -418,7 +414,10 @@ export default function App() {
     refreshDevices().catch(() => {})
     refreshModels().catch(() => {})
     refreshApprovals().catch(() => {})
-    const es = new EventSource('/api/v1/events', { withCredentials: true })
+    const es = connectEvents('/api/v1/events')
+    es.addEventListener('snapshot', () => {
+      void Promise.allSettled([refreshDevices(), refreshApprovals(), refreshModels()])
+    })
     es.addEventListener('device_status', (e) => {
       const payload = JSON.parse((e as MessageEvent).data) as {
         device_id: string
@@ -516,61 +515,13 @@ export default function App() {
     } else {
       setAgentBusy({ active: false, label: '' })
       setMemoryHint('')
-      loadSessionDetail(activeSessionId).catch(() => {})
+      setMessages([])
+      setCalls([])
     }
-    const es = new EventSource(`/api/v1/sessions/${activeSessionId}/events`, { withCredentials: true })
-    es.addEventListener('agent_start', (e) => {
-      const d = JSON.parse((e as MessageEvent).data) as { model_name?: string; model?: string }
-      setAgentBusy({ active: true, label: d.model_name || d.model || 'Agent' })
-      setMemoryHint('')
-    })
-    es.addEventListener('memory_recalled', (e) => {
-      const d = JSON.parse((e as MessageEvent).data) as { count?: number }
-      if (d.count) setMemoryHint(`已召回 ${d.count} 条 OpenViking 记忆`)
-    })
-    es.addEventListener('agent_done', () => {
-      setAgentBusy({ active: false, label: '' })
-      refreshSessions(activeDeviceId).catch(() => {})
-    })
-    es.addEventListener('session_updated', () => {
-      refreshSessions(activeDeviceId).catch(() => {})
-    })
-    es.addEventListener('message', (e) => {
-      const msg = JSON.parse((e as MessageEvent).data) as Message
-      setMessages((prev) => {
-        if (prev.some((m) => m.id === msg.id)) return prev
-        if (msg.role === 'user') {
-          const optIdx = prev.findIndex((m) => m.id.startsWith('opt-') && m.content === msg.content)
-          if (optIdx >= 0) {
-            const next = prev.slice()
-            next[optIdx] = msg
-            return next
-          }
-        }
-        return [...prev, msg]
-      })
-    })
-    es.addEventListener('tool_created', (e) => {
-      const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
-      setCalls((prev) => (prev.some((c) => c.id === tc.id) ? prev : [...prev, tc]))
-    })
-    es.addEventListener('tool_start', (e) => {
-      const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
-      setCalls((prev) => prev.map((c) => (c.id === tc.id ? { ...c, ...tc, output_text: '' } : c)))
-    })
-    es.addEventListener('tool_chunk', (e) => {
-      const ch = JSON.parse((e as MessageEvent).data) as { call_id: string; data: string }
-      setCalls((prev) =>
-        prev.map((c) => (c.id === ch.call_id ? { ...c, output_text: (c.output_text || '') + ch.data } : c))
-      )
-    })
-    es.addEventListener('tool_done', (e) => {
-      const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
-      setCalls((prev) => prev.map((c) => (c.id === tc.id ? tc : c)))
-    })
-    return () => es.close()
-  }, [user, activeSessionId, activeDeviceId, loadSessionDetail, refreshSessions])
 
+  }, [user, activeSessionId, activeDeviceId, refreshSessions])
+
+  const history = useHistory(user ? activeSessionId : '', activeDeviceId, setMessages, setCalls, setAgentBusy, setMemoryHint, refreshSessions)
   const pendingApprovals = useMemo(() => approvals.filter((a) => a.state === 'pending'), [approvals])
   const activeDevice = useMemo(() => devices.find((d) => d.id === activeDeviceId) || null, [devices, activeDeviceId])
 
@@ -766,6 +717,7 @@ export default function App() {
 
         {tab === 'console' ? (
           <ConsoleView
+            userId={user.id}
             meta={meta}
             device={activeDevice}
             models={models}
@@ -774,6 +726,7 @@ export default function App() {
             sessions={sessions}
             activeSessionId={activeSessionId}
             setActiveSessionId={setActiveSessionId}
+            history={history}
             messages={messages}
             calls={calls}
             agentBusy={agentBusy}
@@ -791,6 +744,7 @@ export default function App() {
           <main className="scroll-body">
             {tab === 'devices' && (
               <DevicesView
+                userId={user.id}
                 devices={devices}
                 refreshDevices={refreshDevices}
                 onSelectDevice={(id) => { handleSwitchDevice(id); setTab('console') }}
@@ -828,7 +782,8 @@ export default function App() {
                     <div className="page-desc">审查并批准需要授权的高风险远程操作</div>
                   </div>
                 </div>
-                <ApprovalsView approvals={approvals} onDecide={handleDecide} />
+                {approvalTarget && <button className="btn btn-ghost" onClick={() => { setApprovalTarget(null); window.history.replaceState(null, '', location.pathname + location.search) }}>查看全部审批</button>}
+                <ApprovalsView approvals={approvalTarget ? approvals.filter(a => a.id === approvalTarget) : approvals} onDecide={handleDecide} />
               </div>
             )}
             {tab === 'audit' && (
@@ -852,6 +807,7 @@ export default function App() {
                   onLogout={async () => { await api.logout(); setUser(null) }}
                   flash={flash}
                 />
+                <WeixinSettings key={user.id} devices={devices.filter(d => d.owner_id === user.id)} />
                 {user.role === 'admin' && <AlertsSettings flash={flash} />}
               </div>
             )}
@@ -1126,15 +1082,19 @@ type TimelineItem =
   | { kind: 'msg'; ts: number; data: Message }
   | { kind: 'call'; ts: number; data: ToolCallRecord }
 
+const TerminalPanel = React.lazy(() => import('./TerminalPanel'))
+
 function ConsoleView({
+  userId,
   meta,
   device,
   models,
-  selectedModelId,
+  selectedModelId: defaultModel,
   setSelectedModelId,
-  sessions,
+  sessions: allSessions,
   activeSessionId,
   setActiveSessionId,
+  history,
   messages,
   calls,
   agentBusy,
@@ -1148,6 +1108,7 @@ function ConsoleView({
   onJumpModels,
   flash,
 }: {
+  userId: string
   meta: Meta | null
   device: Device | null
   models: ModelProfile[]
@@ -1156,6 +1117,7 @@ function ConsoleView({
   sessions: ChatSession[]
   activeSessionId: string
   setActiveSessionId: (id: string) => void
+  history: ReturnType<typeof useHistory>
   messages: Message[]
   calls: ToolCallRecord[]
   agentBusy: { active: boolean; label: string }
@@ -1170,8 +1132,40 @@ function ConsoleView({
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
 }) {
   const hasLLM = models.length > 0 || Boolean(meta?.llm_configured)
+  const project = allSessions.find(s => s.id === activeSessionId)?.project
+  const sessions = allSessions.filter(s => s.project?.ID === project?.ID)
+  const selectedModelId = project?.Model || defaultModel
   const [mode, setMode] = useState<'chat' | 'tool'>(hasLLM ? 'chat' : 'tool')
   const [prompt, setPrompt] = useState('')
+  const [terminalDevice, setTerminalDevice] = useState('')
+  useEffect(() => setTerminalDevice(''), [device?.id])
+  function renderAnalyzableOutput(toolName: string, text: string) {
+    const output = renderOutputPretty(toolName, text)
+    if (toolName !== 'shell.exec' || !hasLLM) return output
+    return <div>
+      {output}
+      <button type="button" className="btn btn-sm"
+        onMouseDown={event => event.preventDefault()}
+        onClick={event => {
+          const selection = window.getSelection()
+          const pre = event.currentTarget.parentElement?.querySelector('pre')
+          if (!selection || !pre || !pre.contains(selection.anchorNode) || !pre.contains(selection.focusNode)) {
+            flash('请先选中本条命令的输出', 'info')
+            return
+          }
+          const range = selection.getRangeAt(0)
+          const prefix = range.cloneRange()
+          prefix.selectNodeContents(pre)
+          prefix.setEnd(range.startContainer, range.startOffset)
+          const draft = analysisDraft(pre.textContent ?? '', range.toString(), prefix.toString().length)
+          if (!draft) return flash('请选择 1 至 4096 字且不含私钥的输出', 'info')
+          setPrompt(previous => previous ? previous + '\n' + draft : draft)
+          setMode('chat')
+          requestAnimationFrame(() => textareaRef.current?.focus())
+          flash('已加入草稿，请检查敏感信息后发送', 'info')
+        }}>选中输出交给 AI 分析</button>
+    </div>
+  }
   const [tool, setTool] = useState('shell.exec')
   const [cmd, setCmd] = useState('git status')
   const [pathArg, setPathArg] = useState('')
@@ -1180,6 +1174,8 @@ function ConsoleView({
   const [newStr, setNewStr] = useState('')
   const [pattern, setPattern] = useState('')
   const [openCalls, setOpenCalls] = useState<Record<string, boolean>>({})
+  const [backupId, setBackupId] = useState('')
+  useEffect(() => setBackupId(''), [activeSessionId, selectedModelId])
   const [sending, setSending] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [previewAtt, setPreviewAtt] = useState<Attachment | null>(null)
@@ -1190,12 +1186,23 @@ function ConsoleView({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const endRef = useRef<HTMLDivElement>(null)
+
   const dragDepthRef = useRef(0)
 
   useEffect(() => {
     if (hasLLM) setMode((m) => m)
   }, [hasLLM])
+
+  useEffect(() => {
+    setPrompt('')
+    setCmd('git status')
+    setPathArg('')
+    setContentArg('')
+    setOldStr('')
+    setNewStr('')
+    setPattern('')
+    setPreviewAtt(null)
+  }, [project?.ID])
 
   // Reset composer attachments on session switch.
   useEffect(() => {
@@ -1209,20 +1216,16 @@ function ConsoleView({
   const timeline = useMemo<TimelineItem[]>(() => {
     const items: TimelineItem[] = []
     for (const m of messages) {
-      if (m.role === 'user' || (m.role === 'assistant' && m.content)) {
+      if (m.role === 'user' || (m.role === 'assistant' && (m.content || m.trace))) {
         items.push({ kind: 'msg', ts: m.created_at, data: m })
       }
     }
     for (const c of calls) {
       items.push({ kind: 'call', ts: c.created_at, data: c })
     }
-    items.sort((a, b) => a.ts - b.ts)
+    items.sort((a, b) => a.ts - b.ts || a.data.id.localeCompare(b.data.id))
     return items
   }, [messages, calls])
-
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [timeline.length, agentBusy.active, pendingAtts.length])
 
   // Auto-resize textarea
   useEffect(() => {
@@ -1330,7 +1333,7 @@ function ConsoleView({
   const createNewSession = useCallback(async () => {
     if (!device) return
     try {
-      const cs = await api.createSession(device.id, '新对话')
+      const cs = await api.createSession(device.id, '新对话', project ? activeSessionId : undefined)
       await refreshSessions()
       setActiveSessionId(cs.id)
       setPrompt('')
@@ -1339,7 +1342,7 @@ function ConsoleView({
     } catch (err) {
       flash((err as Error).message, 'err')
     }
-  }, [device, refreshSessions, setActiveSessionId, flash])
+  }, [device, refreshSessions, setActiveSessionId, flash, project, activeSessionId])
 
   useEffect(() => {
     if (!device) return
@@ -1390,7 +1393,7 @@ function ConsoleView({
 
   const ensureSession = async (): Promise<string> => {
     if (activeSessionId) return activeSessionId
-    const cs = await api.createSession(device.id, '新对话')
+    const cs = await api.createSession(device.id, '新对话', project ? activeSessionId : undefined)
     onAutoCreatedSession(cs.id)
     setActiveSessionId(cs.id)
     await refreshSessions()
@@ -1401,9 +1404,18 @@ function ConsoleView({
   const readyAtts = pendingAtts.filter((p) => !p.uploading && !p.error && p.attachment)
   const hasFailedAtts = pendingAtts.some((p) => p.error)
 
+  const sendTurn = async (sid: string, text: string, ids: string[], resume?: string) => {
+    const backup = models.find(m => m.id === backupId)
+    if (backup && !window.confirm('仅本次允许主模型故障时将会话历史、附件、记忆及工具结果发送至 ' + backup.model + '（' + backup.base_url + '）？')) {
+      throw new Error('已取消发送')
+    }
+    setBackupId('')
+    await api.postMessage(sid, text, selectedModelId || undefined, ids, backup, resume)
+  }
+
   const submitChat = async (text: string) => {
     const clean = text.trim()
-    if (sending) return
+    if (sending || agentBusy.active) return
     if (uploadingCount > 0) {
       flash('附件仍在上传中，请稍候...', 'info')
       return
@@ -1421,11 +1433,12 @@ function ConsoleView({
     setSending(true)
     const attIds = readyAtts.map((p) => p.attachment!.id)
     const attMeta: Attachment[] = readyAtts.map((p) => p.attachment!)
+    const optimisticId = `opt-${Date.now()}`
     const displayText = clean || (attMeta.some((a) => a.kind === 'image') ? '请查看我上传的图片。' : '请查看我上传的文件。')
     try {
       const sid = await ensureSession()
       const optMsg: Message = {
-        id: `opt-${Date.now()}`,
+        id: optimisticId,
         session_id: sid,
         role: 'user',
         content: displayText,
@@ -1434,17 +1447,15 @@ function ConsoleView({
       }
       setMessages((prev) => [...prev, optMsg])
       setAgentBusy({ active: true, label: models.find((m) => m.id === selectedModelId)?.name || 'Agent' })
-      await api.postMessage(sid, displayText, selectedModelId || undefined, attIds)
+      await sendTurn(sid, displayText, attIds)
 
       pendingAtts.forEach((p) => { if (p.previewUrl) URL.revokeObjectURL(p.previewUrl) })
       setPendingAtts([])
       rawFilesRef.current.clear()
       setPrompt('')
-      await refreshSessions()
-      window.setTimeout(() => {
-        setAgentBusy((cur) => (cur.active ? { active: false, label: '' } : cur))
-      }, 90000)
+      await refreshSessions().catch(() => {})
     } catch (err) {
+      setMessages(prev => prev.filter(m => m.id !== optimisticId))
       setAgentBusy({ active: false, label: '' })
       flash((err as Error).message, 'err')
     } finally {
@@ -1492,7 +1503,7 @@ function ConsoleView({
     { title: '代码搜索与分析', sub: '全局查找 TODO 或指定关键字并汇总', icon: <IconSearch size={15} />, q: '搜索当前工作目录里所有 TODO 注释并整理成清单' },
   ]
 
-  const canSend = !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && device.status === 'online'
+  const canSend = !agentBusy.active && !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && device.status === 'online'
 
   return (
     <div
@@ -1574,6 +1585,22 @@ function ConsoleView({
       </aside>
 
       <div className="console-main">
+        {device.owner_id === userId && device.policy.terminal_owner === userId && (
+          <div className="row">
+            {project || !device.policy.full_control || device.allowed_roots?.length !== 1 || device.allowed_roots[0] !== '*' ?
+              <span className="muted">受限工作区已禁用交互终端</span> :
+              device.paused || device.status !== 'online' || !device.capabilities?.includes('terminal.v1') ?
+                <span className="muted">设备离线、暂停或不支持交互终端</span> :
+                terminalDevice === device.id ? <React.Suspense fallback="加载终端…">
+                  <TerminalPanel key={device.id} device={device.id} dismiss={() => setTerminalDevice('')} analyze={draft => {
+                    setMode('chat')
+                    setPrompt(previous => previous ? previous + '\n' + draft : draft)
+                    flash('已加入草稿，请检查敏感信息后发送', 'info')
+                  }} />
+                </React.Suspense> :
+                <button className="btn btn-sm" onClick={() => setTerminalDevice(device.id)}>申请交互终端</button>}
+          </div>
+        )}
         {/* Subbar */}
         <div className="console-subbar">
           <div className="row" style={{ flexWrap: 'nowrap', minWidth: 0 }}>
@@ -1603,6 +1630,16 @@ function ConsoleView({
             </button>
           </div>
 
+          <Projects key={device.id} device={device} sessions={allSessions} active={project} models={models}
+            select={setActiveSessionId} refresh={refreshSessions} fail={message => flash(message, 'err')}
+            prepare={command => { setMode('tool'); setTool('shell.exec'); setCmd(command) }} />
+          {project && activeSessionId && <ProjectFiles key={activeSessionId} session={activeSessionId} />}
+          {project && activeSessionId && <ProjectGit key={'git-'+activeSessionId} session={activeSessionId} draft={text=>{
+            setMode('chat')
+            setPrompt(old=>old ? old+'\n'+text : text)
+            flash('已加入草稿，请检查敏感信息后发送','info')
+          }} />}
+          <TaskCenter key={JSON.stringify([activeSessionId, selectedModelId])} session={activeSessionId || ''} model={selectedModelId || ''} />
           <div className="seg">
             <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>
               <IconChat size={12} /> AI 对话
@@ -1614,8 +1651,13 @@ function ConsoleView({
         </div>
 
         {/* Timeline */}
-        <div className="console-scroll">
-          <div className="timeline">
+        <VirtualList key={history.generation} session={activeSessionId} rows={timeline} header={activeSessionId && (
+          <div className="row-between muted">
+            <span>{history.status} {history.error}</span>
+            {history.before && <button className="btn btn-sm" disabled={history.loading} onClick={history.older}>加载更早记录</button>}
+            <button className="btn btn-sm" disabled={history.loading} onClick={history.latest}>回到最新</button>
+          </div>
+        )} empty={<>
             {timeline.length === 0 && (
               <div className="hero-empty">
                 <div className="hero-status">
@@ -1668,7 +1710,7 @@ function ConsoleView({
               </div>
             )}
 
-            {timeline.map((item) => {
+        </>} renderRow={(item) => {
               if (item.kind === 'msg') {
                 const m = item.data
                 if (m.role === 'user') {
@@ -1711,6 +1753,26 @@ function ConsoleView({
                       </div>
                       <div className="msg-bubble msg-assistant">
                         <Markdown text={m.content} />
+                        {m.trace?.Context && <small style={{ overflowWrap: 'anywhere' }}>{m.trace.Context}</small>}
+                        {m.trace && !m.trace.Command && <details style={{ overflowWrap: 'anywhere', fontSize: 12 }}>
+                          <summary>本步 {m.trace.TotalMS} ms · 首字 {m.trace.FirstMS == null ? '—' : m.trace.FirstMS + ' ms'} · 请求详情</summary>
+                          准备（含上一步工具） {m.trace.PrepareMS} ms
+                          {m.trace.Attempts?.map(a => <p key={a.ID}>
+                            {a.Model} · {a.State} · {a.MS} ms<br />请求 ID {a.ID}<br />{usageText(a.Usage)}
+                          </p>)}
+                        </details>}
+                        {m.trace?.Resume && m.id === messages[messages.length - 1]?.id && m.session_id === activeSessionId && (
+                          <button className="btn btn-sm" disabled={sending || agentBusy.active} onClick={async () => {
+                            setSending(true)
+                            setAgentBusy({ active: true, label: '继续回答' })
+                            try {
+                              await sendTurn(activeSessionId, '', [], m.id)
+                            } catch (error) {
+                              setAgentBusy({ active: false, label: '' })
+                              flash((error as Error).message, 'err')
+                            } finally { setSending(false) }
+                          }}>用所选模型继续（仅文字）</button>
+                        )}
                       </div>
                       <div className="msg-hover-actions">
                         <button
@@ -1829,21 +1891,21 @@ function ConsoleView({
                           <pre className="tool-args-pre">{argsDetail}</pre>
                         </>
                       )}
+                      {c.output_pending && <ToolOutput call={c} render={renderAnalyzableOutput} />}
                       {c.error_text && (
                         <div className="alert alert-err" style={{ marginTop: 8, marginBottom: 0 }}>{c.error_text}</div>
                       )}
                       {c.output_text && (
                         <>
                           <div className="tool-label-sm"><span>输出结果</span></div>
-                          {renderOutputPretty(c.tool, c.output_text)}
+                          {renderAnalyzableOutput(c.tool, c.output_text)}
                         </>
                       )}
                     </>
                   )}
                 </div>
               )
-            })}
-
+            }}>
             {agentBusy.active && (
               <div className="thinking-row">
                 <div className="avatar avatar-ai"><BrandMark size={18} /></div>
@@ -1853,9 +1915,7 @@ function ConsoleView({
                 </div>
               </div>
             )}
-            <div ref={endRef} />
-          </div>
-        </div>
+        </VirtualList>
 
         {/* Bottom composer */}
         <div className="composer-dock">
@@ -1905,7 +1965,7 @@ function ConsoleView({
                 placeholder={
                   device.status !== 'online'
                     ? `${device.name} 当前离线，请先启动电脑端 agentd...`
-                    : `给 ${device.name} 下达任务，或直接粘贴 / 拖入截图与文件...`
+                    : `给 ${device.name} 下达任务或输入 /context、/compact、/clear`
                 }
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
@@ -1918,6 +1978,10 @@ function ConsoleView({
                 }}
               />
 
+              {models.length > 1 && <select aria-label="本次备用模型" style={{ maxWidth: '100%' }} value={backupId} onChange={e => setBackupId(e.target.value)}>
+                <option value="">本次不启用备用模型</option>
+                {models.filter(m => m.id !== selectedModelId).map(m => <option key={m.id} value={m.id}>备用 · {m.name}（发送时确认）</option>)}
+              </select>}
               <div className="composer-toolbar">
                 <div className="composer-tools-left">
                   <button
@@ -1941,7 +2005,7 @@ function ConsoleView({
                   {models.length > 0 ? (
                     <div className="model-chip-select" title="选择本次对话使用的模型">
                       <IconCpu size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                      <select value={selectedModelId} onChange={(e) => setSelectedModelId(e.target.value)}>
+                      <select disabled={!!project} value={selectedModelId} onChange={(e) => setSelectedModelId(e.target.value)}>
                         {models.map((m) => (
                           <option key={m.id} value={m.id}>{m.name}</option>
                         ))}
@@ -1952,6 +2016,14 @@ function ConsoleView({
                   )}
                 </div>
 
+                {agentBusy.active ? (
+                  <button type="button" className="btn btn-danger" disabled={sending || !activeSessionId}
+                    onClick={() => api.stopTurn(activeSessionId).then(({ cancelled }) => {
+                      if (!cancelled) setAgentBusy({ active: false, label: '' })
+                    }).catch(err => flash(err.message, 'err'))}>
+                    停止
+                  </button>
+                ) : (
                 <button
                   type="submit"
                   className={`send-btn ${canSend ? 'ready' : ''}`}
@@ -1960,6 +2032,7 @@ function ConsoleView({
                 >
                   {uploadingCount > 0 ? <IconRefresh size={17} className="spin" /> : <IconArrowUp size={19} />}
                 </button>
+                )}
               </div>
             </form>
           ) : (
@@ -2073,6 +2146,7 @@ function ConsoleView({
 }
 
 function DevicesView({
+  userId,
   devices,
   refreshDevices,
   onSelectDevice,
@@ -2087,6 +2161,7 @@ function DevicesView({
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
   userRole: string
   serverVersion: string
+  userId: string
   inputGrants?: Record<string, InputGrant | null>
 }) {
   const [showPair, setShowPair] = useState(false)
@@ -2546,6 +2621,7 @@ function DevicesView({
                 </div>
               )}
 
+              {d.owner_id === userId && <AgentCenter key={d.id} device={d} />}
               {d.policy?.full_control && (
                 <div style={{ marginTop: 10 }}>
                   <span className="pill pill-critical">完全控制已开启 · 危险操作免授权</span>
@@ -2711,6 +2787,7 @@ function DevicesView({
 
       {editing && (
         <DeviceSettingsModal
+          isOwner={editing.owner_id === userId}
           device={editing}
           groups={allGroups}
           onClose={() => setEditing(null)}
@@ -2864,7 +2941,7 @@ function PublishAgentModal({
         <div className="row" style={{ gap: 10, marginTop: 14 }}>
           <div className="field" style={{ flex: 1, marginBottom: 0 }}>
             <label>版本号</label>
-            <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder={serverVersion ? serverVersion.replace(/^v/, '') : '1.4.0'} />
+            <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder={serverVersion ? serverVersion.replace(/^v/, '') : '1.8.0'} />
           </div>
           <div className="field" style={{ width: 120, marginBottom: 0 }}>
             <label>平台</label>
@@ -2904,6 +2981,7 @@ function PublishAgentModal({
 }
 
 function DeviceSettingsModal({
+  isOwner,
   device,
   groups = [],
   onClose,
@@ -2912,6 +2990,7 @@ function DeviceSettingsModal({
 }: {
   device: Device
   groups?: string[]
+  isOwner: boolean
   onClose: () => void
   onSaved: () => void
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
@@ -3014,6 +3093,14 @@ function DeviceSettingsModal({
           </label>
         </div>
 
+        {isOwner && <label className="toggle">
+          <div>允许本人申请交互终端
+            <div className="muted">每个会话需本机单独确认，最长 5 分钟。受限目录和不支持终端的设备无法连接。</div>
+          </div>
+          <input type="checkbox" checked={policy.terminal_owner === device.owner_id}
+            disabled={!policy.terminal_owner && (!policy.full_control || rootsText.trim() !== '*')}
+            onChange={e => setPolicy({ ...policy, terminal_owner: e.target.checked ? device.owner_id : '' })} />
+        </label>}
         <div className={`card ${policy.full_control ? 'dimmed' : ''}`} style={{ padding: '6px 14px' }}>
           <label className="toggle">
             <span>自动放行只读操作（read / list / grep / glob / 截屏，可被下方截屏策略单独约束）</span>
@@ -3056,6 +3143,10 @@ function DeviceSettingsModal({
             </div>
             <input type="checkbox" checked={Boolean(policy.screen_capture_owner_only)} onChange={(e) => setPolicy({ ...policy, screen_capture_owner_only: e.target.checked })} />
           </label>
+          {isOwner && <label className="toggle">
+            <div>启用 Agent 中心<div className="muted">仅设备所有者可刷新本机安装状态和 CLI 版本</div></div>
+            <input type="checkbox" checked={policy.agent_center_owner === device.owner_id} onChange={e => setPolicy({ ...policy, agent_center_owner: e.target.checked ? device.owner_id : '' })} />
+          </label>}
           <label className="toggle">
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}><IconMouse size={14} /> 允许远程键鼠控制（allow_remote_input）</div>
