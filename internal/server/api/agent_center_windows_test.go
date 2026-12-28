@@ -2,8 +2,12 @@ package api_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -97,7 +101,7 @@ func TestAgentCenter(t *testing.T) {
 	cli := wsclient.New(&agentcfg.Config{
 		ServerURL: ts.URL, DeviceID: paired.DeviceID, DeviceName: "AgentPC", AllowedRoots: []string{workDir},
 	}, paired.DeviceToken, "1.4.0", g, ex, wsclient.Hooks{ConfirmLocal: func(call proto.ToolCallPayload, _ proto.RiskLevel, _ string) bool {
-		return call.Tool == proto.AgentChat
+		return call.Tool == proto.AgentChat || call.Tool == proto.AgentInstall && strings.Contains(string(call.Args), "9.8.7")
 	}}, nil)
 	go func() { _ = cli.Run(agentCtx) }()
 	waitOnline(t, h, paired.DeviceID, true)
@@ -164,6 +168,51 @@ func TestAgentCenter(t *testing.T) {
 	}
 	t.Setenv("USERPROFILE", workDir)
 	t.Setenv("HOME", workDir)
+	t.Setenv("REMOTE_AGENT_INSTALL_PUBLIC_KEY", "")
+	preview := map[string]any{"Provider": "codex"}
+	for _, tc := range []struct {
+		token  string
+		body   any
+		want   int
+		status string
+	}{
+		{opAuth.Token, preview, 403, ""},
+		{ownerAuth.Token, map[string]string{"Provider": "pi", "url": "forbidden"}, 400, ""},
+		{ownerAuth.Token, preview, 200, "unconfigured"},
+		{ownerAuth.Token, map[string]any{"Provider": "codex", "Apply": true, "Version": "1.2.3", "SHA256": strings.Repeat("a", 64)}, 200, "failed"},
+	} {
+		code, data := doJSON(t, hc, "POST", base+"/agents/install", tc.token, tc.body)
+		if code != tc.want || !strings.Contains(string(data), tc.status) {
+			t.Fatal(code, string(data))
+		}
+	}
+	pkg := filepath.Join(workDir, ".remote-agent", "packages", "codex")
+	if err := os.MkdirAll(pkg, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fake, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := ed25519.NewKeyFromSeed(make([]byte, 32))
+	t.Setenv("REMOTE_AGENT_INSTALL_PUBLIC_KEY", hex.EncodeToString(key.Public().(ed25519.PublicKey)))
+	digest := fmt.Sprintf("%x", sha256.Sum256(fake))
+	manifest, _ := json.Marshal(map[string]string{"Provider": "codex", "Platform": runtime.GOOS + "/" + runtime.GOARCH, "Version": "9.8.7", "SHA256": digest})
+	for name, data := range map[string][]byte{"codex.exe": fake, "release.json": manifest, "release.sig": ed25519.Sign(key, manifest)} {
+		if err := os.WriteFile(filepath.Join(pkg, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkPackage := func(body any, want string) {
+		t.Helper()
+		code, data := doJSON(t, hc, "POST", base+"/agents/install", ownerAuth.Token, body)
+		if code != 200 || !strings.Contains(string(data), want) || strings.Contains(string(data), "private") {
+			t.Fatal(code, string(data))
+		}
+	}
+	checkPackage(preview, "ready")
+	checkPackage(map[string]any{"Provider": "codex", "Apply": true, "Version": "9.8.7", "SHA256": digest}, "recheck")
+	checkPackage(preview, "installed")
 	chat := map[string]string{"Root": workDir, "Provider": "codex", "Key": "native-test-001", "Action": "start", "Prompt": "test $(literal)"}
 	post := func(token string, want int) map[string]any {
 		t.Helper()
@@ -345,6 +394,7 @@ func TestAgentCenter(t *testing.T) {
 	reconnected := wsclient.New(&agentcfg.Config{ServerURL: ts.URL, DeviceID: paired.DeviceID, DeviceName: "AgentPC", AllowedRoots: []string{workDir}}, paired.DeviceToken, "1.4.0", g, ex, wsclient.Hooks{}, nil)
 	go func() { _ = reconnected.Run(reconnectCtx) }()
 	waitOnline(t, h, paired.DeviceID, true)
+	checkPackage(preview, "installed")
 	probe(ownerAuth.Token, 200)
 	history(ownerAuth.Token, 200)
 	chat["Key"] = "native-test-001"

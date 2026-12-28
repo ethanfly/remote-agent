@@ -79,6 +79,23 @@ func (te *ToolError) Error() string { return te.Message }
 
 func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk ChunkCallback) (json.RawMessage, *int, bool, error) {
 	switch call.Tool {
+	case proto.AgentPreview, proto.AgentInstall:
+		var q localagents.InstallRequest
+		apply := call.Tool == proto.AgentInstall
+		allowed := func() bool { return call.RequesterID != "" && call.RequesterID == e.guard.Policy().AgentCenterOwner }
+		if !allowed() || json.Unmarshal(call.Args, &q) != nil || !q.Valid(apply) {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "installation disabled"}
+		}
+		result := localagents.Install(ctx, q, apply, allowed, func(stage string) {
+			if onChunk != nil {
+				onChunk("stdout", stage)
+			}
+		})
+		if !allowed() || ctx.Err() != nil {
+			return nil, nil, false, &ToolError{Code: "cancelled", Message: "installation interrupted"}
+		}
+		raw, err := json.Marshal(result)
+		return raw, nil, false, err
 	case proto.AgentChat:
 		var q localagents.Chat
 		roots := e.guard.Roots()

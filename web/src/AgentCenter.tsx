@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { AgentInstall } from './AgentInstall'
 import { AgentHistory } from './AgentHistory'
 import { inventoryState } from './inventoryState'
 import { req } from './api'
@@ -60,6 +61,9 @@ function Inventory({ device, reason }: { device: Device; reason: string }) {
           {!reason && (device.capabilities?.includes('agents.history')
             ? <button className="btn" onClick={() => setSelected(selected === key ? undefined : key as keyof typeof providers)}>{selected === key ? '收起历史' : device.capabilities?.includes('agents.chat') ? '原生对话与历史' : '历史会话' }</button>
             : <div>更新执行端后可查看历史</div>)}
+          {!reason && (device.capabilities?.includes('agents.install') && device.capabilities.includes('agents.preview')
+            ? <AgentInstall device={id} provider={key} installed={() => void refresh()} />
+            : <div>更新执行端后可检查安装包</div>)}
         </article>
       })}
     </div>

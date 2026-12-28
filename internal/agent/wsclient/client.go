@@ -497,7 +497,7 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 		return
 	}
 
-	if call.Tool == proto.AgentHistory || call.Tool == proto.AgentChat {
+	if call.Tool == proto.AgentPreview || call.Tool == proto.AgentInstall || call.Tool == proto.AgentHistory || call.Tool == proto.AgentChat {
 		var scope struct{ Device string }
 		if json.Unmarshal(call.Args, &scope) != nil || scope.Device != c.cfg.DeviceID {
 			sendErr("denied", "wrong device", nil)
@@ -547,7 +547,7 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 			sendErr("denied", "remote input.control denied: no active local control grant (start control from screen preview; may be expired or emergency-stopped)", nil)
 			return
 		}
-	} else if call.Tool == proto.AgentChat || requireLocal && (localRisk == proto.RiskHigh || localRisk == proto.RiskCritical) {
+	} else if call.Tool == proto.AgentInstall || call.Tool == proto.AgentChat || requireLocal && (localRisk == proto.RiskHigh || localRisk == proto.RiskCritical) {
 		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, localRisk, reason) {
 			sendErr("denied", "local policy requires on-device confirmation for "+string(localRisk)+" operation: "+reason, nil)
 			return

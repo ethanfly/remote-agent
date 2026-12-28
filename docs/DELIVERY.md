@@ -306,3 +306,26 @@ node --test web/stream.test.mjs web/performance.test.mjs
 | 浏览与管理 | web/src/AgentHistory.tsx 按时间和置顶排序，搜索标题、别名、目录或摘要，筛选归档状态。选择详情后置顶、重命名或归档，再查询核对。标记写入现有 system_settings，按用户、设备、Agent、会话隔离，无 DDL，厂商数据只读 | TestAgentCenter 验证 21 条消息分两页、标记重复保存、归档和别名检索。列表和详情每页 20 条，单条文本截至约 16 KiB。每请求最多汇总 1000 个会话，SQLite 每库先取最新 1000 条，达到上限有提示。规则脱敏无法识别所有自然语言中的秘密 |
 
 npm.cmd --prefix web run build、node --test web/*.test.mjs（10 项，含授权目录和能力变化清理状态）、go vet ./... 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块缓存写入提示拒绝访问。go test ./... 仅 TestScreenCapturePrimary 与 TestEndToEndControlPlaneAndDaemon 因 Windows BitBlt 截屏失败和 HTTP 502 失败，见 bin/history-all.log。仅排除这两项后通过，见 bin/history-rest.log。版本号沿用当前里程碑。真实六家安装和历史、Linux 实机、手机浏览器、交互桌面、PostgreSQL、超大历史性能及手工审批待验。
+
+
+## 1.7install 六种 Agent 安装与升级 · 2026-12-28
+
+| 验收项 | 实现与操作 | 验证和边界 |
+| --- | --- | --- |
+| 六卡片预览 | web/src/AgentCenter.tsx、AgentInstall.tsx。设备所有者启用 Agent 中心，展开安装 / 升级 → 预览安装包，检查平台、固定版本、SHA256、渠道和登录指引 | TestSignedInstall 六种临时目录夹具。所有渠道默认待配置，旧端提示更新，缺少签名或公钥无法安装 |
+| 来源及依赖 | internal/agent/localagents/install.go 校验 Ed25519、提供商、系统和 CPU、PE/ELF 头、文件类型、1 GiB 上限及 SHA256。本机批准后隔离目录运行 --version 检查启动依赖，单次 3 秒 | 假执行器覆盖篡改、签名缺失、错误版本、清单变化。仅支持 amd64/arm64 独立原生 CLI。运行时依赖通过启动复检，未逐库枚举 |
+| 授权与审计 | internal/server/api/agent_install.go 的 POST /api/v1/devices/{id}/agents/install 经 runner、guard、wsclient、executor。预览走读审批，安装走高风险审批且强制本机确认，Windows 托盘或 Linux 图形会话 /usr/bin/zenity。审核版本与散列后同意。无可用确认界面则拒绝 | TestAgentCenter 本地 HTTP、SQLite、WS、Windows 假 Codex 验证共享用户 403、URL 400、完全控制本机拒绝、预览、安装、复检和重连。审计记录固定状态，进度只传阶段 |
+| 进度、取消与恢复 | installStream.ts 增量解析 NDJSON。可取消，设备执行最多 2 分钟，浏览器 3 分钟，另受策略时限约束。失败或断线后重新检查再确认。按 Agent 互斥，版本目录暂存后重命名，最终复检失败退回，probe.go 和对话优先使用签名有效的最高托管版本 | web/install.test.mjs 验证分片、日志过滤、断线。TestSignedInstall 验证重入拒绝、取消、幂等、失败后重试、升级保留旧版本。取消后用重新检查确认最终状态 |
+
+管理员核实官方来源、版本和发行签名后预置独立文件。给 agentd 进程配置 REMOTE_AGENT_INSTALL_PUBLIC_KEY 为 Ed25519 公钥的 64 位十六进制字符串。以执行端用户主目录为基准，在 `.remote-agent/packages/<provider>/` 放置下表文件及 release.json、release.sig。JSON 字段 Provider 使用下表 ID，Platform 取 windows/amd64、windows/arm64、linux/amd64 或 linux/arm64，Version 为三段数字，SHA256 为二进制文件的 64 位小写十六进制摘要。release.sig 为管理员对 JSON 原始字节的 Ed25519 签名（64 字节二进制）。安装到同目录 `installed/<Version>/`，保留公钥以供后续核验。Linux 文件和父目录需禁止组及其他用户写入。登录时在本机使用该目录下的 CLI。
+
+| Agent | provider | Windows / Linux 文件 | 当前渠道 |
+| --- | --- | --- | --- |
+| Pi | pi | pi.exe / pi | 待提供签名独立包，npm 多文件分发未覆盖 |
+| Codex | codex | codex.exe / codex | 待配置，Windows 假包链路通过 |
+| Claude Code | claude | claude.exe / claude | 待配置 |
+| OpenCode | opencode | opencode.exe / opencode | 待配置 |
+| Antigravity CLI | antigravity | agy.exe / agy | 待配置 |
+| Valimart | valimart | valimart.exe / valimart | 待企业管理员核验并签名独立包 |
+
+本地 npm.cmd --prefix web run build、node --test web/*.test.mjs（12 项）、go vet ./... 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录 Go 版本缓存写入被拒。go test ./... 仅 TestScreenCapturePrimary 与 TestEndToEndControlPlaneAndDaemon 因 BitBlt 截屏及 HTTP 502 失败（bin/install-all.log）。仅排除这两项后通过（bin/install-rest.log）。沿用现有策略与审计表，无 DDL，版本元数据留至里程碑。六家真实发行物、真实登录、手机浏览器、Windows 托盘、Linux 桌面、ARM64、PostgreSQL 待验。未内置未经验证的官方版本或下载地址。

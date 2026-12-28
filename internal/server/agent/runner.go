@@ -225,6 +225,16 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 
 type nativeStream struct{}
 
+func (c *Coordinator) InstallAgent(ctx context.Context, u *store.User, d *store.Device, args json.RawMessage, apply bool, emit func(string)) (*store.ToolCallRecord, error) {
+	tool := proto.AgentPreview
+	if apply {
+		tool = proto.AgentInstall
+	}
+	return c.executeValidated(context.WithValue(ctx, nativeStream{}, emit), u, d, "", tool, args, "")
+}
+func agentTool(tool string) bool {
+	return tool == proto.AgentPreview || tool == proto.AgentInstall || tool == proto.AgentProbe || tool == proto.AgentHistory || tool == proto.AgentChat
+}
 func (c *Coordinator) AgentChat(ctx context.Context, u *store.User, d *store.Device, args json.RawMessage, id string, emit func(string)) (*store.ToolCallRecord, error) {
 	return c.executeValidated(context.WithValue(ctx, nativeStream{}, emit), u, d, "", proto.AgentChat, args, id)
 }
@@ -240,7 +250,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	// Refresh device policy from store so live changes (e.g. full_control) apply mid-turn.
 	if latest, err := c.store.GetDeviceByID(parentCtx, device.ID); err == nil && latest != nil {
 		device = latest
-	} else if tool == proto.AgentProbe || tool == proto.AgentHistory || tool == proto.AgentChat {
+	} else if agentTool(tool) {
 		return nil, errors.New("cannot verify device")
 	} else if parentCtx.Value(wechatApproval{}) != nil {
 		return nil, errors.New("无法核验微信设备权限")
@@ -281,7 +291,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	// Hard policy gates (cannot be bypassed by FullControl or approval tokens).
 	policyDeny := ""
 	switch tool {
-	case proto.AgentProbe, proto.AgentHistory, proto.AgentChat:
+	case proto.AgentProbe, proto.AgentHistory, proto.AgentChat, proto.AgentPreview, proto.AgentInstall:
 		if device.OwnerID != user.ID || device.Policy.AgentCenterOwner != user.ID || device.RevokedAt != 0 || device.Paused {
 			policyDeny = "agent center disabled"
 		}
@@ -474,13 +484,13 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	var chunkMu sync.Mutex
 	var liveOut strings.Builder
 	onChunk := func(ch proto.ToolChunkPayload) {
-		if tool == proto.AgentChat {
+		if tool == proto.AgentChat || tool == proto.AgentInstall || tool == proto.AgentPreview {
 			if emit, ok := parentCtx.Value(nativeStream{}).(func(string)); ok {
 				emit(ch.Data)
 			}
 			return
 		}
-		if tool == proto.AgentProbe || tool == proto.AgentHistory || tool == proto.AgentChat {
+		if agentTool(tool) {
 			return
 		}
 		chunkMu.Lock()
@@ -499,7 +509,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		timeoutMS = 25000
 	}
 	var requesterID string
-	if tool == proto.AgentProbe || tool == proto.AgentHistory || tool == proto.AgentChat {
+	if agentTool(tool) {
 		requesterID = user.ID
 	}
 	outcome, err := c.hub.CallTool(callCtx, device.ID, proto.ToolCallPayload{
@@ -544,7 +554,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		rec.OutputText = liveOut.String()
 		rec.ExitCode = outcome.Error.ExitCode
 		rec.ErrorText = outcome.Error.Message
-		if tool == proto.AgentProbe || tool == proto.AgentHistory || tool == proto.AgentChat {
+		if agentTool(tool) {
 			rec.ErrorText = "agent probe failed"
 		}
 		rec.FinishedAt = finishedAt
@@ -555,8 +565,11 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 
 	rec.RawOutput = outcome.Result.Output
 	outputStr := string(outcome.Result.Output)
-	if tool == proto.AgentProbe || tool == proto.AgentHistory || tool == proto.AgentChat {
+	if agentTool(tool) {
 		outputStr = "agent inventory checked"
+		if tool == proto.AgentInstall || tool == proto.AgentPreview {
+			outputStr = "agent package checked"
+		}
 		if tool == proto.AgentChat {
 			outputStr = "native chat completed"
 		}
@@ -571,6 +584,19 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		}
 	}
 	rec.Status = proto.CallStatusSucceeded
+	if tool == proto.AgentInstall || tool == proto.AgentPreview {
+		var result struct{ Status string }
+		_ = json.Unmarshal(rec.RawOutput, &result)
+		switch result.Status {
+		case "ready", "installed", "unconfigured", "integrity", "busy", "denied", "changed", "storage", "occupied", "dependency", "home":
+			outputStr = "agent package: " + result.Status
+		default:
+			outputStr = "invalid package response"
+		}
+		if tool == proto.AgentInstall && result.Status != "installed" {
+			rec.Status = proto.CallStatusFailed
+		}
+	}
 	rec.OutputText = outputStr
 	rec.ExitCode = outcome.Result.ExitCode
 	rec.FinishedAt = finishedAt

@@ -219,6 +219,9 @@ func scan(ctx context.Context, platform, home string, system []string, check fun
 			paths = append(paths, filepath.Join(dir, name))
 		}
 		paths = append(paths, npmEntries(d.ID, platform, home, system)...)
+		if managed, _ := managedCLI(ctx, home, d.ID); managed != "" {
+			paths = append([]string{managed}, paths...)
+		}
 		card := Card{ID: d.ID}
 		for _, source := range storage(d) {
 			p := filepath.Join(home, source)

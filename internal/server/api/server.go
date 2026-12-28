@@ -219,6 +219,7 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Get("/devices/{id}/grants", s.handleListGrants)
 			pr.Post("/devices/{id}/grants", s.handleUpsertGrant)
 			pr.Delete("/devices/{id}/grants/{userID}", s.handleDeleteGrant)
+			pr.Post("/devices/{id}/agents/install", s.handleAgentInstall)
 			pr.Post("/devices/{id}/agents/probe", s.handleAgentProbe)
 			pr.Post("/devices/{id}/agents/history", s.handleAgentHistory)
 			pr.Post("/devices/{id}/agents/chat", s.handleNative)

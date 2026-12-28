@@ -52,7 +52,7 @@ var ScreenCaptureHook func(a proto.ScreenCaptureArgs) (img image.Image, monitors
 func (e *Executor) Capabilities() []string {
 	caps := proto.ToolsForPlatform(runtime.GOOS)
 	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
-		caps = append(caps, proto.AgentProbe, proto.AgentHistory, proto.AgentChat)
+		caps = append(caps, proto.AgentProbe, proto.AgentHistory, proto.AgentChat, proto.AgentPreview, proto.AgentInstall)
 	}
 	return caps
 }

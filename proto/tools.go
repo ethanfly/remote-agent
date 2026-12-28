@@ -1,5 +1,7 @@
 package proto
 
+const AgentInstall = "agents.install"
+const AgentPreview = "agents.preview"
 const AgentChat = "agents.chat"
 
 const AgentHistory = "agents.history"

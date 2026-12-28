@@ -396,6 +396,10 @@ func ClassifyRisk(tool string, args json.RawMessage) (proto.RiskLevel, string) {
 		}
 		return proto.RiskMedium, "executes shell command"
 
+	case proto.AgentInstall:
+		return proto.RiskHigh, "安装签名 CLI 并运行版本检查，请核对版本及 SHA256"
+	case proto.AgentPreview:
+		return proto.RiskMedium, "检查本机签名安装包"
 	case proto.AgentChat:
 		return proto.RiskHigh, "Native agent may run tools and access local data. Verify project, model and prompt."
 	case proto.AgentHistory:
@@ -427,7 +431,7 @@ func NeedsApproval(tool string, risk proto.RiskLevel, policy proto.DevicePolicy)
 		return true, policy.RequireLocalHighRisk
 	}
 	switch tool {
-	case proto.AgentProbe, proto.AgentHistory:
+	case proto.AgentProbe, proto.AgentHistory, proto.AgentPreview:
 		return !policy.AutoApproveRead, false
 	case proto.ToolFSRead, proto.ToolFSList, proto.ToolSearchGlob, proto.ToolSearchGrep, proto.ToolFSReadBase64:
 		return !policy.AutoApproveRead, false
