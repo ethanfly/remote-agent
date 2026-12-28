@@ -22,7 +22,7 @@ func main() {
 	dir := ".codex/sessions"
 	var header, message any
 	checkResume := func() {
-		if !strings.Contains(args, "--model demo") {
+		if !strings.Contains(args, "--model demo") && !strings.HasPrefix(args, "--mode rpc") && !strings.HasPrefix(args, "-p ") {
 			return
 		}
 		_, err := os.Stat(filepath.Join(dir, "session.jsonl"))
@@ -38,6 +38,9 @@ func main() {
 		var req map[string]string
 		if decoder.Decode(&req) != nil || req["type"] != "prompt" || (req["message"] != "test $(literal)" && req["message"] != "wait") {
 			os.Exit(1)
+		}
+		if !strings.Contains(args, "--model") && os.Getenv("WX_TEST_DEFAULT_MODEL") == "1" {
+			args += " --model demo"
 		}
 		if args != "--mode rpc --no-tools --no-extensions --no-skills --no-prompt-templates --model demo" && args != "--mode rpc --no-tools --no-extensions --no-skills --no-prompt-templates --session "+filepath.Join(cwd, dir, "session.jsonl")+" --model demo" {
 			os.Exit(1)
@@ -61,6 +64,9 @@ func main() {
 			dir = ".claude/projects"
 			checkResume()
 			base := "-p --verbose --output-format stream-json --include-partial-messages"
+			if !strings.Contains(args, "--model") && os.Getenv("WX_TEST_DEFAULT_MODEL") == "1" {
+				args += " --model demo"
+			}
 			if args != base+" --model demo" && args != base+" --resume "+id+" --model demo" {
 				os.Exit(1)
 			}

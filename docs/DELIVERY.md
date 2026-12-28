@@ -1,5 +1,20 @@
 # Remote Agent 交付记录
 
+## channels-review · 2026-12-28
+
+| 范围 | 操作与本地证据 |
+| --- | --- |
+| wx-core | internal/server/weixin/message_test.go 与 api/weixin_http_test.go 使用本地 HTTP 模拟扫码、轮询、上下文回复和重放。最大 uint64 消息 ID 的字符串和数字形式均保留精度。 |
+| wx-chat | web/src/WeixinSettings.tsx 增加选设备、切换与继续指引。设置 → 机器人渠道 → 个人微信，选择本人设备扫码、私聊配对、网页核对并选项目。pairMock 调用相同 API，testWeixinChat 验证 Remote Agent、长答、停止和审批。 |
+| agents-index | 设备详情启用中心后按项目查看历史和管理别名。TestProbeLayouts、TestHistory、TestAgentCenter 覆盖探测、六家样例、共享用户拒绝与历史管理。详见 [矩阵](AGENT-MATRIX.md)。 |
+| agents-chat、agents-more | TestAgentCenter/NativeWeixin 在 Windows 经模拟 iLink → Go HTTP → SQLite → WS → 假 CLI。发送「设备」「切换 1」「Agent列表」，逐家切换后发送两轮，12 轮均经审批并收到 hello。Codex 另测「新建」「继续 2」。每轮重复相同 ID、其他发送者停止和审批中切换均未产生第二个审批。TestChat、TestACP 单独核对指定 ID、取消和重开。 |
+| 撤权 | internal/server/api/weixin_chat.go 在加密映射中保留原授权会话，列表、切换、执行和回复前复核。旧派生会话按同设备同项目完整配置匹配，配置变化可能需重新授权。关闭中心后继续与发送均拒绝，恢复中心后删除原授权会话，派生会话仍被拒绝。无 DDL，沿用 1.6.0 元数据。 |
+| agents-install | 设备卡片预览 → 本机批准 → 复检。TestSignedInstall 六家签名夹具，Codex 另走 HTTP 和 WS。真实安装渠道待管理员预置，条件见 1.7install。 |
+
+前端构建、12 项 Node 测试通过。工作树 bin/go-cache 和 bin/tmp16c 用作 Go 缓存与临时目录，测试进程 PATH 排除 WindowsApps。go test -count=1 ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 Windows BitBlt 失败及截屏 502 未通过，见 bin/channels-final.log。手机实机、真实微信、厂商 CLI 和账号、官方安装包、桌面确认、Linux 实机、ARM64、PostgreSQL 未验。
+
+仅跳过上述两个截屏测试后通过（bin/channels-rest.log）。go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录 Go 模块版本缓存写入被拒。
+
 ## 1.7accept 六家 Agent 验收 · 2026-12-28（本地模拟通过）
 
 逐家能力和依赖见 [验收矩阵](AGENT-MATRIX.md)。设备本人启用中心，选择授权项目，进入原生对话与历史。逐轮确认新建、继续，输出期间编辑下一条草稿并停止，刷新后继续同一记录。检查共享账号拒绝、归档恢复和安装复检。

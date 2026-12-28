@@ -47,6 +47,7 @@ type wxNative struct {
 	ID       string
 }
 type wxMapping struct {
+	Sources  map[string]string
 	Native   map[string]wxNative
 	Sender   string
 	Projects []string
@@ -113,6 +114,33 @@ func (s *Server) wxProject(ctx context.Context, owner, id string) (*store.ChatSe
 	role, ok := s.store.GetUserDeviceRole(ctx, u, d)
 	return cs, d, ok && role.CanOperate()
 }
+
+// Recheck the original web grant for derived conversations.
+func (s *Server) wxGranted(ctx context.Context, owner string, m wxMapping, id string) (*store.ChatSession, *store.Device, bool) {
+	cs, d, ok := s.wxProject(ctx, owner, id)
+	if !ok {
+		return nil, nil, false
+	}
+	source := m.Sources[id]
+	for _, grant := range m.Projects {
+		if grant == id {
+			return cs, d, true
+		}
+	}
+	for _, grant := range m.Projects {
+		if source != "" && grant != source {
+			continue
+		}
+		// Legacy mappings lack a source. Require identical project settings.
+		original, err := s.store.GetChatSession(ctx, grant)
+		if err == nil && original != nil && original.UserID == owner && original.DeviceID == d.ID && original.Project != nil && *original.Project == *cs.Project {
+			m.Sources[id] = grant
+			return cs, d, true
+		}
+	}
+	return nil, nil, false
+}
+
 func (s *Server) wxPair(ctx context.Context, l *wxLogin, owner, action, code string, ids []string) bool {
 	c := &l.chat
 	c.Lock()
@@ -216,6 +244,12 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 	if in.Sender != m.Sender {
 		return ""
 	}
+	if len(m.Sessions) == 0 || m.Current < 0 || m.Current >= len(m.Sessions) {
+		return "渠道不可用"
+	}
+	if m.Sources == nil {
+		m.Sources = make(map[string]string)
+	}
 	if c.native != nil && in.Text == "状态" {
 		s.native.Lock()
 		defer s.native.Unlock()
@@ -239,7 +273,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 	if in.Text == "设备" || in.Text == "会话列表" {
 		var lines []string
 		for i, id := range m.Sessions {
-			cs, d, ok := s.wxProject(ctx, in.Owner, id)
+			cs, d, ok := s.wxGranted(ctx, in.Owner, m, id)
 			if !ok {
 				continue
 			}
@@ -261,7 +295,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		return "请输入文字"
 	}
 	if in.Text == "Agent列表" || in.Text == "代理列表" {
-		_, d, ok := s.wxProject(ctx, in.Owner, m.Sessions[m.Current])
+		_, d, ok := s.wxGranted(ctx, in.Owner, m, m.Sessions[m.Current])
 		if !ok {
 			return denied
 		}
@@ -290,8 +324,12 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		if err != nil || n < 1 || n > len(m.Sessions) || fields[0] == "切换" && n > len(m.Projects) {
 			return "序号无效"
 		}
-		if _, _, ok := s.wxProject(ctx, in.Owner, m.Sessions[n-1]); !ok {
+		selected, device, ok := s.wxGranted(ctx, in.Owner, m, m.Sessions[n-1])
+		if !ok {
 			return denied
+		}
+		if m.Native[selected.ID].Provider != "" && !nativeAllowed(&store.User{ID: in.Owner}, device, selected.Project.Root) {
+			return "原生 Agent 未授权"
 		}
 		m.Current = n - 1
 		if !s.wxWrite(in.Owner, in.Binding, &m) {
@@ -299,7 +337,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		}
 		return fmt.Sprintf("已选择会话 %d", n)
 	}
-	cs, d, ok := s.wxProject(ctx, in.Owner, m.Sessions[m.Current])
+	cs, d, ok := s.wxGranted(ctx, in.Owner, m, m.Sessions[m.Current])
 	if !ok {
 		return denied
 	}
@@ -324,6 +362,11 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		if s.store.CreateChatSession(ctx, next) != nil {
 			return failed
 		}
+		source := m.Sources[cs.ID]
+		if source == "" {
+			source = cs.ID
+		}
+		m.Sources[next.ID] = source
 		m.Current = len(m.Sessions)
 		m.Sessions = append(m.Sessions, next.ID)
 		if !s.wxWrite(in.Owner, in.Binding, &m) {
@@ -386,7 +429,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 				}
 			}
 			c.Unlock()
-			if _, latest, ok := s.wxProject(ctx, in.Owner, cs.ID); ok && nativeAllowed(u, latest, q.Root) {
+			if _, latest, ok := s.wxGranted(ctx, in.Owner, m, cs.ID); ok && nativeAllowed(u, latest, q.Root) {
 				if wxSend(answer, reply) != nil {
 					s.logger.Warn("微信回复失败", "owner", in.Owner)
 				}
@@ -422,7 +465,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		finish()
 		c.running = ""
 		c.Unlock()
-		if _, _, ok := s.wxProject(ctx, in.Owner, cs.ID); ok && ctx.Err() == nil {
+		if _, _, ok := s.wxGranted(ctx, in.Owner, m, cs.ID); ok && ctx.Err() == nil {
 			if err := wxSend(answer, reply); err != nil {
 				s.logger.Warn("微信回复失败", "owner", in.Owner)
 			}

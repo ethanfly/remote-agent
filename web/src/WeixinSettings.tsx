@@ -72,6 +72,8 @@ export function WeixinSettings({devices}:{devices:Device[]}) {
       <button className="btn" disabled={busy} onClick={()=>update('pair')}>生成一次性配对码</button>
     </>}
     {chat?.sender && <><div>已配对 {chat.sender} · 私聊发送「帮助」查看指令</div>
+      <div>发送「设备」查看序号，用「切换 1」选择项目。默认使用 Remote Agent。发送「Agent列表」后，可用「切换 codex」新建原生会话，按提示在设备确认。</div>
+      <div>发送「会话列表」查看序号，用「继续 2」恢复对话。删除下方授权会话也会撤销其派生会话的微信访问。</div>
       {chat.projects.map(id=><div key={id}>{choices.filter(s=>s.id===id).map(describe)[0] || '会话不可见或授权失效'}</div>)}
     </>}
     {(state?.bound||state?.image) && <button className="btn" disabled={busy} onClick={()=>update('logout')}>{state.bound?'解绑并撤销微信访问':'取消扫码'}</button>}

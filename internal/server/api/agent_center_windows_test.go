@@ -365,12 +365,50 @@ func TestAgentCenter(t *testing.T) {
 			t.Fatal(err)
 		}
 		send, receive, _ := pairMock(t, srv, ts, ownerAuth.Token, opAuth.Token, d.ID, cs)
+		send(28, "alice", "设备")
+		receive("native")
+		send(29, "alice", "切换 1")
+		receive("已选择会话 1")
 		send(30, "alice", "Agent列表")
 		receive("codex")
 		send(31, "alice", "切换 codex")
 		receive("codex")
 		user, _ := st.GetUserByID(ctx, d.OwnerID)
-		for i := 0; i < 4; i++ {
+		t.Setenv("WX_TEST_DEFAULT_MODEL", "1")
+		for _, name := range []string{"pi", "claude", "opencode", "valimart"} {
+			program := target
+			if name == "opencode" || name == "valimart" {
+				program = acpBin
+				folder := "opencode"
+				schema := "CREATE TABLE session(id,directory,title,time_created,time_updated); CREATE TABLE message(id,session_id,data,time_created); CREATE TABLE part(id,message_id,session_id,data); INSERT INTO session VALUES('abc',?,'title',12,13)"
+				if name == "valimart" {
+					folder = "valimart-harness"
+					schema = "CREATE TABLE session_v2(id,directory,title,time_created,time_updated); CREATE TABLE session_message(id,session_id,type,seq); CREATE TABLE session_part(message_id,session_id,ordinal,type,data); INSERT INTO session_v2 VALUES('abc',?,'title',12,13)"
+				}
+				if err := os.MkdirAll(filepath.Join(workDir, ".local", "share", folder), 0700); err != nil {
+					t.Fatal(err)
+				}
+				db, err := sql.Open("sqlite", filepath.Join(workDir, name+".fixture"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = db.Exec(schema, workDir)
+				db.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Link(program, filepath.Join(filepath.Dir(target), name+".exe")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		providers := []string{"codex", "antigravity", "pi", "claude", "opencode", "valimart"}
+		for i := 0; i < 2*len(providers); i++ {
+			if i >= 4 && i%2 == 0 {
+				name := providers[i/2]
+				send(100+i, "alice", "切换 "+name)
+				receive(name)
+			}
 			if i == 2 {
 				prepareACP()
 				send(38, "alice", "切换 antigravity")
@@ -382,8 +420,12 @@ func TestAgentCenter(t *testing.T) {
 				send(37, "alice", "继续 2")
 				receive("已选择")
 			}
-			send(32+i, "alice", "test $(literal)")
+			send(200+i, "alice", "test $(literal)")
 			receive("已提交")
+			send(200+i, "alice", "test $(literal)")
+			send(300+i, "mallory", "停止")
+			send(400+i, "alice", "切换 remote")
+			receive("正在执行")
 			rows, err := st.ListApprovalsForUser(ctx, user, "pending")
 			for n := 0; len(rows) == 0 && n < 80; n++ {
 				time.Sleep(30 * time.Millisecond)
@@ -397,6 +439,21 @@ func TestAgentCenter(t *testing.T) {
 			}
 			receive("hello")
 		}
+		pol.AgentCenterOwner = ""
+		update()
+		send(60, "alice", "继续 2")
+		receive("未授权")
+		send(61, "alice", "test $(literal)")
+		receive("未授权")
+		pol.AgentCenterOwner = d.OwnerID
+		update()
+		if err := st.DeleteChatSession(ctx, cs.ID); err != nil {
+			t.Fatal(err)
+		}
+		send(62, "alice", "继续 2")
+		receive("授权失效")
+		send(63, "alice", "test $(literal)")
+		receive("授权失效")
 	})
 	pol.FullControl = true
 	update()
