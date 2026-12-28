@@ -1,5 +1,25 @@
 # Remote Agent 交付记录
 
+## 1.7connect 三家原生会话 · 2026-12-28
+
+设备本人启用 Agent 中心，选择授权项目，在设备端登录对应 CLI 并保留本机逐轮确认。设备详情 → Agent 中心 → 刷新状态 → 原生对话与历史，发送首条消息，核对回答、停止、刷新后从原历史继续。微信配对并授权项目后发送「Agent列表」「切换 opencode」「切换 antigravity」或「切换 valimart」，再发正文，可用「新建」「继续 序号」「停止」。
+
+| 项目 | 实现及本地验收 |
+| --- | --- |
+| OpenCode | internal/agent/localagents/probe.go、acp.go、history_sql.go。仅使用 OpenCode CLI 与 .local/share/opencode/opencode.db。TestACP/opencode 模拟新建、list、load、两段回答及 cancel。 |
+| Antigravity CLI | agy acp 对应 .gemini/antigravity-cli/conversation_summaries.db。TestACP/antigravity 模拟新建、list、resume、prompt、cancel，历史仍只展示摘要。 |
+| Valimart Harness | 复用 Windows Programs/Valimart Harness 5/valimart.exe、旧版 Programs/Valimart Harness/opencode-cli.exe 和受信 valimart 探测。仅认 Valimart 身份与 .local/share/valimart-harness/opencode.db。TestACP/valimart 验证 load、取消及拒绝 OpenCode 身份。opencode-local.db 只读，无法确定路由时在本机继续。 |
+| 授权和隔离 | chat.go 在设备上用历史键反查原生 ID 与项目，三家同名同 ID 夹具验证键隔离、跨设备拒绝、撤权拒绝。ACP 不提供文件和终端客户端能力，对权限请求回复取消。运行依赖原生权限策略和本机确认。别名、置顶、归档和恢复沿用 1.7history 本系统元数据。 |
+| 网页及微信 | web/src/AgentCenter.tsx、AgentHistory.tsx、NativeChat.tsx、internal/server/api/weixin_chat.go 复用 1.7chat。TestAgentCenter 经 HTTP、SQLite、设备 WS 和假 agy 验证共享用户拒绝、创建和原 ID 继续，NativeWeixin 经 iLink mock 验证切换及两轮审批回复。OpenCode 和 Valimart 由设备端夹具覆盖。nativeSession.test.mjs 检查三家同 ID 的浏览器存储隔离。 |
+
+兼容条件按能力判定。--version 须可解析，--help 须列出 acp，initialize 须返回 ACP 1、可识别的 agentInfo.name 及 loadSession 或 sessionCapabilities.resume。提供 list 时最多核对 50 页。模型留空使用本机默认，指定模型需 session/set_model。CLI 使用默认用户数据目录，登录依赖本机持久化配置。若缺能力、身份不明或未能复核落盘记录，请查阅历史并在本机继续。未新增数据库迁移，版本沿用当前里程碑。
+
+本轮 Windows 临时 HOME 和假 CLI 验证通过。npm.cmd --prefix web run build、node --test web/*.test.mjs（11 项）、go vet ./... 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录 Go 模块元数据缓存提示写入被拒。go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 BitBlt 截屏失败及 HTTP 502 失败，见 bin/connect-all.log。
+
+仅跳过上述两项复跑 go test ./... 通过，见 bin/connect-rest.log。git diff --check 通过。
+
+外部待验包括三家真实发行版的 ACP 名称、版本和能力字段、登录、模型切换、落盘时机、实际权限策略、Windows 托盘、Linux 实机、手机浏览器、真实微信、PostgreSQL。此次未启动真实 Agent 或访问真实历史。
+
 ## 1.7chat 原生对话 · 2026-12-28（本地模拟通过）
 
 | 验收项 | 实现与复验证据 |

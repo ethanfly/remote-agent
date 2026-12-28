@@ -68,6 +68,10 @@ export function NativeChat({ device, provider, root, id }: Scope) {
     } finally { setSending(false) }
   }
   return <div style={{ display: 'grid', gap: 8, marginBlock: 12 }}>
+    {['opencode', 'antigravity', 'valimart'].includes(provider) && <small>
+      请先在设备登录。CLI 帮助须列出 acp，握手须能确认厂商。续聊需支持 resume 或 load，使用默认数据目录。若版本不兼容，请查看历史或在本机继续。
+      {provider === 'valimart' && ' opencode-local.db 仅供查看。'}
+    </small>}
     <input className="input" aria-label="原生模型" placeholder="模型 ID（留空使用本机默认）" value={model} onChange={e => setModel(e.target.value)} />
     <textarea className="input" rows={3} placeholder="输入消息，每轮需设备本人确认" value={prompt} onChange={e => setPrompt(e.target.value)} />
     <div className="row" style={{ flexWrap: 'wrap' }}>

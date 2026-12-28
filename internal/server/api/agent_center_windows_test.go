@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -143,6 +144,24 @@ func TestAgentCenter(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", target, source).CombinedOutput(); err != nil {
 		t.Fatal(err, string(out))
 	}
+	acpBin := filepath.Join(filepath.Dir(target), "agy.exe")
+	if out, err := exec.Command("go", "build", "-o", acpBin, "../../agent/localagents/testdata/acp.go").CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	prepareACP := func() {
+		path := filepath.Join(workDir, ".gemini", "antigravity-cli", "conversation_summaries.db")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		db, err := sql.Open("sqlite", filepath.Join(workDir, "agy.fixture"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err = db.Exec("CREATE TABLE conversation_summaries(conversation_id,title,preview,workspace_uris,last_modified_time); INSERT INTO conversation_summaries VALUES('abc','title','hello',?,123)", "file:///"+filepath.ToSlash(workDir)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	t.Setenv("USERPROFILE", workDir)
 	t.Setenv("HOME", workDir)
 	chat := map[string]string{"Root": workDir, "Provider": "codex", "Key": "native-test-001", "Action": "start", "Prompt": "test $(literal)"}
@@ -194,6 +213,20 @@ func TestAgentCenter(t *testing.T) {
 	chat["Action"] = "stop"
 	post(ownerAuth.Token, 200)
 	waitChat("已停止")
+	prepareACP()
+	original := chat
+	chat = map[string]string{"Root": workDir, "Provider": "antigravity", "Key": "native-agy-001", "Action": "start", "Prompt": "test $(literal)"}
+	post(opAuth.Token, 403)
+	post(ownerAuth.Token, 200)
+	first := waitChat("已完成")
+	chat["ID"] = first["ID"].(string)
+	chat["Action"] = "start"
+	chat["Key"] = "native-agy-002"
+	post(ownerAuth.Token, 200)
+	if next := waitChat("已完成"); next["Text"] != "hello" || next["ID"] != first["ID"] {
+		t.Fatal(next)
+	}
+	chat = original
 	historyURL := base + "/agents/history"
 	query := map[string]any{"Provider": "pi", "Root": workDir}
 	history := func(token string, want int) string {
@@ -273,7 +306,12 @@ func TestAgentCenter(t *testing.T) {
 		send(31, "alice", "切换 codex")
 		receive("codex")
 		user, _ := st.GetUserByID(ctx, d.OwnerID)
-		for i := 0; i < 2; i++ {
+		for i := 0; i < 4; i++ {
+			if i == 2 {
+				prepareACP()
+				send(38, "alice", "切换 antigravity")
+				receive("antigravity")
+			}
 			if i == 1 {
 				send(36, "alice", "新建")
 				receive("codex")

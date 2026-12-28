@@ -27,10 +27,21 @@ var versionPattern = regexp.MustCompile(`(?i)^(?:[a-z][a-z0-9 ._-]{0,40} )?v?([0
 type outputLimit []byte
 
 func (buf *outputLimit) Write(data []byte) (int, error) {
-	*buf = append(*buf, data[:min(len(data), 512-len(*buf))]...)
+	*buf = append(*buf, data[:min(len(data), 32768-len(*buf))]...)
 	return len(data), nil
 }
 func version(ctx context.Context, path string) string {
+	output := inspectCLI(ctx, path, "--version")
+	if len(output) >= 512 {
+		return ""
+	}
+	match := versionPattern.FindStringSubmatch(strings.TrimSpace(output))
+	if match == nil {
+		return ""
+	}
+	return match[1]
+}
+func inspectCLI(ctx context.Context, path string, args ...string) string {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	dir, err := os.MkdirTemp("", "agent-version-")
@@ -38,7 +49,7 @@ func version(ctx context.Context, path string) string {
 		return ""
 	}
 	defer os.RemoveAll(dir)
-	program, args := path, []string{"--version"}
+	program := path
 	if filepath.Ext(path) == ".js" || filepath.Base(path) == "opencode" && filepath.Base(filepath.Dir(filepath.Dir(path))) == "opencode-ai" {
 		program = "/usr/bin/node"
 		if runtime.GOOS == "windows" {
@@ -47,7 +58,7 @@ func version(ctx context.Context, path string) string {
 		if !trustedFile(program, true) {
 			return ""
 		}
-		args = []string{path, "--version"}
+		args = append([]string{path}, args...)
 	}
 	cmd := exec.CommandContext(ctx, program, args...)
 	cmd.Dir = dir
@@ -58,14 +69,14 @@ func version(ctx context.Context, path string) string {
 	cmd.WaitDelay = 300 * time.Millisecond
 	var buf outputLimit
 	cmd.Stdout = &buf
-	if cmd.Run() != nil || len(buf) >= 512 {
+	if cmd.Run() != nil || len(buf) >= 32768 {
 		return ""
 	}
-	match := versionPattern.FindStringSubmatch(strings.TrimSpace(string(buf)))
-	if match == nil {
-		return ""
-	}
-	return match[1]
+	return string(buf)
+}
+func supportsACP(ctx context.Context, path string) bool {
+	match := regexp.MustCompile(`(?m)^\s*(?:[a-zA-Z_-]+\s+)?acp(?:\s|$)`).FindStringSubmatch(inspectCLI(ctx, path, "--help"))
+	return match != nil
 }
 
 func trustedFile(path string, executable bool) bool {
@@ -114,7 +125,11 @@ func Probe(ctx context.Context) ([]Card, error) {
 	if err != nil {
 		return nil, err
 	}
-	return scan(ctx, runtime.GOOS, home, trustedPath(home, os.Getenv("PATH")), version)
+	cards, err := scan(ctx, runtime.GOOS, home, trustedPath(home, os.Getenv("PATH")), version)
+	for i, c := range cards {
+		cards[i].Write = c.Version != "" && (!usesACP(c.ID) || supportsACP(ctx, c.program))
+	}
+	return cards, err
 }
 
 // Ignore relative entries, project bins and arbitrary PATH overrides.

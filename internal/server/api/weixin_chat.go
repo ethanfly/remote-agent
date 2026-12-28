@@ -232,7 +232,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		return "没有正在执行的微信任务"
 	}
 	if in.Text == "帮助" {
-		return "Agent列表 · 切换 codex/claude/pi/remote · 设备 · 切换 1 · 会话列表 · 新建 · 继续 1 · 状态 · 停止。直接发送文字对话，工具调用需回网页或设备审批。"
+		return "Agent列表 · 切换 codex/claude/pi/opencode/antigravity/valimart/remote · 设备 · 切换 1 · 会话列表 · 新建 · 继续 1 · 状态 · 停止。直接发送文字对话，工具调用需回网页或设备审批。"
 	}
 	const denied = "项目授权失效、设备暂停或已开启全控，请回网页检查"
 	const failed = "会话保存失败，请回网页核查"
@@ -268,12 +268,12 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		if d.Policy.AgentCenterOwner != in.Owner || !s.hub.SupportsTool(d.ID, proto.AgentChat) {
 			return "remote · 原生 Agent 未授权或执行端不可用"
 		}
-		return "remote · codex · claude · pi（需本机安装和逐轮确认），发送「切换 codex」新建"
+		return "remote · codex · claude · pi · opencode · antigravity · valimart（需本机安装和逐轮确认），发送「切换 codex」新建"
 	}
 	current := m.Native[m.Sessions[m.Current]]
 	if len(fields) == 2 && fields[0] == "切换" {
 		switch fields[1] {
-		case "remote", "codex", "claude", "pi":
+		case "remote", "codex", "claude", "pi", "opencode", "antigravity", "valimart":
 			current = wxNative{}
 			if fields[1] != "remote" {
 				current.Provider = localagents.Provider(fields[1])

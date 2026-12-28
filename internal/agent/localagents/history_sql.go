@@ -77,6 +77,7 @@ func (r *reader) database(p, source string) error {
 		if !ValidSessionID(id) || !within(r.Root, s.Project) {
 			continue
 		}
+		s.native, s.path = id, source
 		s.ID = r.key(source, id, s.Project)
 		if r.ID != "" && r.ID != s.ID {
 			continue
@@ -146,6 +147,7 @@ func (r *reader) summaries(tx *sql.Tx, source string) error {
 		if err != nil || !ValidSessionID(id) {
 			continue
 		}
+		s.native, s.path = id, source
 		s.ID = r.key(source, id, project)
 		if r.ID != "" && r.ID != s.ID {
 			continue

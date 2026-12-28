@@ -55,10 +55,10 @@ function Inventory({ device, reason }: { device: Device; reason: string }) {
           {card ? <>
             <div>{card.version ? 'CLI 就绪 · ' + card.version : card.cli ? 'CLI 版本未验证' : '未检测到 CLI'}</div>
             <div className="muted">桌面版{card.desktop ? '已检测到' : '未检测到'} · 登录未知</div>
-            <div>会话读取{card.read ? '已检测到记录目录' : '未检测到记录目录'} · 写入{card.write ? '可用' : '未开放'}</div>
+            <div>会话读取{card.read ? '已检测到记录目录' : '未检测到记录目录'} · 对话{card.write ? '已检测到入口，发送时核验' : '缺少兼容 CLI 或需更新执行端'}</div>
           </> : <div className="muted">待探测</div>}
           {!reason && (device.capabilities?.includes('agents.history')
-            ? <button className="btn" onClick={() => setSelected(selected === key ? undefined : key as keyof typeof providers)}>{selected === key ? '收起历史' : ['codex','claude','pi'].includes(key) ? '原生对话与历史' : '历史会话' }</button>
+            ? <button className="btn" onClick={() => setSelected(selected === key ? undefined : key as keyof typeof providers)}>{selected === key ? '收起历史' : device.capabilities?.includes('agents.chat') ? '原生对话与历史' : '历史会话' }</button>
             : <div>更新执行端后可查看历史</div>)}
         </article>
       })}

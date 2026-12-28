@@ -28,7 +28,7 @@ var chatDenied = errors.New("native session unavailable")
 var busy sync.Map
 
 func (q Chat) Valid() bool {
-	return (q.Provider == Claude || q.Provider == Codex || q.Provider == Pi) && q.Device != "" && q.Root != "" && (q.ID == "" || sessionKey.MatchString(q.ID)) && (q.Model == "" || modelName.MatchString(q.Model)) && len(q.Prompt) <= 8000 && strings.TrimSpace(q.Prompt) != "" && !strings.ContainsRune(q.Prompt, 0)
+	return (usesACP(q.Provider) || q.Provider == Claude || q.Provider == Codex || q.Provider == Pi) && q.Device != "" && q.Root != "" && (q.ID == "" || sessionKey.MatchString(q.ID)) && (q.Model == "" || modelName.MatchString(q.Model)) && len(q.Prompt) <= 8000 && strings.TrimSpace(q.Prompt) != "" && !strings.ContainsRune(q.Prompt, 0)
 }
 func RunChat(parent context.Context, q Chat, roots []string, allowed func() bool, emit func(string)) (Answer, error) {
 	ctx, cancel := context.WithCancel(parent)
@@ -67,7 +67,7 @@ func RunChat(parent context.Context, q Chat, roots []string, allowed func() bool
 			return Answer{}, chatDenied
 		}
 		previous = page.Items[0]
-		if previous.Project != q.Root || previous.Partial || previous.Archived || !uuid.MatchString(previous.native) {
+		if previous.Project != q.Root || previous.Partial || previous.Archived || !ValidSessionID(previous.native) || !usesACP(q.Provider) && !uuid.MatchString(previous.native) {
 			return Answer{}, chatDenied
 		}
 		lock := string(q.Provider) + previous.native
@@ -103,6 +103,9 @@ func RunChat(parent context.Context, q Chat, roots []string, allowed func() bool
 func (q Chat) execute(parent context.Context, program string, prev Summary, emit func(string)) (Answer, error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	if usesACP(q.Provider) {
+		return q.acp(ctx, program, prev, emit)
+	}
 	var args []string
 	switch q.Provider {
 	case Codex:

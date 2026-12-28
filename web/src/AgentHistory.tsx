@@ -53,7 +53,7 @@ export function AgentHistory({ device, provider, roots, canChat }: { canChat: bo
         </select>
         <button className="btn" disabled={!root} onClick={() => load()}>查询会话</button>
       </div>
-      {!request && canChat && ['codex','claude','pi'].includes(provider) && root && <NativeChat key={JSON.stringify([root, page && id])} device={device} provider={provider} root={page && id ? page.Items?.[0]?.Project || root : root} id={page ? id : ''} />}
+      {!request && canChat && root && <NativeChat key={JSON.stringify([root, page && id])} device={device} provider={provider} root={page && id ? page.Items?.[0]?.Project || root : root} id={page ? id : ''} />}
       {page?.Limited && <p>达到扫描上限，部分会话未列出。</p>}
       {page && id && <button className="btn" onClick={() => load('', listOffset)}>返回列表</button>}
       {page && !page.Items?.length && <p>此页暂无匹配的会话</p>}
