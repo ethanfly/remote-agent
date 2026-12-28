@@ -257,8 +257,9 @@ func TestFreeHandLocalPythonEndToEnd(t *testing.T) {
 
 		// Parse request messages deterministically instead of substring-matching raw JSON.
 		var reqBody struct {
-			Model string `json:"model"`
-			Tools []struct {
+			Effort string `json:"reasoning_effort"`
+			Model  string `json:"model"`
+			Tools  []struct {
 				Function struct {
 					Name string `json:"name"`
 				} `json:"function"`
@@ -269,6 +270,9 @@ func TestFreeHandLocalPythonEndToEnd(t *testing.T) {
 			} `json:"messages"`
 		}
 		_ = json.Unmarshal(all, &reqBody)
+		if reqBody.Model == "mock-fh-model" && reqBody.Effort != "high" {
+			t.Error("FreeHand lost reasoning effort")
+		}
 		if len(reqBody.Tools) != 1 || reqBody.Tools[0].Function.Name != "bash" {
 			t.Error("only bash should be exposed")
 		}
@@ -427,7 +431,7 @@ func TestFreeHandLocalPythonEndToEnd(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	llm := &ResolvedLLM{ProfileID: "mp1", Name: "MockLLM", Model: "mock-fh-model", BaseURL: modelSrv.URL + "/v1", APIKey: apiKey}
+	llm := &ResolvedLLM{ProfileID: "mp1", Name: "MockLLM", Model: "mock-fh-model", BaseURL: modelSrv.URL + "/v1", APIKey: apiKey, ReasoningEffort: "high"}
 	ok := coord.RunFreeHandTurnWithAttachments(ctx, u, dev, cs, "E2E_TASK_ONE 请运行 echo", "", nil, Route{Primary: llm})
 	for len(evCh) > 0 {
 		sseEvents = append(sseEvents, (<-evCh).Type)

@@ -215,7 +215,10 @@ class Handler(BaseHTTPRequestHandler):
             default_cwd = dcwd
 
         model_cfg = body.get("model") or {}
-        request_extra: dict[str, Any] = {}
+        options = model_cfg.get("reasoning_options") or {}
+        request_extra: dict[str, Any] = {
+            key: options[key] for key in ("reasoning_effort", "reasoning", "thinking", "enable_thinking") if key in options
+        }
         temp = model_cfg.get("temperature")
         if isinstance(temp, (int, float)) and temp > 0:
             request_extra["temperature"] = float(temp)

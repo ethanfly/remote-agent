@@ -77,7 +77,14 @@ export function Choice({ label, value, items, onChange, disabled, placeholder, t
     const outside = (e: Event) => {
       if (!menu.contains(e.target as Node) && !button.contains(e.target as Node)) close()
     }
-    const scroll = (e: Event) => { if (e.target instanceof Node && e.target.contains(button)) close() }
+    const scroll = (e: Event) => {
+      if (!(e.target instanceof Node) || !e.target.contains(button)) return
+      // A pending scroll event can arrive just after the trigger receives focus.
+      const r = button.getBoundingClientRect()
+      const bounds = e.target instanceof Element ? e.target.getBoundingClientRect() : null
+      if (r.bottom <= (bounds?.top ?? 0) || r.top >= (bounds?.bottom ?? innerHeight)) close()
+      else position()
+    }
     const dialog = button.closest('dialog')
     const resize = new ResizeObserver(position)
     resize.observe(button)

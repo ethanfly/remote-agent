@@ -34,16 +34,17 @@ import (
 
 // ResolvedLLM represents the active vLLM / OpenAI-compatible model config for a turn.
 type ResolvedLLM struct {
-	ProfileID    string
-	Name         string
-	Provider     string
-	BaseURL      string
-	APIKey       string
-	Model        string
-	Temperature  float64
-	MaxTokens    int
-	SystemPrompt string
-	Source       string // "db" | "env"
+	ReasoningEffort string
+	ProfileID       string
+	Name            string
+	Provider        string
+	BaseURL         string
+	APIKey          string
+	Model           string
+	Temperature     float64
+	MaxTokens       int
+	SystemPrompt    string
+	Source          string // "db" | "env"
 }
 
 type Coordinator struct {
@@ -126,12 +127,13 @@ func (c *Coordinator) ResolveModel(ctx context.Context, modelID string) (*Resolv
 	}
 	if c.cfg.LLMConfigured() {
 		return &ResolvedLLM{
-			Name:     c.cfg.OpenAIModel,
-			Provider: "openai",
-			BaseURL:  strings.TrimRight(c.cfg.OpenAIBaseURL, "/"),
-			APIKey:   c.cfg.OpenAIAPIKey,
-			Model:    c.cfg.OpenAIModel,
-			Source:   "env",
+			Name:            c.cfg.OpenAIModel,
+			Provider:        "openai",
+			BaseURL:         strings.TrimRight(c.cfg.OpenAIBaseURL, "/"),
+			APIKey:          c.cfg.OpenAIAPIKey,
+			Model:           c.cfg.OpenAIModel,
+			ReasoningEffort: AutoEffort(c.cfg.OpenAIModel, ""),
+			Source:          "env",
 		}, nil
 	}
 	return nil, nil
@@ -140,16 +142,17 @@ func (c *Coordinator) ResolveModel(ctx context.Context, modelID string) (*Resolv
 func (c *Coordinator) profileToResolved(mp *store.ModelProfile) *ResolvedLLM {
 	key, _ := auth.DecryptSecret(c.cfg.SecretKey, mp.APIKeyEnc)
 	return &ResolvedLLM{
-		ProfileID:    mp.ID,
-		Name:         mp.Name,
-		Provider:     mp.Provider,
-		BaseURL:      strings.TrimRight(strings.TrimSpace(mp.BaseURL), "/"),
-		APIKey:       key,
-		Model:        mp.Model,
-		Temperature:  mp.Temperature,
-		MaxTokens:    mp.MaxTokens,
-		SystemPrompt: mp.SystemPrompt,
-		Source:       "db",
+		ProfileID:       mp.ID,
+		Name:            mp.Name,
+		Provider:        mp.Provider,
+		BaseURL:         strings.TrimRight(strings.TrimSpace(mp.BaseURL), "/"),
+		APIKey:          key,
+		Model:           mp.Model,
+		ReasoningEffort: EffectiveEffort(mp.Model, mp.ReasoningEffort, mp.ReasoningHint),
+		Temperature:     mp.Temperature,
+		MaxTokens:       mp.MaxTokens,
+		SystemPrompt:    mp.SystemPrompt,
+		Source:          "db",
 	}
 }
 
@@ -267,7 +270,8 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	if user == nil {
 		return nil, errors.New("user is required")
 	}
-	if parentCtx.Value(wechatApproval{}) != nil && (device.OwnerID != user.ID || device.RevokedAt != 0 || device.Status == "revoked" || device.Paused || device.Policy.FullControl) {
+	wechat := parentCtx.Value(wechatApproval{}) != nil
+	if wechat && (device.OwnerID != user.ID || device.RevokedAt != 0 || device.Status == "revoked" || device.Paused) {
 		return nil, errors.New("微信设备授权已失效")
 	}
 	if len(args) == 0 {
@@ -304,7 +308,13 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	}
 
 	risk, reason := guard.ClassifyRisk(tool, args)
-	needsApproval, requireLocal := guard.NeedsApproval(tool, risk, device.Policy)
+	policy := device.Policy
+	if wechat {
+		// Never inherit the Web full-control bypass, including for local-only approvals.
+		policy.FullControl = false
+		reason = "个人微信 · " + reason
+	}
+	needsApproval, requireLocal := guard.NeedsApproval(tool, risk, policy)
 
 	// Hard policy gates (cannot be bypassed by FullControl or approval tokens).
 	policyDeny := ""
@@ -332,7 +342,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		}
 	}
 
-	if parentCtx.Value(wechatApproval{}) != nil {
+	if wechat {
 		needsApproval = true
 	}
 	// Hard execution deadline so a wedged connection or agent can never hang a
@@ -498,6 +508,19 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		}
 	}
 
+	if wechat {
+		// The owner can pause a device, revoke a project or change policy while an approval is pending.
+		latest, err := c.store.GetDeviceByID(callCtx, device.ID)
+		valid := err == nil && latest != nil && latest.OwnerID == user.ID && latest.RevokedAt == 0 && latest.Status != "revoked" && !latest.Paused && latest.Policy == device.Policy
+		check, _ := parentCtx.Value(wechatApproval{}).(func(context.Context) bool)
+		valid = valid && check != nil && check(callCtx)
+		if !valid {
+			rec.Status, rec.ErrorText, rec.FinishedAt = proto.CallStatusDenied, "微信设备或项目授权已变更，请重新发起", time.Now().UnixMilli()
+			_ = c.store.UpdateToolCallStatus(context.Background(), callID, rec.Status, "", rec.ErrorText, nil, 0, rec.FinishedAt)
+			c.broker.PublishSession(sessionID, "tool_done", rec)
+			return rec, nil
+		}
+	}
 	startedAt := time.Now().UnixMilli()
 	rec.Status = proto.CallStatusRunning
 	rec.StartedAt = startedAt
@@ -734,13 +757,15 @@ type toolCall struct {
 }
 
 type chatCompletionReq struct {
-	StreamOptions map[string]bool  `json:"stream_options,omitempty"`
-	Stream        bool             `json:"stream,omitempty"`
-	Model         string           `json:"model"`
-	Messages      []chatMsg        `json:"messages"`
-	Tools         []map[string]any `json:"tools,omitempty"`
-	Temperature   *float64         `json:"temperature,omitempty"`
-	MaxTokens     int              `json:"max_tokens,omitempty"`
+	ReasoningOptions
+	MaxCompletionTokens int              `json:"max_completion_tokens,omitempty"`
+	StreamOptions       map[string]bool  `json:"stream_options,omitempty"`
+	Stream              bool             `json:"stream,omitempty"`
+	Model               string           `json:"model"`
+	Messages            []chatMsg        `json:"messages"`
+	Tools               []map[string]any `json:"tools,omitempty"`
+	Temperature         *float64         `json:"temperature,omitempty"`
+	MaxTokens           int              `json:"max_tokens,omitempty"`
 }
 
 type chatCompletionResp struct {
@@ -1114,8 +1139,8 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 
 type wechatApproval struct{}
 
-func WechatContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, wechatApproval{}, true)
+func WechatContext(ctx context.Context, check func(context.Context) bool) context.Context {
+	return context.WithValue(ctx, wechatApproval{}, check)
 }
 
 // RunAgentTurnWithAttachments runs one agent turn including uploaded images and files.
@@ -1282,7 +1307,9 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		rootsDesc = "all drives/folders (*)"
 	}
 	policyHint := "Standard approval policy is active."
-	if device.Policy.FullControl {
+	if ctx.Value(wechatApproval{}) != nil {
+		policyHint = "This turn came from WeChat. Every device tool call requires separate approval outside WeChat."
+	} else if device.Policy.FullControl {
 		policyHint = "Full-control mode is enabled on this device: all commands execute directly without approval prompts."
 	}
 	sysPrompt := fmt.Sprintf(

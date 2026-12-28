@@ -4,147 +4,27 @@ package main
 
 import (
 	"bytes"
+	"debug/pe"
 	"encoding/binary"
 	"fmt"
 	"image"
-	"image/color"
 	"image/png"
-	"math"
 	"os"
 	"path/filepath"
+
+	"github.com/srwiley/oksvg"
+	"github.com/srwiley/rasterx"
 )
 
-type vec2 struct{ x, y float64 }
-
-func distToSegment(px, py float64, a, b vec2) float64 {
-	vx, vy := b.x-a.x, b.y-a.y
-	wx, wy := px-a.x, py-a.y
-	lenSq := vx*vx + vy*vy
-	if lenSq == 0 {
-		return math.Hypot(wx, wy)
-	}
-	t := (wx*vx + wy*vy) / lenSq
-	if t < 0 {
-		t = 0
-	} else if t > 1 {
-		t = 1
-	}
-	cx, cy := a.x+t*vx, a.y+t*vy
-	return math.Hypot(px-cx, py-cy)
-}
-
-func sdRoundedRect(px, py, cx, cy, hw, hh, r float64) float64 {
-	qx := math.Abs(px-cx) - (hw - r)
-	qy := math.Abs(py-cy) - (hh - r)
-	ox := math.Max(qx, 0)
-	oy := math.Max(qy, 0)
-	return math.Hypot(ox, oy) + math.Min(math.Max(qx, qy), 0) - r
-}
-
-func clamp01(v float64) float64 {
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
-}
-
-func blendOver(dst [4]float64, r, g, b, a float64) [4]float64 {
-	if a <= 0 {
-		return dst
-	}
-	outA := a + dst[3]*(1-a)
-	if outA <= 0 {
-		return [4]float64{}
-	}
-	return [4]float64{
-		(r*a + dst[0]*dst[3]*(1-a)) / outA,
-		(g*a + dst[1]*dst[3]*(1-a)) / outA,
-		(b*a + dst[2]*dst[3]*(1-a)) / outA,
-		outA,
-	}
-}
-
-func lerp(a, b, t float64) float64 { return a + (b-a)*t }
-
-// sampleIcon matches web/public/icon.svg (viewBox 0 0 128 128) in normalized coordinates.
-func sampleIcon(x, y, aa float64) [4]float64 {
-	// Outer rounded rect: 0..128, rx=28, fill=#0f172a
-	dBg := sdRoundedRect(x, y, 64, 64, 64, 64, 28)
-	bgA := clamp01(0.5 - dBg/aa)
-	col := blendOver([4]float64{}, 0x0f/255.0, 0x17/255.0, 0x2a/255.0, bgA)
-	if col[3] <= 0.001 {
-		return col
-	}
-
-	// Inner rounded rect border: x=14..114, y=14..114, rx=20, stroke=6, gradient #38bdf8 -> #6366f1
-	dInner := sdRoundedRect(x, y, 64, 64, 50, 50, 20)
-	strokeHalf := 3.0
-	dBorder := math.Abs(dInner) - strokeHalf
-	borderA := clamp01(0.5 - dBorder/aa)
-	if borderA > 0 {
-		t := clamp01(((x - 14) + (y - 14)) / 200.0)
-		gr := lerp(0x38/255.0, 0x63/255.0, t)
-		gg := lerp(0xbd/255.0, 0x66/255.0, t)
-		gb := lerp(0xf8/255.0, 0xf1/255.0, t)
-		col = blendOver(col, gr, gg, gb, borderA*bgA)
-	}
-
-	// Chevron prompt: M38 48 L58 64 L38 80, stroke=8 (#38bdf8), round caps/joins
-	dChev := math.Min(
-		distToSegment(x, y, vec2{38, 48}, vec2{58, 64}),
-		distToSegment(x, y, vec2{58, 64}, vec2{38, 80}),
-	) - 4.0
-	chevA := clamp01(0.5 - dChev/aa)
-	col = blendOver(col, 0x38/255.0, 0xbd/255.0, 0xf8/255.0, chevA)
-
-	// Cursor underscore: (66, 80) -> (90, 80), stroke=8 (#a5b4fc), round cap
-	dLine := distToSegment(x, y, vec2{66, 80}, vec2{90, 80}) - 4.0
-	lineA := clamp01(0.5 - dLine/aa)
-	col = blendOver(col, 0xa5/255.0, 0xb4/255.0, 0xfc/255.0, lineA)
-
-	// Online status dot: cx=90, cy=44, r=7 (#34d399)
-	dDot := math.Hypot(x-90, y-44) - 7.0
-	dotA := clamp01(0.5 - dDot/aa)
-	col = blendOver(col, 0x34/255.0, 0xd3/255.0, 0x99/255.0, dotA)
-
-	return col
-}
-
-func render(size int) *image.NRGBA {
+func render(icon *oksvg.SvgIcon, size int) *image.NRGBA {
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	const ss = 4
-	aa := 128.0 / float64(size)
-	for py := 0; py < size; py++ {
-		for px := 0; px < size; px++ {
-			var acc [4]float64
-			for sy := 0; sy < ss; sy++ {
-				for sx := 0; sx < ss; sx++ {
-					u := (float64(px) + (float64(sx)+0.5)/ss) * aa
-					v := (float64(py) + (float64(sy)+0.5)/ss) * aa
-					c := sampleIcon(u, v, math.Max(aa*0.9, 0.45))
-					acc[0] += c[0] * c[3]
-					acc[1] += c[1] * c[3]
-					acc[2] += c[2] * c[3]
-					acc[3] += c[3]
-				}
-			}
-			a := acc[3] / float64(ss*ss)
-			if a <= 0 {
-				continue
-			}
-			r := acc[0] / acc[3]
-			g := acc[1] / acc[3]
-			b := acc[2] / acc[3]
-			img.SetNRGBA(px, py, color.NRGBA{
-				R: uint8(math.Round(clamp01(r) * 255)),
-				G: uint8(math.Round(clamp01(g) * 255)),
-				B: uint8(math.Round(clamp01(b) * 255)),
-				A: uint8(math.Round(clamp01(a) * 255)),
-			})
-		}
+	icon.SetTarget(0, 0, float64(size), float64(size))
+	scanner := rasterx.NewScannerGV(size, size, img, img.Bounds())
+	raster := rasterx.NewDasher(size, size, scanner)
+	// SetTarget transforms path coordinates, but uniform scaling leaves pen widths in pixels.
+	for _, path := range icon.SVGPaths {
+		path.LineWidth *= icon.Transform.A
+		path.DrawTransformed(raster, 1, icon.Transform)
 	}
 	return img
 }
@@ -253,9 +133,9 @@ func buildGroupIconData(frames []iconFrame) []byte {
 	return buf.Bytes()
 }
 
-// buildRsrcSyso produces a COFF x86_64 .syso containing .rsrc with RT_ICON (3)
+// buildRsrcSyso produces a COFF .syso containing .rsrc with RT_ICON (3)
 // entries 1..N and RT_GROUP_ICON (14) entry 1 (LANG_NEUTRAL).
-func buildRsrcSyso(frames []iconFrame) []byte {
+func buildRsrcSyso(frames []iconFrame, machine, relocation uint16) []byte {
 	const (
 		rtIcon      = 3
 		rtGroupIcon = 14
@@ -331,7 +211,7 @@ func buildRsrcSyso(frames []iconFrame) []byte {
 	writeDirHdr(offGroupLang, 1)
 	writeDirEnt(offGroupLang+dirHdrSize, langNeutral, groupDataEntOff, false)
 
-	// Resource data entries + relocations (IMAGE_REL_AMD64_ADDR32NB = 0x0003)
+	// Resource data entries use image-relative addresses on all Windows targets.
 	type reloc struct {
 		vaddr uint32
 	}
@@ -349,13 +229,11 @@ func buildRsrcSyso(frames []iconFrame) []byte {
 	copy(rsrc[groupRawOff:], groupData)
 
 	const (
-		coffHdrSize      = 20
-		secHdrSize       = 40
-		relocSize        = 10
-		machineAMD64     = 0x8664
-		relAMD64ADDR32NB = 0x0003
-		scnCntInitData   = 0x00000040
-		scnMemRead       = 0x40000000
+		coffHdrSize    = 20
+		secHdrSize     = 40
+		relocSize      = 10
+		scnCntInitData = 0x00000040
+		scnMemRead     = 0x40000000
 	)
 	ptrRaw := uint32(coffHdrSize + secHdrSize)
 	ptrRel := ptrRaw + uint32(len(rsrc))
@@ -363,7 +241,7 @@ func buildRsrcSyso(frames []iconFrame) []byte {
 
 	var out bytes.Buffer
 	// IMAGE_FILE_HEADER
-	_ = binary.Write(&out, le, uint16(machineAMD64))
+	_ = binary.Write(&out, le, machine)
 	_ = binary.Write(&out, le, uint16(1)) // NumberOfSections
 	_ = binary.Write(&out, le, uint32(0)) // TimeDateStamp
 	_ = binary.Write(&out, le, ptrSym)    // PointerToSymbolTable
@@ -390,7 +268,7 @@ func buildRsrcSyso(frames []iconFrame) []byte {
 	for _, r := range relocs {
 		_ = binary.Write(&out, le, r.vaddr)
 		_ = binary.Write(&out, le, uint32(0)) // SymbolTableIndex (.rsrc)
-		_ = binary.Write(&out, le, uint16(relAMD64ADDR32NB))
+		_ = binary.Write(&out, le, relocation)
 	}
 
 	// IMAGE_SYMBOL (18 bytes) for .rsrc section
@@ -407,11 +285,15 @@ func buildRsrcSyso(frames []iconFrame) []byte {
 	return out.Bytes()
 }
 
-func main() {
-	sizes := []int{16, 24, 32, 48, 64, 256}
+func resources(root string) (map[string][]byte, error) {
+	icon, err := oksvg.ReadIcon(filepath.Join(root, "web", "public", "icon.svg"), oksvg.StrictErrorMode)
+	if err != nil {
+		return nil, err
+	}
+	sizes := []int{16, 20, 24, 32, 40, 48, 64, 256}
 	frames := make([]iconFrame, 0, len(sizes))
 	for _, s := range sizes {
-		img := render(s)
+		img := render(icon, s)
 		var data []byte
 		if s >= 256 {
 			data = encodePNGFrame(img)
@@ -421,20 +303,27 @@ func main() {
 		frames = append(frames, iconFrame{size: s, data: data})
 	}
 
-	ico := buildICO(frames)
-	syso := buildRsrcSyso(frames)
+	files := map[string][]byte{filepath.Join(root, "cmd", "agentd", "icon.ico"): buildICO(frames)}
+	for arch, target := range map[string]struct{ machine, relocation uint16 }{
+		"amd64": {pe.IMAGE_FILE_MACHINE_AMD64, 0x0003},
+		"arm64": {pe.IMAGE_FILE_MACHINE_ARM64, 0x0002},
+		"386":   {pe.IMAGE_FILE_MACHINE_I386, 0x0007},
+	} {
+		path := filepath.Join(root, "internal", "winicon", "resource_windows_"+arch+".syso")
+		files[path] = buildRsrcSyso(frames, target.machine, target.relocation)
+	}
+	return files, nil
+}
 
-	outDir := filepath.Join("cmd", "agentd")
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+func main() {
+	files, err := resources(".")
+	if err != nil {
 		panic(err)
 	}
-	icoPath := filepath.Join(outDir, "icon.ico")
-	sysoPath := filepath.Join(outDir, "resource_windows_amd64.syso")
-	if err := os.WriteFile(icoPath, ico, 0o644); err != nil {
-		panic(err)
+	for path, data := range files {
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			panic(err)
+		}
+		fmt.Printf("Generated %s (%d bytes)\n", path, len(data))
 	}
-	if err := os.WriteFile(sysoPath, syso, 0o644); err != nil {
-		panic(err)
-	}
-	fmt.Printf("Generated %s (%d bytes) and %s (%d bytes)\n", icoPath, len(ico), sysoPath, len(syso))
 }

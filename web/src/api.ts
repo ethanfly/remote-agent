@@ -98,6 +98,10 @@ export const api = {
 
   listModels: () =>
     req<{ models: ModelProfile[]; active_source: string; active_model: string }>('/api/v1/models'),
+  saveEndpoint: (body: {
+    endpoint_id?: string; endpoint_name: string; provider: string; base_url: string; api_key?: string; clear_api_key: boolean
+    previous: Record<string,number>; remove: string[]; models: Partial<ModelProfile>[]
+  }) => req<{endpoint_id:string;count:number}>('/api/v1/models/endpoint',{method:'POST',body:JSON.stringify(body)}),
   createModel: (body: {
     name: string
     provider: string
@@ -127,7 +131,7 @@ export const api = {
   activateModel: (id: string) => req<{ ok: boolean }>(`/api/v1/models/${id}/activate`, { method: 'POST' }),
   deleteModel: (id: string) => req<{ ok: boolean }>(`/api/v1/models/${id}`, { method: 'DELETE' }),
   discoverModels: (body: { model_id?: string; base_url?: string; api_key?: string }) =>
-    req<{ models: Array<{ id: string; owned_by?: string }> }>('/api/v1/models/discover', {
+    req<{ models: Array<{ id: string; owned_by?: string; reasoning_hint?:string; auto_effort?:string }> }>('/api/v1/models/discover', {
       method: 'POST',
       body: JSON.stringify(body),
     }),

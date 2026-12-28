@@ -17,6 +17,24 @@ import (
 
 func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.Server, owner, other, device string, started chan bool) {
 	ctx := context.Background()
+	d, err := st.GetDeviceByID(ctx, device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := d.Policy
+	policy.FullControl = true
+	if err := st.UpdateDeviceConfig(ctx, d, d.Name, d.AllowedRoots, policy, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		latest, err := st.GetDeviceByID(ctx, device)
+		if err != nil || !latest.Policy.FullControl {
+			t.Fatal("微信改变了设备全控权限")
+		}
+		if err := st.UpdateDeviceConfig(ctx, latest, d.Name, d.AllowedRoots, d.Policy, nil); err != nil {
+			t.Fatal(err)
+		}
+	}()
 	model, err := st.GetDefaultModelProfile(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -27,11 +45,56 @@ func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.S
 		t.Fatal(string(raw))
 	}
 	send, receive, mock := pairMock(t, s, ts, owner, other, device, cs)
+	pc := &store.PairingCode{CodeHash: "second-code", OwnerID: d.OwnerID, DeviceName: "另一台电脑", AllowedRoots: []string{"/work"}, ExpiresAt: time.Now().Add(time.Minute).UnixMilli()}
+	if err := st.CreatePairingCode(ctx, pc); err != nil {
+		t.Fatal(err)
+	}
+	second := &store.Device{ID: "second-device", TokenHash: "test-token", OS: "linux", Policy: policy}
+	if err := st.ConsumePairingCode(ctx, pc.CodeHash, time.Now().UnixMilli(), second); err != nil {
+		t.Fatal(err)
+	}
+	cs2 := &store.ChatSession{ID: "second-project", DeviceID: second.ID, UserID: d.OwnerID, Title: "项目二", Project: &store.Project{Name: "项目二", Root: "/work", Model: model.ID}}
+	if err := st.CreateChatSession(ctx, cs2); err != nil {
+		t.Fatal(err)
+	}
+	for token, want := range map[string]bool{owner: true, other: false} {
+		code, raw := doJSON(t, ts.Client(), "GET", ts.URL+"/api/v1/weixin/projects", token, nil)
+		if code != 200 || strings.Contains(string(raw), cs2.ID) != want || strings.Contains(string(raw), `"project":null`) {
+			t.Fatal("invalid project list or leaked grant")
+		}
+	}
+	grant := func(want int, ids ...string) {
+		t.Helper()
+		status, raw := doJSON(t, ts.Client(), "POST", ts.URL+"/api/v1/weixin", owner, map[string]any{"action": "projects", "projects": ids})
+		if status != want {
+			t.Fatalf("grant: %d %s", status, raw)
+		}
+	}
+	grant(409, cs.ID, cs.ID)
+	grant(409, cs.ID, "missing")
+	grant(200, cs.ID, cs2.ID)
+	send(71, "alice", "设备列表")
+	receive("另一台电脑")
+	send(72, "alice", "切换 2")
+	receive("项目二")
+	s.MockWeixin(mock, nil)
+	send(73, "alice", "状态")
+	receive("另一台电脑")
+	if err := st.UpdateDeviceStatus(ctx, second.ID, "offline", true, 0); err != nil {
+		t.Fatal(err)
+	}
+	send(74, "alice", "状态")
+	receive("设备已暂停")
+	grant(409, cs.ID, cs2.ID)
+	grant(200, cs.ID)
+	send(75, "alice", "切换 2")
+	receive("序号无效")
 	send(4, "mallory", "新建")
 	send(5, "alice", "设备")
 	receive("微信项目")
 	send(6, "alice", "新建")
 	receive("微信对话 2")
+	grant(200, cs.ID)
 	send(7, "alice", "你好")
 	receive("已收到图片与文件")
 	s.MockWeixin(mock, nil)
@@ -85,6 +148,7 @@ func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.S
 	if approvalID == "" {
 		t.Fatal("未产生站内审批")
 	}
+	grant(409, cs.ID)
 	send(19, "alice", "批准")
 	receive("审批")
 	if row, err := st.GetApproval(ctx, approvalID); err != nil || row.State != "pending" {

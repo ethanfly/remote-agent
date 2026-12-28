@@ -104,7 +104,7 @@ func (s *Server) wxProject(ctx context.Context, owner, id string) (*store.ChatSe
 		return nil, nil, false
 	}
 	d, err := s.store.GetDeviceByID(ctx, cs.DeviceID)
-	if err != nil || d == nil || d.OwnerID != owner || d.RevokedAt != 0 || d.Status == "revoked" || d.Paused || d.Policy.FullControl || !cs.Project.Valid(d) {
+	if err != nil || d == nil || d.OwnerID != owner || d.RevokedAt != 0 || d.Status == "revoked" || d.Paused || !cs.Project.Valid(d) {
 		return nil, nil, false
 	}
 	u, err := s.store.GetUserByID(ctx, owner)
@@ -134,11 +134,82 @@ func (s *Server) wxGranted(ctx context.Context, owner string, m wxMapping, id st
 		// Legacy mappings lack a source. Require identical project settings.
 		original, err := s.store.GetChatSession(ctx, grant)
 		if err == nil && original != nil && original.UserID == owner && original.DeviceID == d.ID && original.Project != nil && *original.Project == *cs.Project {
-			m.Sources[id] = grant
+			if m.Sources != nil {
+				m.Sources[id] = grant
+			}
 			return cs, d, true
 		}
 	}
 	return nil, nil, false
+}
+
+func (s *Server) wxProjectsValid(ctx context.Context, owner string, ids []string) bool {
+	if len(ids) == 0 || len(ids) > 10 {
+		return false
+	}
+	seen := make(map[string]bool)
+	for _, id := range ids {
+		if seen[id] {
+			return false
+		}
+		seen[id] = true
+		if _, _, ok := s.wxProject(ctx, owner, id); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Keep the project list as the numbered prefix, followed by still-authorized derived sessions.
+func (s *Server) wxUpdateProjects(ctx context.Context, l *wxLogin, owner string, ids []string) bool {
+	c := &l.chat
+	c.Lock()
+	defer c.Unlock()
+	if !l.bound || c.running != "" || !s.wxOwner(ctx, owner, l.device) || !s.wxProjectsValid(ctx, owner, ids) {
+		return false
+	}
+	m, ok := s.wxRead(owner, c.binding)
+	if !ok || m.Sender == "" || m.Current < 0 || m.Current >= len(m.Sessions) {
+		return false
+	}
+	active := m.Sessions[m.Current]
+	old := m.Sessions
+	m.Projects, m.Sessions, m.Current = ids, append([]string(nil), ids...), 0
+	keep := make(map[string]bool)
+	for _, id := range ids {
+		keep[id] = true
+		// Explicitly granting a derived session makes it an independent project.
+		delete(m.Sources, id)
+	}
+	for _, id := range old {
+		if !keep[id] && keep[m.Sources[id]] {
+			m.Sessions = append(m.Sessions, id)
+		}
+	}
+	if len(m.Sessions) > 100 {
+		return false
+	}
+	for i, id := range m.Sessions {
+		keep[id] = true
+		if id == active {
+			m.Current = i
+		}
+	}
+	for id := range m.Sources {
+		if !keep[id] {
+			delete(m.Sources, id)
+		}
+	}
+	for id := range m.Native {
+		if !keep[id] {
+			delete(m.Native, id)
+		}
+	}
+	if !s.wxWrite(owner, c.binding, &m) {
+		return false
+	}
+	s.logger.Info("微信项目授权已修改", "owner", owner, "projects", len(ids))
+	return true
 }
 
 func (s *Server) wxPair(ctx context.Context, l *wxLogin, owner, action, code string, ids []string) bool {
@@ -172,10 +243,8 @@ func (s *Server) wxPair(ctx context.Context, l *wxLogin, owner, action, code str
 		}
 		return false
 	}
-	for _, id := range ids {
-		if _, _, ok := s.wxProject(ctx, owner, id); !ok {
-			return false
-		}
+	if !s.wxProjectsValid(ctx, owner, ids) {
+		return false
 	}
 	m.Sender = c.pending
 	m.Projects = ids
@@ -266,24 +335,34 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		return "没有正在执行的微信任务"
 	}
 	if in.Text == "帮助" {
-		return "Agent列表 · 切换 codex/claude/pi/opencode/antigravity/valimart/remote · 设备 · 切换 1 · 会话列表 · 新建 · 继续 1 · 状态 · 停止。直接发送文字对话，工具调用需回网页或设备审批。"
+		return "发送「设备」查看已授权的设备和项目，发送「切换 2」选择对应项目。会话列表 · 新建 · 继续 1 · 状态 · 停止 · Agent列表 · 切换 codex/claude/pi/opencode/antigravity/valimart/remote。工具调用均需回网页或设备审批。"
 	}
-	const denied = "项目授权失效、设备暂停或已开启全控，请回网页检查"
+	const denied = "项目授权失效或设备已暂停，请回网页检查"
 	const failed = "会话保存失败，请回网页核查"
-	if in.Text == "设备" || in.Text == "会话列表" {
+	if in.Text == "设备" || in.Text == "设备列表" || in.Text == "会话列表" {
 		var lines []string
 		for i, id := range m.Sessions {
 			cs, d, ok := s.wxGranted(ctx, in.Owner, m, id)
 			if !ok {
 				continue
 			}
-			if in.Text == "设备" && i >= len(m.Projects) {
+			if in.Text != "会话列表" && i >= len(m.Projects) {
 				break
 			}
-			lines = append(lines, fmt.Sprintf("%d %s / %s · %s", i+1, d.Name, cs.Project.Name, cs.Title))
+			state := "离线"
+			if d.Status == "online" {
+				state = "在线"
+			}
+			if i == m.Current || in.Text != "会话列表" && m.Sources[m.Sessions[m.Current]] == id {
+				state += " · 当前"
+			}
+			lines = append(lines, fmt.Sprintf("%d %s / %s · %s（%s）", i+1, d.Name, cs.Project.Name, cs.Title, state))
 		}
 		if len(lines) == 0 {
 			return denied
+		}
+		if in.Text != "会话列表" {
+			lines = append(lines, "发送「切换 序号」选择设备和项目")
 		}
 		return strings.Join(lines, "\n")
 	}
@@ -335,7 +414,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		if !s.wxWrite(in.Owner, in.Binding, &m) {
 			return failed
 		}
-		return fmt.Sprintf("已选择会话 %d", n)
+		return fmt.Sprintf("已选择会话 %d · %s / %s", n, device.Name, selected.Project.Name)
 	}
 	cs, d, ok := s.wxGranted(ctx, in.Owner, m, m.Sessions[m.Current])
 	if !ok {
@@ -381,6 +460,14 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 	if err != nil || u == nil {
 		return denied
 	}
+	checkGrant := func(checkCtx context.Context) bool {
+		latest, ok := s.wxRead(in.Owner, in.Binding)
+		if !ok || latest.Sender != in.Sender || latest.Current < 0 || latest.Current >= len(latest.Sessions) || latest.Sessions[latest.Current] != cs.ID || !s.wxOwner(checkCtx, in.Owner, in.Device) {
+			return false
+		}
+		project, device, ok := s.wxGranted(checkCtx, in.Owner, latest, cs.ID)
+		return ok && device.ID == d.ID && *project.Project == *cs.Project
+	}
 	if current.Provider != "" {
 		if current.Pending {
 			return "上次新建结果未确认，请回网页检查历史或明确发送「新建」"
@@ -393,7 +480,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 			}
 		}
 		q := localagents.Chat{Device: d.ID, Root: cs.Project.Root, Provider: current.Provider, ID: current.ID, Prompt: in.Text}
-		run := s.startNative(agent.WechatContext(ctx), u, d, q, nativeKey(u, d, "wx/"+in.Binding+"/"+in.ID))
+		run := s.startNative(agent.WechatContext(ctx, checkGrant), u, d, q, nativeKey(u, d, "wx/"+in.Binding+"/"+in.ID))
 		if run == nil {
 			if current.Pending {
 				current.Pending = false
@@ -429,13 +516,16 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 				}
 			}
 			c.Unlock()
-			if _, latest, ok := s.wxGranted(ctx, in.Owner, m, cs.ID); ok && nativeAllowed(u, latest, q.Root) {
+			if _, latest, ok := s.wxGranted(ctx, in.Owner, m, cs.ID); ok && nativeAllowed(u, latest, q.Root) && checkGrant(ctx) {
 				if wxSend(answer, reply) != nil {
 					s.logger.Warn("微信回复失败", "owner", in.Owner)
 				}
 			}
 		}()
 		return "已提交，请在网页审批并在设备确认"
+	}
+	if s.coord.SessionAgentEngine(cs) == agent.EngineFreeHand && s.coord.SessionBashTarget(cs) == agent.TargetSandbox {
+		return "微信仅支持远程设备，请在网页将此会话的执行位置切回远程设备。"
 	}
 	model, err := s.coord.ResolveModel(ctx, cs.Project.Model)
 	if err != nil || model == nil || model.ProfileID != cs.Project.Model {
@@ -454,7 +544,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		stop := context.AfterFunc(ctx, cancel)
 		defer stop()
 		var answer string
-		success := s.coord.RunAgentTurnWithAttachments(agent.WechatContext(turn), u, d, cs, in.Text, model.ProfileID, nil, agent.Route{Primary: model, Answer: &answer})
+		success := s.coord.RunAgentTurnWithAttachments(agent.WechatContext(turn, checkGrant), u, d, cs, in.Text, model.ProfileID, nil, agent.Route{Primary: model, Answer: &answer})
 		if turn.Err() != nil {
 			answer = "本轮已停止"
 		} else if !success || strings.TrimSpace(answer) == "" {
@@ -465,7 +555,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		finish()
 		c.running = ""
 		c.Unlock()
-		if _, _, ok := s.wxGranted(ctx, in.Owner, m, cs.ID); ok && ctx.Err() == nil {
+		if ctx.Err() == nil && checkGrant(ctx) {
 			if err := wxSend(answer, reply); err != nil {
 				s.logger.Warn("微信回复失败", "owner", in.Owner)
 			}

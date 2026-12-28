@@ -388,7 +388,9 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 	} else {
 		envNote.WriteString("The remote target device is a Unix-like system; run POSIX sh/bash compatible commands.")
 	}
-	if policy.FullControl && target == TargetDevice {
+	if ctx.Value(wechatApproval{}) != nil {
+		envNote.WriteString(" Every device command requires separate approval outside WeChat.")
+	} else if policy.FullControl && target == TargetDevice {
 		envNote.WriteString(" This device is in full-control mode (commands run directly without per-command prompts).")
 	}
 	if sp := strings.TrimSpace(llm.SystemPrompt); sp != "" {
@@ -555,12 +557,17 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 			payload["reset"] = false
 			payload["retry"] = true
 		}
+		temperature := curLLM.Temperature
+		if completionTokens(curLLM.Model) && curLLM.ReasoningEffort != "none" {
+			temperature = 0
+		}
 		payload["model"] = map[string]any{
-			"model":       curLLM.Model,
-			"base_url":    curLLM.BaseURL,
-			"api_key":     curLLM.APIKey,
-			"temperature": curLLM.Temperature,
-			"max_tokens":  curLLM.MaxTokens,
+			"model":             curLLM.Model,
+			"base_url":          curLLM.BaseURL,
+			"api_key":           curLLM.APIKey,
+			"temperature":       temperature,
+			"reasoning_options": ModelReasoning(curLLM.BaseURL, curLLM.Model, curLLM.ReasoningEffort),
+			"max_tokens":        curLLM.MaxTokens,
 		}
 		bodyBytes, _ := json.Marshal(payload)
 		if attemptIdx > 0 {

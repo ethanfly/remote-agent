@@ -36,6 +36,11 @@ export interface User {
 }
 
 export interface ModelProfile {
+  endpoint_id?: string
+  endpoint_name?: string
+  reasoning_effort?: string
+  reasoning_hint?: string
+  auto_effort?: string
   id: string
   name: string
   provider: 'vllm' | 'openai' | 'deepseek' | 'ollama' | 'custom' | string

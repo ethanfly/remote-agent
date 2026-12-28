@@ -197,6 +197,7 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Delete("/models/{id}", s.handleDeleteModel)
 			pr.Post("/models/{id}/activate", s.handleActivateModel)
 			pr.Post("/models/discover", s.handleDiscoverModels)
+			pr.Post("/models/endpoint", s.handleSaveEndpoint)
 			pr.Post("/models/test", s.handleTestModel)
 
 			pr.Get("/skills", s.handleListSkills)
@@ -277,6 +278,7 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Post("/schedules", s.handleSchedules)
 			pr.Get("/tasks", s.handleTasks)
 			pr.Get("/weixin", s.handleWeixin)
+			pr.Get("/weixin/projects", s.handleWeixinProjects)
 			pr.Post("/weixin", s.handleWeixin)
 			pr.Get("/notifications", s.handleNotifications)
 			pr.Post("/notifications", s.handleNotifications)

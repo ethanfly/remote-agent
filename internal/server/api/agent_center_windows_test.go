@@ -358,7 +358,7 @@ func TestAgentCenter(t *testing.T) {
 		t.Fatal(string(audit))
 	}
 	t.Run("NativeWeixin", func(t *testing.T) {
-		pol.FullControl = false
+		pol.FullControl = true
 		update()
 		cs := store.ChatSession{ID: "native-project", UserID: d.OwnerID, DeviceID: d.ID, Title: "project", Project: &store.Project{Name: "native", Root: workDir}}
 		if err := st.CreateChatSession(ctx, &cs); err != nil {

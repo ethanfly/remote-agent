@@ -250,34 +250,7 @@ function toolIconFor(name: string) {
 }
 
 function BrandMark({ size }: { size?: number }) {
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 128 128"
-      width={size}
-      height={size}
-      aria-hidden="true"
-    >
-      <path
-        d="M34 44 L58 64 L34 84"
-        fill="none"
-        style={{ stroke: 'var(--mark-fg)' }}
-        strokeWidth="10"
-        strokeLinecap="square"
-        strokeLinejoin="miter"
-      />
-      <line
-        x1="66"
-        y1="84"
-        x2="96"
-        y2="84"
-        style={{ stroke: 'var(--mark-fg)' }}
-        strokeWidth="10"
-        strokeLinecap="square"
-      />
-      <circle cx="93" cy="39" r="9" style={{ fill: 'var(--mark-dot)' }} />
-    </svg>
-  )
+  return <img src="/icon.svg" width={size} height={size} alt="" aria-hidden="true" />
 }
 
 function readInitialTheme(): Theme {
@@ -344,12 +317,15 @@ export default function App() {
     api.meta().then(setMeta).catch(() => {})
   }, [])
 
-  const refreshModels = useCallback(async () => {
-    const res = await api.listModels()
-    setModels(res.models)
+  const updateModels = useCallback((list: ModelProfile[]) => {
+    setModels(list)
     const saved = user ? readUiPrefs(user.id) : {}
-    setSelectedModelId((cur) => chooseRestoredModel(cur, saved.modelId, res.models))
+    setSelectedModelId((cur) => chooseRestoredModel(cur, saved.modelId, list))
   }, [user?.id])
+
+  const refreshModels = useCallback(async () => {
+    updateModels((await api.listModels()).models)
+  }, [updateModels])
 
   const refreshApprovals = useCallback(async () => {
     const list = await api.listApprovals('', approvalTarget || '')
@@ -777,12 +753,8 @@ export default function App() {
             {tab === 'models' && (
               <ModelsView
                 user={user}
-                onModelsUpdated={(list) => {
-                  setModels(list)
-                  const saved = readUiPrefs(user.id)
-                  setSelectedModelId((cur) => chooseRestoredModel(cur, saved.modelId, list))
-                  api.meta().then(setMeta).catch(() => {})
-                }}
+                onModelsUpdated={updateModels}
+                refreshMeta={refreshMeta}
                 flash={flash}
               />
             )}
@@ -822,7 +794,8 @@ export default function App() {
                   onLogout={async () => { await api.logout(); setUser(null) }}
                   flash={flash}
                 />
-                <WeixinSettings key={user.id} devices={devices.filter(d => d.owner_id === user.id)} />
+                <WeixinSettings key={user.id} devices={devices} owner={user.id} models={models}
+                  onDevices={() => navigate('devices')} onCreated={s => { if (s.device_id === activeDeviceId) void refreshSessions(activeDeviceId).catch(() => {}) }} />
                 {user.role === 'admin' && <AlertsSettings flash={flash} />}
               </div>
             )}
@@ -1579,7 +1552,7 @@ function ConsoleView({
   const terminalReason = project || !device.policy?.full_control || device.allowed_roots?.length !== 1 || device.allowed_roots[0] !== '*'
     ? '受限工作区已禁用交互终端' : device.paused ? '设备已暂停' : device.status !== 'online' ? '设备离线'
     : !device.capabilities?.includes('terminal.v1') ? '设备不支持交互终端' : ''
-  const modelItems = models.map(m => ({ value: m.id, label: m.name, hint: m.model, badge: m.is_default ? '默认' : undefined }))
+  const modelItems = models.map(m => ({ value: m.id, label: m.name, hint: [m.endpoint_name || m.provider, m.model].join(' · '), badge: m.is_default ? '默认' : undefined }))
   const targetReady = device.status !== 'revoked' && (sandboxSelected || (device.status === 'online' && !device.paused))
   const canSend = !configLocked && !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && targetReady
 

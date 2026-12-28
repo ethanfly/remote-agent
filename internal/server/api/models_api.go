@@ -12,11 +12,13 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/ethanfly/remote-agent/internal/server/agent"
 	"github.com/ethanfly/remote-agent/internal/server/auth"
 	"github.com/ethanfly/remote-agent/internal/store"
 )
 
 func (s *Server) decorateModelProfile(mp *store.ModelProfile) {
+	mp.AutoEffort = agent.AutoEffort(mp.Model, mp.ReasoningHint)
 	if mp.APIKeyEnc != "" {
 		if plain, err := auth.DecryptSecret(s.cfg.SecretKey, mp.APIKeyEnc); err == nil {
 			mp.APIKeyMasked = auth.MaskSecret(plain)
@@ -36,6 +38,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.groupEndpoints(list)
 	for i := range list {
 		s.decorateModelProfile(&list[i])
 	}
@@ -75,6 +78,7 @@ func (s *Server) handleCreateModel(w http.ResponseWriter, r *http.Request) {
 		BaseURL      string  `json:"base_url"`
 		APIKey       string  `json:"api_key"`
 		Model        string  `json:"model"`
+		Effort       string  `json:"reasoning_effort"`
 		Temperature  float64 `json:"temperature"`
 		MaxTokens    int     `json:"max_tokens"`
 		SystemPrompt string  `json:"system_prompt"`
@@ -90,7 +94,11 @@ func (s *Server) handleCreateModel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "base_url and model are required")
 		return
 	}
-	if !strings.HasPrefix(req.BaseURL, "http://") && !strings.HasPrefix(req.BaseURL, "https://") {
+	if req.Effort != "" && !agent.ValidEffort(req.Effort) {
+		writeError(w, 400, "无效思考等级")
+		return
+	}
+	if !validModelURL(req.BaseURL) {
 		writeError(w, http.StatusBadRequest, "base_url must start with http:// or https://")
 		return
 	}
@@ -106,17 +114,18 @@ func (s *Server) handleCreateModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mp := &store.ModelProfile{
-		ID:           auth.NewID("mdl"),
-		Name:         req.Name,
-		Provider:     req.Provider,
-		BaseURL:      req.BaseURL,
-		APIKeyEnc:    enc,
-		Model:        req.Model,
-		Temperature:  req.Temperature,
-		MaxTokens:    req.MaxTokens,
-		SystemPrompt: req.SystemPrompt,
-		IsDefault:    req.IsDefault,
-		CreatedBy:    currentUser(r).ID,
+		ID:              auth.NewID("mdl"),
+		Name:            req.Name,
+		Provider:        req.Provider,
+		BaseURL:         req.BaseURL,
+		APIKeyEnc:       enc,
+		Model:           req.Model,
+		ReasoningEffort: req.Effort,
+		Temperature:     req.Temperature,
+		MaxTokens:       req.MaxTokens,
+		SystemPrompt:    req.SystemPrompt,
+		IsDefault:       req.IsDefault,
+		CreatedBy:       currentUser(r).ID,
 	}
 	if err := s.store.CreateModelProfile(r.Context(), mp); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -148,12 +157,24 @@ func (s *Server) handleUpdateModel(w http.ResponseWriter, r *http.Request) {
 		APIKey       *string  `json:"api_key"`
 		ClearAPIKey  bool     `json:"clear_api_key"`
 		Model        *string  `json:"model"`
+		Effort       *string  `json:"reasoning_effort"`
 		Temperature  *float64 `json:"temperature"`
 		MaxTokens    *int     `json:"max_tokens"`
 		SystemPrompt *string  `json:"system_prompt"`
 		IsDefault    *bool    `json:"is_default"`
 	}
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Effort != nil {
+		if !agent.ValidEffort(*req.Effort) {
+			writeError(w, 400, "无效思考等级")
+			return
+		}
+		mp.ReasoningEffort = *req.Effort
+	}
+	if mp.EndpointID != "" && (req.APIKey != nil && *req.APIKey != "" || req.ClearAPIKey || req.BaseURL != nil && *req.BaseURL != mp.BaseURL || req.Provider != nil && *req.Provider != mp.Provider || req.Model != nil && *req.Model != mp.Model) {
+		writeError(w, 409, "请在供应商端点中修改连接配置和模型列表")
 		return
 	}
 	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
@@ -164,13 +185,20 @@ func (s *Server) handleUpdateModel(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.BaseURL != nil && strings.TrimSpace(*req.BaseURL) != "" {
 		u := strings.TrimRight(strings.TrimSpace(*req.BaseURL), "/")
-		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+		if !validModelURL(u) {
 			writeError(w, http.StatusBadRequest, "base_url must start with http:// or https://")
+			return
+		}
+		if u != mp.BaseURL && mp.APIKeyEnc != "" && !req.ClearAPIKey && (req.APIKey == nil || strings.TrimSpace(*req.APIKey) == "") {
+			writeError(w, 400, "修改地址后请重新输入密钥")
 			return
 		}
 		mp.BaseURL = u
 	}
 	if req.Model != nil && strings.TrimSpace(*req.Model) != "" {
+		if mp.Model != strings.TrimSpace(*req.Model) {
+			mp.ReasoningHint = ""
+		}
 		mp.Model = strings.TrimSpace(*req.Model)
 	}
 	if req.ClearAPIKey {
@@ -260,11 +288,22 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 				baseURL = strings.TrimRight(mp.BaseURL, "/")
 			}
 			if apiKey == "" && mp.APIKeyEnc != "" {
-				apiKey, _ = auth.DecryptSecret(s.cfg.SecretKey, mp.APIKeyEnc)
+				if baseURL != strings.TrimRight(mp.BaseURL, "/") {
+					writeError(w, 400, "修改地址后请重新输入密钥")
+					return
+				}
+				apiKey, err = auth.DecryptSecret(s.cfg.SecretKey, mp.APIKeyEnc)
+				if err != nil {
+					writeError(w, 400, "已保存的密钥不可用，请重新输入")
+					return
+				}
 			}
+		} else {
+			writeError(w, 404, "模型配置不存在")
+			return
 		}
 	}
-	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+	if !validModelURL(baseURL) {
 		writeError(w, http.StatusBadRequest, "base_url must start with http:// or https://")
 		return
 	}
@@ -276,7 +315,8 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 	if apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := agent.ModelHTTPClient(15 * time.Second)
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "无法连接到模型服务: "+err.Error())
@@ -285,21 +325,29 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if resp.StatusCode >= 300 {
-		writeError(w, http.StatusBadGateway, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncate(string(raw), 300)))
+		writeError(w, http.StatusBadGateway, fmt.Sprintf("模型列表请求失败 (HTTP %d)，请检查地址和 API Key", resp.StatusCode))
 		return
 	}
 	var parsed struct {
-		Data []struct {
-			ID      string `json:"id"`
-			OwnedBy string `json:"owned_by"`
-			Root    string `json:"root"`
-		} `json:"data"`
+		Data []catalogModel `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		writeError(w, http.StatusBadGateway, "解析 /models 响应失败: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"models": parsed.Data})
+	seen := map[string]bool{}
+	models := []catalogModel{}
+	for _, m := range parsed.Data {
+		m.ID = strings.TrimSpace(m.ID)
+		if m.ID == "" || len(m.ID) > 512 || strings.ContainsAny(m.ID, "\r\n\x00") || seen[m.ID] {
+			continue
+		}
+		seen[m.ID] = true
+		m.Hint = m.recommendation()
+		m.Auto = agent.AutoEffort(m.ID, m.Hint)
+		models = append(models, m)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": models})
 }
 
 // handleTestModel sends a tiny chat completion ping to verify connectivity and latency.
@@ -320,6 +368,7 @@ func (s *Server) handleTestModel(w http.ResponseWriter, r *http.Request) {
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
 	apiKey := strings.TrimSpace(req.APIKey)
 	modelName := strings.TrimSpace(req.Model)
+	effort := agent.AutoEffort(modelName, "")
 	if req.ModelID != "" {
 		mp, err := s.store.GetModelProfile(r.Context(), req.ModelID)
 		if err == nil {
@@ -329,12 +378,26 @@ func (s *Server) handleTestModel(w http.ResponseWriter, r *http.Request) {
 			if modelName == "" {
 				modelName = mp.Model
 			}
-			if apiKey == "" && mp.APIKeyEnc != "" {
-				apiKey, _ = auth.DecryptSecret(s.cfg.SecretKey, mp.APIKeyEnc)
+			if modelName == mp.Model {
+				effort = agent.EffectiveEffort(modelName, mp.ReasoningEffort, mp.ReasoningHint)
 			}
+			if apiKey == "" && mp.APIKeyEnc != "" {
+				if baseURL != strings.TrimRight(mp.BaseURL, "/") {
+					writeError(w, 400, "修改地址后请重新输入密钥")
+					return
+				}
+				apiKey, err = auth.DecryptSecret(s.cfg.SecretKey, mp.APIKeyEnc)
+				if err != nil {
+					writeError(w, 400, "已保存的密钥不可用，请重新输入")
+					return
+				}
+			}
+		} else {
+			writeError(w, 404, "模型配置不存在")
+			return
 		}
 	}
-	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
+	if !validModelURL(baseURL) {
 		writeError(w, http.StatusBadRequest, "base_url must start with http:// or https://")
 		return
 	}
@@ -342,13 +405,20 @@ func (s *Server) handleTestModel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "model is required")
 		return
 	}
-	body, _ := json.Marshal(map[string]any{
-		"model": modelName,
-		"messages": []map[string]string{
-			{"role": "user", "content": "Reply with OK only."},
-		},
-		"max_tokens": 16,
-	})
+	ping := struct {
+		agent.ReasoningOptions
+		Model               string              `json:"model"`
+		Messages            []map[string]string `json:"messages"`
+		MaxTokens           int                 `json:"max_tokens,omitempty"`
+		MaxCompletionTokens int                 `json:"max_completion_tokens,omitempty"`
+	}{ReasoningOptions: agent.ModelReasoning(baseURL, modelName, effort), Model: modelName, Messages: []map[string]string{{"role": "user", "content": "Reply with OK only."}}, MaxTokens: 16}
+	if effort != "" {
+		ping.MaxTokens = 512
+	}
+	if agent.UsesCompletionTokens(modelName) {
+		ping.MaxCompletionTokens, ping.MaxTokens = ping.MaxTokens, 0
+	}
+	body, _ := json.Marshal(ping)
 	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -359,7 +429,9 @@ func (s *Server) handleTestModel(w http.ResponseWriter, r *http.Request) {
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	start := time.Now()
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(httpReq)
+	client := agent.ModelHTTPClient(30 * time.Second)
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(httpReq)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "latency_ms": latency, "error": err.Error()})

@@ -39,6 +39,13 @@ func modelClient() *http.Client {
 	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
+// ModelHTTPClient applies the same network restrictions to admin discovery and tests.
+func ModelHTTPClient(timeout time.Duration) *http.Client {
+	client := modelClient()
+	client.Timeout = timeout
+	return client
+}
+
 func (c *Coordinator) BeginTurn(id string) (context.Context, func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -141,6 +148,13 @@ func (c *Coordinator) callLLM(parent context.Context, llm *ResolvedLLM, msgs []c
 }
 
 func (c *Coordinator) requestModel(parent context.Context, llm *ResolvedLLM, body chatCompletionReq, result *chatMsg, emit func(string)) (err error) {
+	body.ReasoningOptions = ModelReasoning(llm.BaseURL, llm.Model, llm.ReasoningEffort)
+	if completionTokens(llm.Model) {
+		body.MaxCompletionTokens, body.MaxTokens = body.MaxTokens, 0
+		if llm.ReasoningEffort != "none" {
+			body.Temperature = nil
+		}
+	}
 	data, err := json.Marshal(body)
 	if err != nil {
 		return err

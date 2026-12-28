@@ -102,6 +102,30 @@ func (s *Server) wxOwner(ctx context.Context, owner, device string) bool {
 	d, err := s.store.GetDeviceByID(ctx, device)
 	return err == nil && d != nil && d.OwnerID == owner && d.RevokedAt == 0 && d.Status != "revoked"
 }
+func (s *Server) wxCanBind(ctx context.Context, owner, device string) bool {
+	d, err := s.store.GetDeviceByID(ctx, device)
+	return err == nil && d != nil && d.OwnerID == owner && d.RevokedAt == 0 && d.Status != "revoked" && !d.Paused
+}
+func (s *Server) handleWeixinProjects(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	owner := currentUser(r).ID
+	rows, err := s.store.ListProjectSessions(r.Context(), owner)
+	if err != nil {
+		writeError(w, 500, "读取项目会话失败")
+		return
+	}
+	list := make([]store.ChatSession, 0, len(rows))
+	for _, row := range rows {
+		if row.Project == nil {
+			continue
+		}
+		// Only send the fields needed to identify the workspace in settings.
+		row.Project = &store.Project{Name: row.Project.Name, Root: row.Project.Root, Model: row.Project.Model}
+		list = append(list, row)
+	}
+	writeJSON(w, 200, list)
+}
+
 func (s *Server) handleWeixin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	owner := currentUser(r).ID
@@ -131,6 +155,11 @@ func (s *Server) handleWeixin(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx := r.Context()
 		switch change.Action {
+		case "projects":
+			if !s.wxUpdateProjects(ctx, login, owner, change.Projects) {
+				writeError(w, 409, "请先结束微信任务，并选择 1 至 10 个本人设备上的有效项目会话")
+				return
+			}
 		case "pair", "confirm":
 			if !s.wxPair(ctx, login, owner, change.Action, change.Code, change.Projects) {
 				writeError(w, 409, "配对已失效、操作频繁或项目未授权，请检查后重试")
@@ -153,8 +182,8 @@ func (s *Server) handleWeixin(w http.ResponseWriter, r *http.Request) {
 			login.state.Store("disabled")
 			s.logger.Info("微信已解绑", "owner", owner)
 		case "login":
-			if !s.wxOwner(ctx, owner, change.Device) {
-				writeError(w, 403, "仅设备所有者可启用微信")
+			if !s.wxCanBind(ctx, owner, change.Device) {
+				writeError(w, 403, "请选择本人未暂停、未吊销的设备")
 				return
 			}
 			if login.bound {
@@ -174,7 +203,7 @@ func (s *Server) handleWeixin(w http.ResponseWriter, r *http.Request) {
 				writeError(w, 409, "请重新获取二维码")
 				return
 			}
-			if !s.wxOwner(ctx, owner, login.device) {
+			if !s.wxCanBind(ctx, owner, login.device) {
 				writeError(w, 403, "设备授权已失效")
 				return
 			}
@@ -196,7 +225,7 @@ func (s *Server) handleWeixin(w http.ResponseWriter, r *http.Request) {
 					writeError(w, 502, "微信确认信息无效")
 					return
 				}
-				if !s.wxOwner(ctx, owner, login.device) {
+				if !s.wxCanBind(ctx, owner, login.device) {
 					writeError(w, 403, "设备授权已失效")
 					return
 				}

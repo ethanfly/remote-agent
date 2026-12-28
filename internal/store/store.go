@@ -108,6 +108,10 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	}
 	// Additive column migrations for existing databases.
 	for _, stmt := range []string{
+		"ALTER TABLE model_profiles ADD COLUMN endpoint_id TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE model_profiles ADD COLUMN endpoint_name TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE model_profiles ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'auto'",
+		"ALTER TABLE model_profiles ADD COLUMN reasoning_hint TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE chat_sessions ADD COLUMN project_json TEXT NOT NULL DEFAULT 'null'",
 		"ALTER TABLE chat_sessions ADD COLUMN agent_engine TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE chat_sessions ADD COLUMN bash_target TEXT NOT NULL DEFAULT ''",
@@ -670,13 +674,26 @@ func (s *Store) GetChatSession(ctx context.Context, id string) (*ChatSession, er
 }
 
 func (s *Store) ListChatSessions(ctx context.Context, userID, deviceID string) ([]ChatSession, error) {
+	return s.listSessions(ctx, userID, deviceID, false)
+}
+
+// ListProjectSessions keeps ordinary chat traffic from displacing older grants.
+func (s *Store) ListProjectSessions(ctx context.Context, userID string) ([]ChatSession, error) {
+	return s.listSessions(ctx, userID, "", true)
+}
+
+func (s *Store) listSessions(ctx context.Context, userID, deviceID string, projectsOnly bool) ([]ChatSession, error) {
 	query := `SELECT id, user_id, device_id, title, created_at, updated_at, project_json, agent_engine, bash_target FROM chat_sessions WHERE user_id = ?`
 	args := []any{userID}
 	if deviceID != "" {
 		query += ` AND device_id = ?`
 		args = append(args, deviceID)
 	}
-	query += ` ORDER BY updated_at DESC LIMIT 100`
+	if projectsOnly {
+		query += ` AND project_json <> 'null' ORDER BY updated_at DESC`
+	} else {
+		query += ` ORDER BY updated_at DESC LIMIT 100`
+	}
 	rows, err := s.db.QueryContext(ctx, s.q(query), args...)
 	if err != nil {
 		return nil, err
@@ -1181,11 +1198,13 @@ func scanApproval(sc scanner) (*Approval, error) {
 
 // ---------- Model Profiles (vLLM / OpenAI-compatible) ----------
 
+const modelColumns = `id, name, provider, base_url, api_key_enc, model, temperature, max_tokens, system_prompt, is_default, created_by, created_at, updated_at, endpoint_id, endpoint_name, reasoning_effort, reasoning_hint`
+
 func (s *Store) ListModelProfiles(ctx context.Context) ([]ModelProfile, error) {
 	rows, err := s.db.QueryContext(ctx, s.q(`
-		SELECT id, name, provider, base_url, api_key_enc, model, temperature, max_tokens, system_prompt, is_default, created_by, created_at, updated_at
+		SELECT `+modelColumns+`
 		FROM model_profiles
-		ORDER BY is_default DESC, updated_at DESC
+		ORDER BY is_default DESC, updated_at DESC, id
 	`))
 	if err != nil {
 		return nil, err
@@ -1204,7 +1223,7 @@ func (s *Store) ListModelProfiles(ctx context.Context) ([]ModelProfile, error) {
 
 func (s *Store) GetModelProfile(ctx context.Context, id string) (*ModelProfile, error) {
 	row := s.db.QueryRowContext(ctx, s.q(`
-		SELECT id, name, provider, base_url, api_key_enc, model, temperature, max_tokens, system_prompt, is_default, created_by, created_at, updated_at
+		SELECT `+modelColumns+`
 		FROM model_profiles WHERE id = ?
 	`), id)
 	return scanModelProfile(row)
@@ -1212,9 +1231,9 @@ func (s *Store) GetModelProfile(ctx context.Context, id string) (*ModelProfile, 
 
 func (s *Store) GetDefaultModelProfile(ctx context.Context) (*ModelProfile, error) {
 	row := s.db.QueryRowContext(ctx, s.q(`
-		SELECT id, name, provider, base_url, api_key_enc, model, temperature, max_tokens, system_prompt, is_default, created_by, created_at, updated_at
+		SELECT `+modelColumns+`
 		FROM model_profiles
-		ORDER BY is_default DESC, updated_at DESC
+		ORDER BY is_default DESC, updated_at DESC, id
 		LIMIT 1
 	`))
 	return scanModelProfile(row)
@@ -1241,14 +1260,19 @@ func (s *Store) CreateModelProfile(ctx context.Context, mp *ModelProfile) error 
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, s.q(`
-		INSERT INTO model_profiles (id, name, provider, base_url, api_key_enc, model, temperature, max_tokens, system_prompt, is_default, created_by, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`), mp.ID, mp.Name, mp.Provider, mp.BaseURL, mp.APIKeyEnc, mp.Model, mp.Temperature, mp.MaxTokens, mp.SystemPrompt, mp.IsDefault, mp.CreatedBy, mp.CreatedAt, mp.UpdatedAt)
-	if err != nil {
+	if err := s.insertModel(ctx, tx, mp); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Store) insertModel(ctx context.Context, tx *sql.Tx, mp *ModelProfile) error {
+	if mp.ReasoningEffort == "" {
+		mp.ReasoningEffort = "auto"
+	}
+	_, err := tx.ExecContext(ctx, s.q(`INSERT INTO model_profiles (`+modelColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		mp.ID, mp.Name, mp.Provider, mp.BaseURL, mp.APIKeyEnc, mp.Model, mp.Temperature, mp.MaxTokens, mp.SystemPrompt, mp.IsDefault, mp.CreatedBy, mp.CreatedAt, mp.UpdatedAt, mp.EndpointID, mp.EndpointName, mp.ReasoningEffort, mp.ReasoningHint)
+	return err
 }
 
 func (s *Store) UpdateModelProfile(ctx context.Context, mp *ModelProfile) error {
@@ -1263,13 +1287,82 @@ func (s *Store) UpdateModelProfile(ctx context.Context, mp *ModelProfile) error 
 			return err
 		}
 	}
-	_, err = tx.ExecContext(ctx, s.q(`
-		UPDATE model_profiles
-		SET name = ?, provider = ?, base_url = ?, api_key_enc = ?, model = ?, temperature = ?, max_tokens = ?, system_prompt = ?, is_default = ?, updated_at = ?
-		WHERE id = ?
-	`), mp.Name, mp.Provider, mp.BaseURL, mp.APIKeyEnc, mp.Model, mp.Temperature, mp.MaxTokens, mp.SystemPrompt, mp.IsDefault, mp.UpdatedAt, mp.ID)
+	if err := s.updateModel(ctx, tx, mp); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) updateModel(ctx context.Context, tx *sql.Tx, mp *ModelProfile) error {
+	res, err := tx.ExecContext(ctx, s.q(`UPDATE model_profiles SET name=?, provider=?, base_url=?, api_key_enc=?, model=?, temperature=?, max_tokens=?, system_prompt=?, is_default=?, updated_at=?, endpoint_id=?, endpoint_name=?, reasoning_effort=?, reasoning_hint=? WHERE id=?`),
+		mp.Name, mp.Provider, mp.BaseURL, mp.APIKeyEnc, mp.Model, mp.Temperature, mp.MaxTokens, mp.SystemPrompt, mp.IsDefault, mp.UpdatedAt, mp.EndpointID, mp.EndpointName, mp.ReasoningEffort, mp.ReasoningHint, mp.ID)
 	if err != nil {
 		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// SaveModelEndpoint commits the whole selection together and keeps existing profile IDs stable.
+func (s *Store) SaveModelEndpoint(ctx context.Context, before, selected []ModelProfile) error {
+	if len(selected) == 0 {
+		return ErrConflict
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM model_profiles`).Scan(&count); err != nil {
+		return err
+	}
+	old := map[string]ModelProfile{}
+	for _, m := range before {
+		var version int64
+		var active bool
+		if err := tx.QueryRowContext(ctx, s.q(`SELECT updated_at,is_default FROM model_profiles WHERE id=?`), m.ID).Scan(&version, &active); err != nil || version != m.UpdatedAt || active != m.IsDefault {
+			return ErrConflict
+		}
+		old[m.ID] = m
+	}
+	if count == 0 {
+		selected[0].IsDefault = true
+		for i := 1; i < len(selected); i++ {
+			if selected[i].IsDefault {
+				selected[0].IsDefault = false
+			}
+		}
+	}
+	for _, m := range selected {
+		if m.IsDefault {
+			if _, err := tx.ExecContext(ctx, s.q(`UPDATE model_profiles SET is_default=? WHERE is_default=?`), false, true); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	now := time.Now().UnixMilli()
+	for i := range selected {
+		m := &selected[i]
+		if prev, ok := old[m.ID]; ok {
+			m.UpdatedAt = max(now, prev.UpdatedAt+1)
+			delete(old, m.ID)
+			err = s.updateModel(ctx, tx, m)
+		} else {
+			m.CreatedAt, m.UpdatedAt = now, now
+			err = s.insertModel(ctx, tx, m)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	for id := range old {
+		if _, err := tx.ExecContext(ctx, s.q(`DELETE FROM model_profiles WHERE id=?`), id); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -1318,7 +1411,7 @@ func (s *Store) PairingCodeValid(ctx context.Context, codeHash string, nowMS int
 func scanModelProfile(sc scanner) (*ModelProfile, error) {
 	var mp ModelProfile
 	err := sc.Scan(&mp.ID, &mp.Name, &mp.Provider, &mp.BaseURL, &mp.APIKeyEnc, &mp.Model,
-		&mp.Temperature, &mp.MaxTokens, &mp.SystemPrompt, &mp.IsDefault, &mp.CreatedBy, &mp.CreatedAt, &mp.UpdatedAt)
+		&mp.Temperature, &mp.MaxTokens, &mp.SystemPrompt, &mp.IsDefault, &mp.CreatedBy, &mp.CreatedAt, &mp.UpdatedAt, &mp.EndpointID, &mp.EndpointName, &mp.ReasoningEffort, &mp.ReasoningHint)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

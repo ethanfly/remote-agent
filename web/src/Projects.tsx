@@ -78,7 +78,7 @@ export function Projects({ device, sessions, active, models, select, refresh, fa
           <div className="workspace-grid">
             <label>项目名<input name="Name" required placeholder="例如：管理后台" /></label>
             <label>项目模型<Choice label="项目模型" value={modelId} onChange={setModel} placeholder="请先添加模型"
-              items={models.map(m => ({value:m.id,label:m.name,hint:m.model}))} /></label>
+              items={models.map(m => ({value:m.id,label:m.name,hint:`${m.endpoint_name || m.provider} · ${m.model}`}))} /></label>
           </div>
           <label>设备绝对目录<input name="Root" required placeholder={device.os === 'windows' ? 'D:\\work\\app' : '/home/user/app'} />
             <small>授权目录 · {device.allowed_roots.join('、')}</small></label>
