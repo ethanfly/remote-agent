@@ -1,5 +1,16 @@
 # Remote Agent 交付记录
 
+## 1.7c 项目 Git · 2026-12-28
+
+| 验收项 | 入口和范围 | 本地证据 |
+| --- | --- | --- |
+| 授权、状态、分支、历史 | App.tsx → 项目会话 Git → ProjectGit.tsx → tool-run → fs.project_read / fs.project_change → project.go、git.go。要求独立仓库根目录，变更沿用高风险审批与全控例外。审计沿用路径、动作、ID 和摘要。历史最近 40 条 | TestV14FeaturesEndToEnd/ProjectHTTP 走 SQLite、HTTP、WS，查看者 403、授权状态返回、无有效预览提交 409。TestProjectGit 创建并切换分支，核对历史与状态，拒绝读接口变更、选项注入、异常配置和取消请求 |
+| Diff、AI Review、提交说明、冲突分析 | 可分别查看工作区和暂存区。Review 合并两份 Diff，说明只取暂存区，冲突分析使用合并 Diff。生成当前会话草稿，用户检查后发送。敏感路径拒绝，常见密钥模式脱敏，单次输出 192 KiB，草稿限前 12000 字符 | TestProjectGit 临时仓库制造真实合并冲突，检查冲突内容、暂存 Diff、脱敏与敏感路径拒绝。web/gitActions.test.mjs 检查空内容拒绝与截断。模式脱敏无法识别全部敏感文本，真实模型未调用 |
+| 确认提交和推送 | 设备 Git 需仓库本地作者配置，本机先暂存。确认框列出分支、说明及文件或目标和提交 ID。复核状态、暂存对象或目标版本。仅支持项目内绝对路径裸仓库 origin，无强推，禁网络协议、钩子、外部配置和自定义过滤器 | TestProjectGit 只在临时仓库提交，验证旧版本和重复请求拒绝、网络地址拒绝、本地假远端分支 ID 一致。gitActions.test.mjs 覆盖取消、确认、断线不重试。断线后重连手动刷新，外部进程在校验后并发修改仍有竞争窗口 |
+| Worktree | 列表、从当前 HEAD 创建分离工作树、移除干净工作树，限定项目内 ra-wt-短名 | TestProjectGit 验证越界拒绝、创建、列表、脏目录拒删及恢复干净后移除 |
+
+本地专项通过（bin/git17final.log）。node --test web/*.test.mjs 21/21，npm.cmd --prefix web run build 通过，有大包提示。go vet ./...、Linux amd64 CGO_ENABLED=0 go build ./...、git diff --check 通过，Go 模块版本缓存有拒写提示。go test ./... 首次另遇商店 pwsh 不可执行，测试进程 PATH 排除 WindowsApps 后仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 BitBlt 与关联 502 失败（bin/git17retry.log）。最终推送重放和脏工作树检查改动后复跑专项、vet 与交叉编译。真实浏览器交互、人工审批、断网重连、Linux 运行和 PostgreSQL 未验。无需迁移，版本随里程碑更新。未操作真实远端、部署或发布。
+
 ## channels-review · 2026-12-28
 
 | 范围 | 操作与本地证据 |

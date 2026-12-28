@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -165,6 +166,17 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 		if json.Unmarshal(call(aliceAuth.Token, proto.ToolProjectRead, "history", ".", 200), &rows) != nil || len(rows) != 1 || rows[0].Path != "sample.txt" {
 			t.Fatal(rows)
 		}
+		initRepo := exec.Command("git", "init", "-b", "fixture")
+		initRepo.Dir = workDir
+		initRepo.Env = []string{"PATH=" + os.Getenv("PATH"), "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_CONFIG_NOSYSTEM=1"}
+		if err := initRepo.Run(); err != nil {
+			t.Fatal(err)
+		}
+		call(bobAuth.Token, proto.ToolProjectRead, "git.status", ".", 403)
+		if !bytes.Contains(call(aliceAuth.Token, proto.ToolProjectRead, "git.status", ".", 200), []byte("sample.txt")) {
+			t.Fatal("missing git status")
+		}
+		call(aliceAuth.Token, proto.ToolProjectChange, "git.commit", ".", 409)
 	})
 	// Viewer forbidden on tools/run; whitelist rejects input.control on tools/run.
 	code, _ = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/tools/run", bobAuth.Token, map[string]any{

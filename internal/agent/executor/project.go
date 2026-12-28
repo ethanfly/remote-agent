@@ -129,6 +129,16 @@ func (e *Executor) projectRun(ctx context.Context, c proto.ToolCallPayload, chun
 	}
 	read := c.Tool == proto.ToolProjectRead
 	change := c.Tool == proto.ToolProjectChange
+	if strings.HasPrefix(q.Action, "git.") {
+		if p != root || (!read && !change) {
+			return fail(denied)
+		}
+		result, err := projectGit(ctx, root, change, q.Action, q.ID, q.Content, q.Version)
+		if err != nil {
+			return fail(err)
+		}
+		return ok(result)
+	}
 	if read && q.Action == "tree" {
 		v, err := e.fsList(proto.FSListArgs{Path: p, MaxDepth: 1})
 		if err != nil {
