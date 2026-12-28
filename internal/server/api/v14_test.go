@@ -246,6 +246,11 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 					post(aliceAuth.Token, "delete", false, 200)
 					day := time.Now().UTC().Format(time.DateOnly)
 					url := ts.URL + "/api/v1/monitor?from=" + day + "&to=" + day
+					for _, suffix := range []string{"&from=" + day, "&to=2000-01-01", "&extra=%ZZ"} {
+						if code, _ := doJSON(t, hc, "GET", url+suffix, aliceAuth.Token, nil); code != 400 {
+							t.Fatalf("invalid monitor query %q returned %d", suffix, code)
+						}
+					}
 					if status, data := doJSON(t, hc, "GET", ts.URL+"/api/v1/monitor?from=2000-01-01&to=2000-01-01", aliceAuth.Token, nil); status != 200 || strings.TrimSpace(string(data)) != "{}" {
 						t.Fatal(status, string(data))
 					}

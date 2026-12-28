@@ -35,21 +35,19 @@ func checkInteractiveDesktop() error {
 	defer procCloseDesktop.Call(hDesk)
 
 	var needed uint32
-	procGetUserObjectInfoW.Call(hDesk, uoiName, 0, 0, uintptr(unsafe.Pointer(&needed)))
-	if needed == 0 || needed > 512 {
-		// Fallback: if we cannot query the desktop name, allow capture.
-		return nil
+	var buf [256]uint16
+	ok, _, _ := procGetUserObjectInfoW.Call(hDesk, uoiName, uintptr(unsafe.Pointer(&buf[0])), unsafe.Sizeof(buf), uintptr(unsafe.Pointer(&needed)))
+	return validateInputDesktop(ok != 0, buf[:], needed)
+}
+
+func validateInputDesktop(ok bool, buf []uint16, size uint32) error {
+	// UOI_NAME returns a byte count including the UTF-16 terminator.
+	n := int(size / 2)
+	if !ok || size%2 != 0 || n < 2 || n > len(buf) || buf[n-1] != 0 {
+		return &ToolError{Code: "screen_locked", Message: "无法确认交互桌面，请解锁并在本机检查桌面权限后重试"}
 	}
-	buf := make([]uint16, needed/2+2)
-	ok, _, _ := procGetUserObjectInfoW.Call(hDesk, uoiName, uintptr(unsafe.Pointer(&buf[0])), uintptr(needed), uintptr(unsafe.Pointer(&needed)))
-	if ok == 0 {
-		return nil
-	}
-	name := string(utf16.Decode(buf))
-	for len(name) > 0 && name[len(name)-1] == 0 {
-		name = name[:len(name)-1]
-	}
-	if name != "" && !equalFoldASCII(name, "Default") {
+	name := string(utf16.Decode(buf[:n-1]))
+	if !equalFoldASCII(name, "Default") {
 		return &ToolError{
 			Code:    "screen_locked",
 			Message: fmt.Sprintf("当前桌面处于非默认交互状态（桌面名称 %q：屏幕已锁定或正在显示 UAC 提权确认），解锁并确认后再试", name),

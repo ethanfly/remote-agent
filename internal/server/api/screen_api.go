@@ -315,6 +315,7 @@ func (s *Server) handleScreenCapture(w http.ResponseWriter, r *http.Request) {
 // handleGetScreenPreview returns the most recent stored frame without touching
 // the device (404 when none exists yet).
 func (s *Server) handleGetScreenPreview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	d, ok := s.canPreviewDevice(w, r)
 	if !ok {
 		return
@@ -329,6 +330,8 @@ func (s *Server) handleGetScreenPreview(w http.ResponseWriter, r *http.Request) 
 
 // handleScreenPreviewImage serves the stored JPEG (or its thumbnail).
 func (s *Server) handleScreenPreviewImage(w http.ResponseWriter, r *http.Request) {
+	// Device sharing and preview policy may change between requests.
+	w.Header().Set("Cache-Control", "private, no-store")
 	d, ok := s.canPreviewDevice(w, r)
 	if !ok {
 		return
@@ -345,7 +348,6 @@ func (s *Server) handleScreenPreviewImage(w http.ResponseWriter, r *http.Request
 		}
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "private, max-age=600")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox default-src 'none'; img-src 'self'; style-src 'unsafe-inline'")
 	if name == "latest.jpg" && r.URL.Query().Get("delta") == "1" {

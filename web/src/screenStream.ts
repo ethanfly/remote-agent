@@ -1,3 +1,42 @@
+export function captureNeedsRetry(status:number, code:string|undefined, message:string){
+  if(status===502 && /BitBlt.*Win32 6(?![0-9])/.test(message)) return 'desktop'
+  if(status===403 || code==='screen_locked' || code==='screen_blocked' || code==='owner_only' ||
+    (status===409 && /审批|approval|交互桌面|锁屏/.test(message))) return 'permission'
+  return null
+}
+
+export function frameResume(){
+  let pending: (()=>void) | undefined
+  let paused=false
+  return {
+    pause(){paused=true; pending=undefined},
+    allow(){paused=false},
+    get paused(){return paused},
+    request(active:AbortController|null, refresh:()=>void){
+      if(paused)return
+      if(active?.signal.aborted) pending=refresh
+      else if(!active) refresh()
+    },
+    cancel(){pending=undefined},
+    settled(){
+      const refresh=pending
+      pending=undefined
+      refresh?.()
+    },
+  }
+}
+
+export function screenPoint(view:{width:number,height:number,origin_x?:number,origin_y?:number},
+  rect:Pick<DOMRect,'left'|'top'|'width'|'height'>, clientX:number, clientY:number){
+  if(rect.width<=0 || rect.height<=0 || view.width<1 || view.height<1)return null
+  const rx=Math.min(1,Math.max(0,(clientX-rect.left)/rect.width))
+  const ry=Math.min(1,Math.max(0,(clientY-rect.top)/rect.height))
+  return {
+    x:(view.origin_x || 0)+Math.round(rx*(view.width-1)),
+    y:(view.origin_y || 0)+Math.round(ry*(view.height-1)),
+  }
+}
+
 export function beginFrame(hidden:boolean,flight:{current:AbortController|null}){
   if(hidden || flight.current)return null
   flight.current=new AbortController()

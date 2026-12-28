@@ -1,5 +1,94 @@
 # Remote Agent 交付记录
 
+## final-review · 2026-12-28 · 待验收
+
+本次连续三轮（fr29、fr30、fr31）主屏及 HTTP 截屏均失败。第三轮独立复验见 bin/fr31control.log，命令如下。桌面名称校验、GDI 内存复制、预览审计、撤销断连通过。桌面 1×1、主屏及 HTTP 截屏均报 BitBlt Win32 6，HTTP 返回 502。沙箱外对照审批请求未成功，缺少授权 Windows 交互桌面上的同命令结果。若对照通过，再在该环境运行完整 go test ./...。若仍失败，保留日志进一步检查桌面源处理。
+
+最新 1.7d 复验（bin/fr30pixel.log、fr30go.log）。新增 TestDesktopGDIOnePixel，检查交互桌面后直接用 GetDC(0) 和生产 copyGDIRegion 复制原点 1×1，不保存像素。桌面校验和内存位图通过，桌面单像素、主屏、HTTP 截屏均在 BitBlt 返回 Win32 6，HTTP 502。go test -count=1 -v ./... 退出 1，三处失败含新增对照。无需显示器枚举、DPI 覆盖、整屏分配和 JPEG 编码即可复现，根因未定。PreviewAndAudit、RevokeDisconnect 通过。在授权 Windows 交互桌面复跑下方命令时加入 TestDesktopGDIOnePixel。
+
+web/src/ScreenControlModal.tsx、screenStream.ts 在 Win32 6 截屏错误、403、审批及桌面限制时暂停自动刷新和前台恢复，允许手动重试或重新开启自动刷新。手验时打开自动刷新，触发上述失败，切后台再返回，检查无自动请求，手动重试应发起一次。手机实测待验。web/screenStream.test.mjs 覆盖分类、取消待恢复请求、暂停和显式恢复。node --test web/*.test.mjs 34/34、npm.cmd --prefix web run build、go vet ./... 和 git diff --check 通过（bin/fr30node.log、fr30web.log、fr30vet.log）。Linux 构建沿用上一轮，本次 Go 仅新增 Windows 测试。
+
+本轮 Windows amd64 复核，沿用下方逐项验收表。internal/agent/executor/desktop_windows.go 改为一次读取桌面名，查询失败、长度异常、缺终止符、空名和非 Default 均拒绝。screen_windows.go 将桌面检查与 GDI 操作固定在同一系统线程。TestValidateInputDesktop 覆盖上述拒绝路径与大小写兼容。未改变截屏成功断言。
+
+go test -count=1 -v ./... 退出 1（bin/fr29go.log）。TestValidateInputDesktop、TestCopyGDIRegionMemory、PreviewAndAudit、RevokeDisconnect 通过。TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon/ScreenCapture 仍在 BitBlt 失败，Win32 6，后者 HTTP 502。沙箱外主屏对照审批请求失败，未执行。无法确认根因，仍需下列授权桌面对照。
+
+| 范围 | 本轮通过的本地证据 |
+|---|---|
+| 1.5a–e | TestStreamFragments、TestModelFallback、TestContextIsolation、TestReplay。1.5e 沿用原基准，未重测内网性能 |
+| 1.6a–d | App → TaskCenter、项目入口源码复核，ProjectHTTP 通过。任务、计划和通知专项沿用下文记录，未外发 |
+| 1.7a–d | App 挂载终端、文件、Git、屏幕组件。TestTerminalWebSocket、TestProjectJournal、TestProjectGit 通过，截屏遗留见上 |
+| 微信与六 Agent | App → WeixinSettings、AgentCenter，GET/POST /weixin。TestWeixinPairLimits、TestAgentCenter/NativeWeixin、TestChat、三家 TestACP、六家 TestHistory 与 TestSignedInstall 通过。AGENT-MATRIX.md 的夹具与不可用边界不变，Antigravity 仅摘要 |
+| 1.8a–c | TaskCenter → Schedules、ModelMonitor。ScheduleHTTP、TestScheduleRestart、TestServiceConcurrentRecovery、TestMonitorRetriesAndMissingUsage、TestSQLite14BackupUpgradeRollback 通过 |
+
+cmd/server、cmd/agentd、Makefile、Web 包与锁文件、App 版本占位均为 1.8.0。node --test web/*.test.mjs 33/33、npm.cmd --prefix web run build、go vet ./...、Linux amd64 CGO_ENABLED=0 go build ./... 均退出 0（bin/fr29node.log、fr29web.log、fr29vet.log、fr29linux.log）。Web 分块体积提示及用户目录 Go 模块版本缓存拒写仍存在。git diff --check 通过。真实手机、Linux 运行、PostgreSQL、微信、模型、通知及厂商安装和登录均未验证。
+
+连续三轮截屏复验（bin/audit287.log、bin/audit2811.log、bin/audit2812.log）均未通过。最后一次 -count=1 对照中 TestCopyGDIRegionMemory、PreviewAndAudit 和 RevokeDisconnect 通过，TestScreenCapturePrimary 与 TestEndToEndControlPlaneAndDaemon/ScreenCapture 仍报 BitBlt Win32 6（HTTP 502）。当前证据不能区分桌面环境和桌面源处理问题。下一步在已授权且具备正常 GDI 桌面截屏能力的 Windows 交互会话内执行以下命令，再执行 go test ./...。保持原成功断言。
+
+~~~powershell
+go test -count=1 -v ./internal/agent/executor ./internal/server/api -run '^(TestValidateInputDesktop|TestDesktopGDIOnePixel|TestScreenCapturePrimary|TestCopyGDIRegionMemory|TestEndToEndControlPlaneAndDaemon|TestScreenCaptureDedupAndPolicyGates)$'
+~~~
+
+1.7d 前端追加复验。web/src/ScreenControlModal.tsx 与 screenStream.ts 在后台取消请求尚未结束时合并前台恢复请求，等原请求退出后刷新一次，再次隐藏或关闭则清除待执行刷新。滚轮与点击共用坐标映射，避免右下边缘落到相邻显示器。手验时关闭自动刷新，在首帧加载时快速切到后台再返回，确认恢复一次，关闭后不再刷新。在负坐标副屏缩放后核对右下角滚轮与点击。实际手机及多屏交互待验。
+
+web/screenStream.test.mjs 新增恢复、重复触发、取消、负坐标和零宽度用例。node --test web/*.test.mjs 33/33 通过（bin/audit289.log），npm.cmd --prefix web run build 通过（bin/audit2810.log），git diff --check 通过。Go 截屏专项 -count=1（bin/audit2811.log）内存位图、PreviewAndAudit、RevokeDisconnect 通过，真实桌面两项仍为 BitBlt Win32 6。下文 31/31 为新增用例前的结果。
+
+最终复跑 go test -v ./... 退出 1（bin/audit287.log）。仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon/ScreenCapture 仍失败，均为 BitBlt Win32 6。两项新增测试及 RevokeDisconnect 通过。go vet ./...（bin/audit288.log）和 git diff --check 退出 0。需在授权交互桌面复验，根因未确认。
+
+本轮复核（bin/audit280.log 为 go test -v -count=1 ./...，以下编号对应本节逐项表）。
+
+- 1.5a–e 与 1.6a–d。TestStreamFragments、TestModelFallback、TestContextIsolation、TestReplay、ProjectHTTP 通过。复核 App 挂载的 TaskCenter 和项目入口。前端 node --test web/*.test.mjs 31/31 通过（audit283.log）。性能沿用此前回环数据，本轮无手机内网新样本。
+- 1.7a–d。TestTerminalWebSocket、TestTerminalEmergencyStop、TestProjectJournal、TestProjectGit、PreviewAndAudit、RevokeDisconnect 通过。真实截屏两项失败，设备端和 HTTP 502 均报 BitBlt Win32 6。复核 App 中 TerminalPanel、ProjectFiles、ProjectGit、ScreenControlModal 入口。
+- 1.7 扩展与 wx-core、wx-chat、channels-review。核对 App 所有者 AgentCenter、WeixinSettings、服务端 weixin 路由及矩阵。TestHistory 和 TestSignedInstall 各六家、TestChat、TestACP 三家、TestWeixinPairLimits 和 TestAgentCenter/NativeWeixin 通过。均为本地夹具，矩阵中不可用项不变。
+- 1.8a–c。TaskCenter 挂载 Schedules 与 ModelMonitor。ScheduleHTTP、TestScheduleRestart、TestServiceConcurrentRecovery、TestSQLite14BackupUpgradeRollback 通过。cmd/server、cmd/agentd、Makefile、构建与发布脚本、Web 包与锁文件及 App 占位均为 1.8.0。npm.cmd --prefix web run build 成功，有分块体积警告（audit284.log）。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存拒写（audit282.log）。
+
+1.7d 补修 internal/agent/executor/screen_windows.go。BitBlt 后先恢复内存 DC 先前的位图，再调用 GetDIBits，拒绝不完整行并在释放位图前销毁 DC。Windows 执行 go test ./internal/agent/executor -run 'TestCopyGDIRegionMemory|TestDIBRows' -v 通过。前者在真实 GDI 内存位图写入红蓝两点，调用生产路径验证偏移裁剪、上下行顺序、RGBA。后者覆盖零行错误传递、行数不符和完整读取。内存源通过不能证明桌面源可用，未改变桌面授权或原测试断言。
+
+Windows 截屏复验。internal/agent/executor/screen_windows.go 检查 SelectObject 的返回值并保留 GDI 调用返回的非零 Win32 错误码。TestCaptureGDIError 覆盖非零、零和缺失错误码。bin/gdireview0.log 的全量测试中，TestScreenCapturePrimary 与 TestEndToEndControlPlaneAndDaemon/ScreenCapture 均在 BitBlt 返回 Win32 6（句柄无效），后者 HTTP 502。未证实锁屏或具体根因。仅排除这两项复跑及 go vet ./... 分别见 bin/gdireview1.log、bin/gdireview2.log，退出 0。需在可正常执行 GDI 截屏的授权 Windows 桌面复验这两项，保留原成功断言。
+
+备份修改后复跑，bin/backupreview0.log 的 go test -v ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon/ScreenCapture 失败。bin/backupreview1.log 仅排除这两个用例后退出 0。两次 TestV14FeaturesEndToEnd 和 TestSQLite14BackupUpgradeRollback 均通过。bin/backupreview2.log、bin/backupreview3.log 分别对应 go vet ./...、Linux amd64 CGO_ENABLED=0 go build ./...，退出 0。
+
+1.8c SQLite 回退演练。核对 eb14d8d:migrations/sqlite.sql 和当前工作树的 Git 对象均为 aa87f391be2613b31c5eee54bc292a6d59128224。internal/store/upgrade18_test.go 新增 TestSQLite14BackupUpgradeRollback，在临时目录用该基础结构写入两个测试用户、设备、viewer 授权、会话和消息。调用 BackupSQLite 后以当前 Open 升级，写入价格，再将旧快照复制到独立路径，检查 integrity_check、旧消息和新增表缺失，重新升级核对所有者、授权、会话、消息以及新增价格未被带回。与 TestUpgrade18SQLite 一起 -count=1 通过。仅覆盖测试数据，未运行旧程序或使用生产库。
+
+internal/store/ops_ext.go 改为独占创建目标，避免 VACUUM INTO 前删除旧快照。测试验证同名目标返回已存在错误且原文件逐字节不变，预先取消的请求不留下空文件。internal/server/maintenance/maintenance.go 的新备份文件名增加九位小数秒，数据库和配套文件共用时间戳，下载仍按原前后缀匹配。发生同名冲突时保留原件，需重新发起备份。
+
+1.7d 追加复验。internal/server/api/screen_api.go 将原图和缩略图的十分钟私有缓存改为 private, no-store，预览元数据同样禁止存储。此变更适用于新响应，不清除已有客户端缓存。screen_v14_test.go 的 TestScreenCaptureDedupAndPolicyGates/PreviewAndAudit 使用固定像素，经设备执行端、WS、SQLite 和 HTTP 验证原图 320×200、原图与缩略图及无基帧增量请求均可解码为 JPEG、四类响应缓存头、单条成功审计不含 data_base64。父测试确认开启仅所有者可见后，普通操作员读取上述四类旧链接均为 403。未验证真实桌面像素或手机浏览器行为。
+
+最新 bin/screenreview0.log 全量仅两项真实 BitBlt 检查失败。bin/screenreview1.log 仅排除这两项后通过，两个日志均有 PreviewAndAudit 通过记录。bin/screenreview2.log、bin/screenreview3.log 对应 go vet ./... 和 Linux amd64 交叉编译，均退出 0，模块版本缓存仍有拒写警告。
+
+Windows 本地 GOPROXY=off，初次临时目录和默认构建缓存访问失败，改用工作树 bin/finaltemp、bin/finalcache。go test ./... 失败两项，TestScreenCapturePrimary 报 BitBlt 失败，TestEndToEndControlPlaneAndDaemon 在截屏处返回 502，需交互式桌面复测。初次复跑排除了整个设备端到端测试，以下为缩小排除范围后的复验结果。ScheduleHTTP 单独 -count=1 通过。go vet ./...、Linux amd64 CGO_ENABLED=0 go build ./...、node --test web/*.test.mjs（31/31）、npm.cmd --prefix web run build、git diff --check 通过。Linux 构建有用户目录模块版本缓存拒写警告，前端有分块体积提示。日志依次见 bin/check00.log、check01.log、checkmonitor.log、check02.log、check10.log、review3.log、final3.log（本地忽略文件）。
+
+设备回归复验（internal/server/api/e2e_test.go）将真实截屏与设备撤销断连独立为子测试，保留全部断言。go test -v ./... 仍因 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon/ScreenCapture 失败，见 bin/finalall.log。截屏失败后继续执行，RevokeDisconnect、NativeWeixin、ScheduleHTTP、ProjectHTTP 均通过。仅排除两个截屏用例的 go test -v -skip '^TestScreenCapturePrimary$|^TestEndToEndControlPlaneAndDaemon$/^ScreenCapture$' ./... 通过（bin/finalrest.log），覆盖本地模拟更新、权限审批、审计、模型管理和撤销断连。go vet ./... 复跑通过（bin/finalvet.log）。真实截图尺寸、JPEG 下载及截图审计仍待验。
+
+本表补充下文同编号的实现路径、操作和专项证据。入口与路由采用源码核对，自动测试使用本机夹具。未操作真实手机或生产服务。服务端、agentd、Makefile、构建和发布脚本、Web 包与锁文件、App 版本占位均核对为 1.8.0。升级和回退沿用 1.8c 的备份及恢复步骤。
+
+| 编号 | 核对入口及证据 | 遗留 |
+|---|---|---|
+| 1.5a | 会话流式响应和停止，server/agent 测试 | 真实模型断流 |
+| 1.5b | 请求指标、重试与备用授权，模拟供应商 | 真实限流和网络超时 |
+| 1.5c | 上下文压缩、依赖降级、工具调度，Go 测试 | 真实 MCP 和记忆服务 |
+| 1.5d | 会话 events 路由、stream.test.mjs 重放合并 | 手机休眠后恢复 |
+| 1.5e | performance.test.mjs，P95 对照沿用 1.5-review 回环样本 | 未重新采集内网首屏和弱网数据 |
+| 1.6a | App → TaskCenter → tasks，任务持久化测试 | 真机锁屏 |
+| 1.6b | 项目会话、ProjectHTTP | 真实多设备项目环境 |
+| 1.6c | taskPlan.test.mjs，计划调整和步骤状态 | 长任务人工交互 |
+| 1.6d | notifications 路由和 notifications.test.mjs | 未发真实通知 |
+| 1.7a | TerminalPanel → terminal，terminalWire.test.mjs | Linux 实机和手机接管 |
+| 1.7b | ProjectHTTP、TestProjectJournal、projectHistory.test.mjs | 手机编辑与冲突交互 |
+| 1.7c | ProjectGit、TestProjectGit、gitActions.test.mjs | 仅临时仓库 |
+| 1.7d | ScreenControlModal → screen-capture，screenStream.test.mjs | Windows 真实桌面截屏阻塞，移动触控待验 |
+| 1.7agents / agents-index | 所有者 AgentCenter → probe，TestAgentCenter | 真实安装探测未验 |
+| 1.7history | history 接口，TestHistory | Antigravity 样例仅摘要，无正文 |
+| 1.7chat / agents-chat | chat 接口，TestChat、nativeSession.test.mjs | Pi、Codex、Claude 仅假 CLI |
+| 1.7connect / agents-more | TestACP，按指定 ID 继续 | OpenCode、agy、Valimart 仅协议夹具 |
+| 1.7install / agents-install | install 路由，TestSignedInstall、install.test.mjs | 六家真实签名清单待配置，Pi 多文件包不可用 |
+| 1.7accept | 逐行核对 [六家矩阵](AGENT-MATRIX.md) | Linux 仅编译，未验证真实发行物 |
+| wx-core | weixin GET/POST、server/weixin HTTP 模拟 | 无真扫码和投递 |
+| wx-chat | WeixinSettings、TestWeixinPairLimits | 手机配对未验 |
+| channels-review | TestAgentCenter/NativeWeixin 模拟原生会话链路 | 无真实微信到设备联调 |
+| 1.8a | TaskCenter → Schedules → schedules，ScheduleHTTP | 多设备跨时区运行待验 |
+| 1.8b | TestServiceConcurrentRecovery、TestServiceSignals | PostgreSQL 并发锁和实际通知待验 |
+| 1.8c | ModelMonitor → monitor，ScheduleHTTP 新增重复 from、重复 to、无效百分号编码的 HTTP 400 断言。服务端拒绝歧义日期，读写共用校验。SQLite 基线结构回退演练见本节 | 生产数据、旧程序启动与 PostgreSQL 回退未验 |
+
 ## 1.8-review · 2026-12-28
 
 以下复核沿用下文各项操作步骤和限制。任务中心 TaskCenter.tsx 已挂载 Schedules 与 ModelMonitor，server.go 注册两个登录态 GET/POST 路由，cmd/server/main.go 启动 RunSchedules。专项日志 bin/r18target.log，含本地 SQLite、HTTP、WS 和模拟模型的 TestV14FeaturesEndToEnd/ScheduleHTTP。
@@ -489,3 +578,11 @@ npm.cmd --prefix web run build、node --test web/*.test.mjs（10 项，含授权
 | 冲突与范围 | 打开后从另一窗口修改文件，再保存旧版本或撤销旧记录，检查内容未覆盖。使用 SHA-256 核对当前内容，缺失与空文件分开处理 | 本地执行器串行化写入，外部进程在最后一次校验与替换之间仍有竞争窗口。历史仅跟踪上述项目文件工具，不覆盖任意 Shell、外部程序、目录树或重命名。恢复文件内容不恢复 ACL、时间戳等元数据。项目普通文件快照上限 2 MiB |
 
 本地验证通过 TestProjectJournal 和 TestV14FeaturesEndToEnd/ProjectHTTP（bin/p17target.log）、npm.cmd --prefix web run build、node --test web/*.test.mjs（18/18）、go vet ./...、git diff --check。Linux amd64 CGO_ENABLED=0 的 go build ./... 退出 0，用户目录模块版本缓存提示拒写。完整 go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 失败，分别为 Windows BitBlt 截屏失败及关联 HTTP 502（bin/p17final.log）。手机浏览器布局、真实审批、真实模型后台任务、Linux 设备运行、PostgreSQL、进程崩溃与断网实机恢复待验。未部署或发布。
+
+### Windows 交互桌面对照（Remote Agent 外层，2026-12-28T12:36:32）
+同一工作树在 Codex 沙箱外运行 go test -count=3 ./internal/agent/executor ./internal/server/api -run '^(TestScreenCapturePrimary|TestEndToEndControlPlaneAndDaemon)$' 退出码 0，未跳过截屏，相关 tracked diff 指纹 d5bc74c5d43f25ec461bc44356ef8a21da2af6b7。仅本机环境对照，不代表其他平台验收。
+ok  	github.com/ethanfly/remote-agent/internal/agent/executor	0.218s
+ok  	github.com/ethanfly/remote-agent/internal/server/api	2.489s
+
+### 2026-12-28 Windows 本机最终复验（非沙箱）
+第三轮审查结束后重新运行 TestDesktopGDIOnePixel、TestScreenCapturePrimary、TestEndToEndControlPlaneAndDaemon，各3次通过，含 ScreenCapture 子测试。Go 全量 -count=1、go vet ./...、Linux amd64 CGO_ENABLED=0 go build ./...、前端生产构建及 Node 34/34、git diff --check eb14d8d 通过。外部厂商、设备及线上环境验收仍未完成。

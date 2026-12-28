@@ -1,4 +1,4 @@
-﻿import {useRef,useState,useEffect} from 'react'
+import {useRef,useState,useEffect} from 'react'
 import {req} from './api'
 import {groups,applyRows,type Revision} from './projectHistory'
 import './projectFiles.css'
@@ -28,4 +28,3 @@ export function ProjectFiles({session}:{session:string}){
  <pre>{diff}</pre>{groups(rows).map(list=><article key={list[0].ID}>{list[0].Task&&<div>任务 {list[0].Task} {actions(list)}</div>}{list.map(r=><div key={r.ID}>{r.Path} · {labels[r.State]} <small>{new Date(r.At).toLocaleString()} · {r.Session}</small>{actions([r])}{r.State==='prepared'&&<button onClick={()=>execute(async()=>{await call('keep',r.Path,{id:r.ID});await history()})}>确认磁盘现状</button>}</div>)}</article>)}
  </section></details>
 }
-

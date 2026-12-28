@@ -274,12 +274,20 @@ func (s *Store) BackupSQLite(ctx context.Context, destPath string) error {
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return err
 	}
-	// destPath is generated internally by the server (never user input); still escape quotes.
-	_ = os.Remove(abs) // remove stale same-timestamp backup file so VACUUM INTO never fails on existing target
+	// VACUUM INTO accepts an empty file. Reserve it exclusively so a failed
+	// backup can never remove a previous snapshot with the same name.
+	f, err := os.OpenFile(abs, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(abs)
+		return err
+	}
 	escaped := strings.ReplaceAll(abs, `'`, `''`)
 	if _, err := s.db.ExecContext(ctx, fmt.Sprintf(`VACUUM INTO '%s'`, escaped)); err != nil {
+		_ = os.Remove(abs)
 		return fmt.Errorf("VACUUM INTO failed: %w", err)
 	}
-	_ = os.Chmod(abs, 0o600)
 	return nil
 }

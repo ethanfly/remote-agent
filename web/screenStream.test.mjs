@@ -1,6 +1,59 @@
 ﻿import test from 'node:test'
 import assert from 'node:assert/strict'
-import {profile,canControl,moveGate,drawFrame,transfer} from './src/screenStream.ts'
+import {profile,canControl,moveGate,drawFrame,transfer,frameResume,screenPoint,beginFrame,captureNeedsRetry} from './src/screenStream.ts'
+
+test('desktop and authorization failures stop refresh until explicit retry',()=>{
+  assert.equal(captureNeedsRetry(502,undefined,'设备截屏失败：BitBlt 失败（Win32 6）: The handle is invalid.'),'desktop')
+  assert.equal(captureNeedsRetry(502,undefined,'BitBlt 失败（Win32 60）'),null)
+  assert.equal(captureNeedsRetry(504,undefined,'截屏超时'),null)
+  assert.equal(captureNeedsRetry(409,undefined,'截屏要求审批'),'permission')
+  assert.equal(captureNeedsRetry(409,'screen_locked','locked'),'permission')
+  assert.equal(captureNeedsRetry(403,undefined,'denied'),'permission')
+  const resume=frameResume(), active=new AbortController()
+  let calls=0
+  active.abort()
+  resume.request(active,()=>calls++)
+  resume.pause()
+  resume.settled()
+  resume.cancel()
+  resume.request(null,()=>calls++)
+  assert.equal(resume.paused,true)
+  assert.equal(calls,0)
+  resume.allow()
+  resume.request(null,()=>calls++)
+  assert.equal(calls,1)
+})
+
+test('rapid foreground return waits for aborted frame and resumes exactly once',()=>{
+  const resume=frameResume(), slot={current:null}, events=[]
+  const old=beginFrame(false,slot)
+  resume.request(old,()=>events.push('overlap'))
+  old.abort()
+  resume.request(old,()=>events.push('stale'))
+  resume.request(old,()=>events.push(beginFrame(false,slot)))
+  assert.deepEqual(events,[])
+  slot.current=null
+  resume.settled()
+  resume.settled()
+  assert.ok(slot.current instanceof AbortController)
+  assert.deepEqual(events,[slot.current])
+  slot.current.abort()
+  resume.request(slot.current,()=>events.push('closed'))
+  resume.cancel()
+  resume.settled()
+  assert.equal(events.length,1)
+  resume.request(null,()=>events.push('visible'))
+  assert.equal(events[1],'visible')
+})
+
+test('wheel and click stay on the scaled monitor including negative origins',()=>{
+  const view={width:1920,height:1080,origin_x:-1920,origin_y:-80}
+  const rect={left:10,top:20,width:480,height:270}
+  assert.deepEqual(screenPoint(view,rect,490,290),{x:-1,y:999})
+  assert.deepEqual(screenPoint(view,rect,0,0),{x:-1920,y:-80})
+  assert.deepEqual(screenPoint(view,rect,250,155),{x:-960,y:460})
+  assert.equal(screenPoint(view,{...rect,width:0},10,20),null)
+})
 
 test('adaptive, fixed and HD profiles',()=>{
   assert.equal(profile('auto',380,20).max_width,640)
@@ -67,7 +120,6 @@ test('reject malformed patches before decoding and cancel cached reuse',async t=
 })
 
 test('hidden tabs pause and outstanding frames cannot overlap',async()=>{
-  const {beginFrame}=await import('./src/screenStream.ts')
   const slot={current:null}
   assert.equal(beginFrame(true,slot),null)
   const controller=beginFrame(false,slot)

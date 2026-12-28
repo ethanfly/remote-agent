@@ -1,12 +1,12 @@
 import { bytesToBase64, joinChildPath, runDeviceToolTracked } from './toolRunner'
-import { beginFrame, canControl, profile, transfer, moveGate, drawFrame } from './screenStream'
+import { beginFrame, canControl, profile, transfer, moveGate, drawFrame, frameResume, screenPoint, captureNeedsRetry } from './screenStream'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import { IconExternal, IconMouse, IconRefresh, IconSend, IconShield, IconStop, IconTerminal, IconX } from './Icons'
 import { formatBytes } from './Attachments'
 import type { Device, InputControlArgsPayload, InputGrant, ScreenPreview } from './types'
 
-type CaptureFailureKind = 'locked' | 'blocked' | 'owner_only' | 'approval' | 'offline' | 'generic'
+type CaptureFailureKind = 'locked' | 'blocked' | 'owner_only' | 'approval' | 'offline' | 'generic' | 'desktop'
 
 function classifyCaptureError(err: unknown): { kind: CaptureFailureKind; message: string } {
   const e = err as Error
@@ -52,6 +52,7 @@ export function ScreenControlModal({
   const [maxWidth, setMaxWidth] = useState('auto')
   const [monitorCount, setMonitorCount] = useState(1)
   const inFlight = useRef<AbortController|null>(null)
+  const [resumeFrame] = useState(frameResume)
   const monitorSelRef = useRef(monitorSel)
   const maxWidthRef = useRef(maxWidth)
   monitorSelRef.current = monitorSel
@@ -153,8 +154,10 @@ export function ScreenControlModal({
 
   const capture = useCallback(
     async (opts?: { skipUnchanged?: boolean; monitorOverride?: string }) => {
+      if (opts?.skipUnchanged && resumeFrame.paused) return
       const controller = beginFrame(document.hidden,inFlight)
       if (!controller) return
+      resumeFrame.allow()
       const started = performance.now()
       const f = frame.current
       setLoading(true)
@@ -186,33 +189,44 @@ export function ScreenControlModal({
         f.id = ''
         setPreview(null)
         const info = classifyCaptureError(err)
+        const reason = err instanceof ApiError && captureNeedsRetry(err.status, err.code, info.message)
+        if (reason) {
+          resumeFrame.pause()
+          autoRef.current = false
+          setAuto(false)
+          if (reason === 'desktop') info.kind = 'desktop'
+        }
         setFailure(info)
       } finally {
         setLoading(false)
         inFlight.current = null
+        resumeFrame.settled()
       }
     },
-    [device.id]
+    [device.id, resumeFrame]
   )
 
   useEffect(() => {
     let closed=false
     const resume=()=>{
+      if(closed)return
       if(document.hidden) {
+        resumeFrame.cancel()
         if(inFlight.current) frame.current.id=''
         inFlight.current?.abort()
       }
-      else if(!closed && (autoRef.current || !frame.current.id)) void capture()
+      else if(autoRef.current || !frame.current.id) resumeFrame.request(inFlight.current,()=>void capture())
     }
     document.addEventListener('visibilitychange',resume)
     queueMicrotask(resume)
     return ()=>{
       closed=true
+      resumeFrame.cancel()
       document.removeEventListener('visibilitychange',resume)
       inFlight.current?.abort()
       upload.current?.abort()
     }
-  },[capture])
+  },[capture,resumeFrame])
 
   useEffect(() => {
     if (!auto) return
@@ -316,11 +330,9 @@ export function ScreenControlModal({
       const targetRect = img ? img.getBoundingClientRect() : rect
       const pv = preview
       if (!pv) return
-      const rx = Math.min(1, Math.max(0, (e.clientX - targetRect.left) / targetRect.width))
-      const ry = Math.min(1, Math.max(0, (e.clientY - targetRect.top) / targetRect.height))
-      const x = Math.round((pv.origin_x || 0) + rx * pv.width)
-      const y = Math.round((pv.origin_y || 0) + ry * pv.height)
-      void sendInput({ action: 'wheel', x, y, delta: -Math.sign(e.deltaY) * 3 }, true)
+      const point = screenPoint(pv,targetRect,e.clientX,e.clientY)
+      if (!point) return
+      void sendInput({ action: 'wheel', ...point, delta: -Math.sign(e.deltaY) * 3 }, true)
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
@@ -328,14 +340,7 @@ export function ScreenControlModal({
 
   const coordsFromEvent = (clientX: number, clientY: number, target: HTMLElement): { x: number; y: number } | null => {
     if (!preview) return null
-    const rect = target.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) return null
-    const rx = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
-    const ry = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height))
-    return {
-      x: Math.round((preview.origin_x || 0) + rx * (preview.width-1)),
-      y: Math.round((preview.origin_y || 0) + ry * (preview.height-1)),
-    }
+    return screenPoint(preview,target.getBoundingClientRect(),clientX,clientY)
   }
 
   const handleImgClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -510,7 +515,10 @@ export function ScreenControlModal({
               <option value="2560">2560px</option>
             </select>
             <label className="toggle-inline" title="每 1.5 秒自动截屏；画面未变化时客户端直接复用缓存、不重复传输也不产生审计记录">
-              <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> 自动刷新
+              <input type="checkbox" checked={auto} onChange={(e) => {
+                if (e.target.checked) resumeFrame.allow()
+                setAuto(e.target.checked)
+              }} /> 自动刷新
             </label>
             <button className="btn btn-sm" onClick={() => void capture({ skipUnchanged: false })} disabled={loading} title="强制重新截取（不走去重缓存）">
               <IconRefresh size={13} className={loading ? 'spin' : undefined} /> 刷新
@@ -684,11 +692,13 @@ export function ScreenControlModal({
             <div className="preview-special-state">
               <IconShield size={34} style={{ color: '#d8a04b' }} />
               <strong style={{ color: '#f2f1ed', fontSize: 15 }}>
-                {specialFailure.kind === 'locked' ? '设备屏幕已锁定或处于 UAC 安全桌面' : specialFailure.kind === 'blocked' ? '截屏已被设备策略禁用' : specialFailure.kind === 'owner_only' ? '仅限设备所有者查看屏幕' : '设备当前不可截屏'}
+                {specialFailure.kind === 'desktop' ? 'Windows 截屏句柄无效' : specialFailure.kind === 'locked' ? '无法确认设备处于可操作桌面' : specialFailure.kind === 'blocked' ? '截屏已被设备策略禁用' : specialFailure.kind === 'owner_only' ? '仅限设备所有者查看屏幕' : '设备当前不可截屏'}
               </strong>
               <p style={{ margin: 0, maxWidth: 560, lineHeight: 1.65 }}>{specialFailure.message}</p>
               <div className="muted-light" style={{ fontSize: 12 }}>
-                {specialFailure.kind === 'locked'
+                {specialFailure.kind === 'desktop'
+                  ? '自动刷新已停止。请在被控电脑确认执行端所在的 Windows 会话有可用显示器和可访问的桌面，再手动重试。'
+                  : specialFailure.kind === 'locked'
                   ? '为保护隐私与安全，锁屏或 UAC 提权确认时不会返回黑屏图，也不会注入键鼠。请在被控电脑解锁并退出 UAC 界面后重试。'
                   : specialFailure.kind === 'blocked'
                     ? '请由设备所有者在「设备管理 → 策略与共享」中关闭「禁止屏幕截取」后重试。'

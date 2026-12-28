@@ -6,6 +6,7 @@ import (
 	"github.com/ethanfly/remote-agent/internal/store"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -100,11 +101,15 @@ func (s *Server) handleMonitor(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	owner := currentUser(r).ID
 	ctx := r.Context()
-	q := r.URL.Query()
+	q, queryErr := url.ParseQuery(r.URL.RawQuery)
+	if queryErr != nil || len(q) != 2 || len(q["from"]) != 1 || len(q["to"]) != 1 {
+		writeError(w, 400, "请各提供一个开始日期和结束日期")
+		return
+	}
 	from, e := time.Parse(time.DateOnly, q.Get("from"))
 	end, err := time.Parse(time.DateOnly, q.Get("to"))
 	to := end.AddDate(0, 0, 1)
-	if e != nil || err != nil || !from.Before(to) || to.Sub(from) > 31*24*time.Hour || len(q) != 2 {
+	if e != nil || err != nil || !from.Before(to) || to.Sub(from) > 31*24*time.Hour {
 		writeError(w, 400, "请选择 1 至 31 天")
 		return
 	}

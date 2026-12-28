@@ -200,47 +200,50 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" && h.SupportsTool(paired.DeviceID, proto.ToolScreenCapture) {
 		t.Fatalf("unsupported-platform daemon must not advertise screen.capture")
 	}
-	code, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/screen-capture", aliceAuth.Token, map[string]any{"max_width": 320})
-	if runtime.GOOS == "windows" {
-		if code != http.StatusOK {
-			t.Fatalf("screen-capture: %d %s", code, data)
+	// A desktop failure must still fail the suite without hiding later daemon checks.
+	t.Run("ScreenCapture", func(t *testing.T) {
+		code, data := doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/screen-capture", aliceAuth.Token, map[string]any{"max_width": 320})
+		if runtime.GOOS == "windows" {
+			if code != http.StatusOK {
+				t.Fatalf("screen-capture: %d %s", code, data)
+			}
+			var pv struct {
+				URL      string `json:"url"`
+				Width    int    `json:"width"`
+				OutWidth int    `json:"out_width"`
+				Bytes    int    `json:"bytes"`
+			}
+			_ = json.Unmarshal(data, &pv)
+			if pv.Width <= 0 || pv.OutWidth <= 0 || pv.OutWidth > 320 || pv.Bytes <= 0 || pv.URL == "" {
+				t.Fatalf("unexpected preview payload: %+v", pv)
+			}
+			imgReq, _ := http.NewRequest("GET", ts.URL+pv.URL, nil)
+			imgReq.Header.Set("Authorization", "Bearer "+aliceAuth.Token)
+			imgResp, err := hc.Do(imgReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(imgResp.Body)
+			_ = imgResp.Body.Close()
+			if imgResp.StatusCode != http.StatusOK || !bytes.HasPrefix(body, []byte{0xFF, 0xD8}) {
+				t.Fatalf("preview image is not a JPEG: status=%d", imgResp.StatusCode)
+			}
+			// The audit row keeps a compact summary, never the base64 payload.
+			code, data = doJSON(t, hc, "GET", ts.URL+"/api/v1/audit?device_id="+paired.DeviceID+"&tool="+proto.ToolScreenCapture, aliceAuth.Token, nil)
+			var audit []store.ToolCallRecord
+			_ = json.Unmarshal(data, &audit)
+			if code != http.StatusOK || len(audit) == 0 || audit[0].Status != proto.CallStatusSucceeded || strings.Contains(audit[0].OutputText, "data_base64") {
+				t.Fatalf("unexpected audit trail for screen.capture: code=%d %+v", code, audit)
+			}
+		} else if runtime.GOOS == "linux" {
+			// On headless CI without X11, screen.capture is supported on Linux but fails to connect to X display (502) or lock (409).
+			if code != http.StatusBadGateway && code != http.StatusConflict {
+				t.Fatalf("expected linux screen.capture headless error (502/409), got %d %s", code, data)
+			}
+		} else if code != http.StatusBadGateway {
+			t.Fatalf("expected daemon to report screen.capture unsupported (502), got %d %s", code, data)
 		}
-		var pv struct {
-			URL      string `json:"url"`
-			Width    int    `json:"width"`
-			OutWidth int    `json:"out_width"`
-			Bytes    int    `json:"bytes"`
-		}
-		_ = json.Unmarshal(data, &pv)
-		if pv.Width <= 0 || pv.OutWidth <= 0 || pv.OutWidth > 320 || pv.Bytes <= 0 || pv.URL == "" {
-			t.Fatalf("unexpected preview payload: %+v", pv)
-		}
-		imgReq, _ := http.NewRequest("GET", ts.URL+pv.URL, nil)
-		imgReq.Header.Set("Authorization", "Bearer "+aliceAuth.Token)
-		imgResp, err := hc.Do(imgReq)
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, _ := io.ReadAll(imgResp.Body)
-		_ = imgResp.Body.Close()
-		if imgResp.StatusCode != http.StatusOK || !bytes.HasPrefix(body, []byte{0xFF, 0xD8}) {
-			t.Fatalf("preview image is not a JPEG: status=%d", imgResp.StatusCode)
-		}
-		// The audit row keeps a compact summary, never the base64 payload.
-		code, data = doJSON(t, hc, "GET", ts.URL+"/api/v1/audit?device_id="+paired.DeviceID+"&tool="+proto.ToolScreenCapture, aliceAuth.Token, nil)
-		var audit []store.ToolCallRecord
-		_ = json.Unmarshal(data, &audit)
-		if code != http.StatusOK || len(audit) == 0 || audit[0].Status != proto.CallStatusSucceeded || strings.Contains(audit[0].OutputText, "data_base64") {
-			t.Fatalf("unexpected audit trail for screen.capture: code=%d %+v", code, audit)
-		}
-	} else if runtime.GOOS == "linux" {
-		// On headless CI without X11, screen.capture is supported on Linux but fails to connect to X display (502) or lock (409).
-		if code != http.StatusBadGateway && code != http.StatusConflict {
-			t.Fatalf("expected linux screen.capture headless error (502/409), got %d %s", code, data)
-		}
-	} else if code != http.StatusBadGateway {
-		t.Fatalf("expected daemon to report screen.capture unsupported (502), got %d %s", code, data)
-	}
+	})
 
 	// 5b. Publish a signed release and push it to the online daemon via WS.
 	code, _ = doJSON(t, hc, "POST", ts.URL+"/api/v1/agent/signing-key", aliceAuth.Token, map[string]string{})
@@ -438,17 +441,19 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 	}
 
 	// 13. Revoking device immediately drops WSS connection.
-	code, _ = doJSON(t, hc, "DELETE", ts.URL+"/api/v1/devices/"+paired.DeviceID, aliceAuth.Token, nil)
-	if code != http.StatusOK {
-		t.Fatalf("revoke: %d", code)
-	}
-	deadline = time.Now().Add(3 * time.Second)
-	for h.IsOnline(paired.DeviceID) && time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-	}
-	if h.IsOnline(paired.DeviceID) {
-		t.Fatalf("expected revoked device to be disconnected")
-	}
+	t.Run("RevokeDisconnect", func(t *testing.T) {
+		code, _ := doJSON(t, hc, "DELETE", ts.URL+"/api/v1/devices/"+paired.DeviceID, aliceAuth.Token, nil)
+		if code != http.StatusOK {
+			t.Fatalf("revoke: %d", code)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for h.IsOnline(paired.DeviceID) && time.Now().Before(deadline) {
+			time.Sleep(25 * time.Millisecond)
+		}
+		if h.IsOnline(paired.DeviceID) {
+			t.Fatalf("expected revoked device to be disconnected")
+		}
+	})
 }
 
 func waitForPendingApproval(t *testing.T, hc *http.Client, baseURL, token string) store.Approval {
