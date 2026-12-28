@@ -18,7 +18,7 @@ export function ToolOutput({ call, render }: { call: ToolCallRecord; render: (to
   }, [call.id, call.session_id, attempt])
   if (error) return <button className="btn" onClick={() => retry(n => n + 1)}>{error} · 重试</button>
   if (text === undefined) return <span>正在加载输出…</span>
-  return <><button className="btn btn-sm" onClick={() => navigator.clipboard.writeText(text)}>复制输出</button>{render(call.tool, text)}</>
+  return render(call.tool, text)
 }
 
 // Retain the measured height when expensive Markdown and tool views leave the viewport.

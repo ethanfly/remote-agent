@@ -826,6 +826,15 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
   cursor: pointer;
 }
 .toggle:last-child { border-bottom: none; }
+.execution-limits { margin: 16px 0 6px; font-size: 13px; font-weight: 600; }
+.execution-limits label { min-width: 0; }
+.execution-value { display: block; position: relative; margin-top: 6px; }
+.execution-value .input { padding-right: 58px; }
+.execution-value > span { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--muted); font-size: 12px; }
+.execution-settings small { display: block; font-size: 12px; margin-top: 3px; color: var(--muted); }
+.execution-settings small[role=alert] { color: var(--danger); }
+.execution-settings .toggle input { accent-color: var(--accent); }
+.execution-footer { margin-top: 15px; font-size: 13px; }
 .toggle input[type="checkbox"] {
   width: 16px;
   height: 16px;
@@ -1799,6 +1808,14 @@ code { font-family: var(--font-mono); font-size: 0.9em; }
   transition: background .12s ease, color .12s ease;
 }
 .md-copy-btn:hover { background: var(--well-hover); color: var(--ink); }
+.tool-label-sm { gap: 4px; flex-wrap: wrap; }
+.tool-label-sm .md-copy-btn { font: 500 12px/1.4 var(--font-sans); min-height: 26px; white-space: nowrap; }
+.tool-output-actions { display: flex; gap: 5px; align-items: center; margin-left: auto; }
+.tool-output-actions .tool-analyze { color: var(--accent-text); background: var(--accent-soft); }
+.tool-output-actions .tool-analyze:hover { box-shadow: inset 0 0 0 1px var(--accent-border); }
+@media (pointer: coarse) {
+  .tool-label-sm .md-copy-btn { min-height: 34px; }
+}
 .md-code-head .md-copy-btn { color: #c7c4bb; }
 .md-code-head .md-copy-btn:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
 .md-code-pre {

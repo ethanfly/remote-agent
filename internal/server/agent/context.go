@@ -15,10 +15,14 @@ func fingerprint(v any) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%#v", v))))
 }
 
-func classicLimits(model *ResolvedLLM) (window, output int) {
+func configuredWindow(model string) int {
 	var windows map[string]int
 	_ = json.Unmarshal([]byte(os.Getenv("AGENT_CONTEXT_WINDOWS")), &windows)
-	window, output = windows[model.Model], model.MaxTokens
+	return max(0, windows[model])
+}
+
+func classicLimits(model *ResolvedLLM) (window, output int) {
+	window, output = configuredWindow(model.Model), model.MaxTokens
 	if window <= 0 {
 		window = 32768
 		// A profile may allow more output than our conservative default window.
@@ -118,8 +122,13 @@ func activeHistory(history []store.Message) []store.Message {
 }
 
 // Keep each assistant call and its ordered results together.
-
 func pack(msgs []chatMsg, tools []map[string]any, limit int) ([]chatMsg, int, error) {
+	return packWindow(msgs, tools, limit, nil)
+}
+
+// Retain the unmodified tool results in the rolling window: a shorthand reference
+// may point to a different call that falls out of the next model request.
+func packWindow(msgs []chatMsg, tools []map[string]any, limit int, retained *[]chatMsg) ([]chatMsg, int, error) {
 	used := estimate(tools) + cost(msgs[0]) + 64
 	type group struct {
 		items []chatMsg
@@ -197,6 +206,13 @@ func pack(msgs []chatMsg, tools []map[string]any, limit int) ([]chatMsg, int, er
 		if latest >= 0 && latest < start {
 			out = append(out, groups[latest].items...)
 		}
+	}
+	if retained != nil && start > 0 {
+		window := append([]chatMsg(nil), out...)
+		for _, g := range groups[start:] {
+			window = append(window, g.items...)
+		}
+		*retained = window
 	}
 	seen := map[[32]byte]string{}
 	for _, g := range groups[start:] {

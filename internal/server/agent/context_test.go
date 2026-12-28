@@ -24,6 +24,10 @@ func TestContextPacking(t *testing.T) {
 	if err != nil || n > limit || len(out) != 6 || !strings.Contains(out[1].Content.(string), "摘要") || out[2].Content != "current" || out[4].Content == body || out[5].Content != "同工具结果 a" || msgs[4].Content != body {
 		t.Fatalf("count=%d used=%d err=%v", len(out), n, err)
 	}
+	var retained []chatMsg
+	if _, _, err := packWindow(msgs, nil, limit, &retained); err != nil || len(retained) != 6 || retained[5].Content != body || retained[2].Content != "current" {
+		t.Fatalf("lost original tool result in rolling window: %v", err)
+	}
 	out, _, err = pack(msgs[:5], nil, limit)
 	if err != nil || len(out) != 3 {
 		t.Fatal(len(out), err)

@@ -59,6 +59,7 @@ import {
 } from './Attachments'
 import { Markdown } from './Markdown'
 import { ModelsView } from './ModelsView'
+import { ExecutionSettings } from './ExecutionSettings'
 import { ProjectFiles } from './ProjectFiles'
 import { ProjectGit } from './ProjectGit'
 import { FilesView } from './FilesView'
@@ -783,7 +784,7 @@ export default function App() {
                 <div className="page-head">
                   <div>
                     <h2 className="page-title"><IconSettings size={21} /> 账户与系统设置</h2>
-                    <div className="page-desc">个人安全、外观偏好与团队成员管理</div>
+                    <div className="page-desc">个人安全、外观偏好{user.role === 'admin' ? '、Agent 执行与团队成员管理' : '与微信绑定'}</div>
                   </div>
                 </div>
                 <SettingsView
@@ -1140,31 +1141,50 @@ function ConsoleView({
   const [prompt, setPrompt] = useState('')
   const [terminalDevice, setTerminalDevice] = useState('')
   useEffect(() => setTerminalDevice(''), [device?.id])
+  function analyzeSelection(event: React.MouseEvent<HTMLButtonElement>) {
+    const selection = window.getSelection()
+    const pre = event.currentTarget.closest('.tool-output')?.querySelector('pre')
+    if (!selection?.rangeCount || selection.isCollapsed || !pre || !pre.contains(selection.anchorNode) || !pre.contains(selection.focusNode)) {
+      flash('请先选中本条命令的输出', 'info')
+      return
+    }
+    const range = selection.getRangeAt(0)
+    const prefix = range.cloneRange()
+    prefix.selectNodeContents(pre)
+    prefix.setEnd(range.startContainer, range.startOffset)
+    const draft = analysisDraft(pre.textContent ?? '', range.toString(), prefix.toString().length)
+    if (!draft) return flash('请选择 1 至 4096 字且不含私钥的输出', 'info')
+    setPrompt(previous => previous ? previous + '\n' + draft : draft)
+    setMode('chat')
+    requestAnimationFrame(() => textareaRef.current?.focus())
+    flash('已加入草稿，请检查敏感信息后发送', 'info')
+  }
+  async function copyOutput(text: string) {
+    try {
+      await navigator.clipboard.writeText(text)
+      flash('已复制输出')
+    } catch {
+      flash('无法访问剪贴板，请手动复制输出', 'err')
+    }
+  }
   function renderAnalyzableOutput(toolName: string, text: string) {
-    const output = renderOutputPretty(toolName, text)
-    if (toolName !== 'shell.exec' || !hasLLM) return output
-    return <div>
-      {output}
-      <button type="button" className="btn btn-sm"
-        onMouseDown={event => event.preventDefault()}
-        onClick={event => {
-          const selection = window.getSelection()
-          const pre = event.currentTarget.parentElement?.querySelector('pre')
-          if (!selection || !pre || !pre.contains(selection.anchorNode) || !pre.contains(selection.focusNode)) {
-            flash('请先选中本条命令的输出', 'info')
-            return
-          }
-          const range = selection.getRangeAt(0)
-          const prefix = range.cloneRange()
-          prefix.selectNodeContents(pre)
-          prefix.setEnd(range.startContainer, range.startOffset)
-          const draft = analysisDraft(pre.textContent ?? '', range.toString(), prefix.toString().length)
-          if (!draft) return flash('请选择 1 至 4096 字且不含私钥的输出', 'info')
-          setPrompt(previous => previous ? previous + '\n' + draft : draft)
-          setMode('chat')
-          requestAnimationFrame(() => textareaRef.current?.focus())
-          flash('已加入草稿，请检查敏感信息后发送', 'info')
-        }}>选中输出交给 AI 分析</button>
+    if (!text) return null
+    return <div className="tool-output">
+      <div className="tool-label-sm">
+        <span>输出结果</span>
+        <div className="tool-output-actions">
+          {toolName === 'shell.exec' && hasLLM && (
+            <button type="button" className="md-copy-btn tool-analyze" title="选中下方输出，加入 AI 分析草稿"
+              onMouseDown={event => event.preventDefault()} onClick={analyzeSelection}>
+              <IconBrain size={13} /> AI 分析选区
+            </button>
+          )}
+          <button type="button" className="md-copy-btn" aria-label="复制输出" onClick={() => void copyOutput(text)}>
+            <IconCopy size={12} /> 复制
+          </button>
+        </div>
+      </div>
+      {renderOutputPretty(toolName, text)}
     </div>
   }
   const [tool, setTool] = useState('shell.exec')
@@ -1890,16 +1910,13 @@ function ConsoleView({
                           <IconStop size={11} /> <span className="hide-mobile">终止</span>
                         </button>
                       )}
-                      {c.output_text && (
+                      {!expanded && c.output_text && (
                         <button
                           type="button"
                           className="icon-btn"
                           style={{ width: 28, height: 28 }}
                           title="复制输出"
-                          onClick={() => {
-                            navigator.clipboard?.writeText(c.output_text)
-                            flash('已复制输出')
-                          }}
+                          onClick={() => void copyOutput(c.output_text)}
                         >
                           <IconCopy size={12} />
                         </button>
@@ -1937,16 +1954,11 @@ function ConsoleView({
                           <pre className="tool-args-pre">{argsDetail}</pre>
                         </>
                       )}
-                      {c.output_pending && <ToolOutput call={c} render={renderAnalyzableOutput} />}
                       {c.error_text && (
                         <div className="alert alert-err" style={{ marginTop: 8, marginBottom: 0 }}>{c.error_text}</div>
                       )}
-                      {c.output_text && (
-                        <>
-                          <div className="tool-label-sm"><span>输出结果</span></div>
-                          {renderAnalyzableOutput(c.tool, c.output_text)}
-                        </>
-                      )}
+                      {c.output_pending ? <ToolOutput call={c} render={renderAnalyzableOutput} />
+                        : c.output_text && renderAnalyzableOutput(c.tool, c.output_text)}
                     </>
                   )}
                 </div>
@@ -3439,7 +3451,7 @@ function DeviceSettingsModal({
                 <IconAlert size={15} /> 完全控制模式（危险任务无需授权）
               </div>
               <div className="muted" style={{ color: 'var(--danger-text)', opacity: 0.85, marginTop: 4 }}>
-                开启后，高危/致命操作会直接执行，不再弹出远程或本机审批（暂停急停、目录白名单、禁止截屏与键鼠安全授权仍然生效）
+                开启后，网页和已配对的微信机器人均可直接执行高危命令。急停、目录限制、截屏策略、键鼠授权与原生 Agent 本机确认仍生效。
               </div>
             </div>
             <input
@@ -3719,6 +3731,8 @@ function SettingsView({
           </button>
         </label>
       </div>
+
+      {user.role === 'admin' && <ExecutionSettings flash={flash} />}
 
       <div className="card">
         <div className="row-between" style={{ marginBottom: 8 }}>

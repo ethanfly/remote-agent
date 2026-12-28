@@ -335,7 +335,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		return "没有正在执行的微信任务"
 	}
 	if in.Text == "帮助" {
-		return "发送「设备」查看已授权的设备和项目，发送「切换 2」选择对应项目。会话列表 · 新建 · 继续 1 · 状态 · 停止 · Agent列表 · 切换 codex/claude/pi/opencode/antigravity/valimart/remote。工具调用均需回网页或设备审批。"
+		return "发送「设备」查看已授权的设备和项目，发送「切换 2」选择对应项目。「继续」接着执行当前任务，「继续 1」选择会话 1。会话列表 · 新建 · 状态 · 停止 · Agent列表 · 切换 codex/claude/pi/opencode/antigravity/valimart/remote。权限跟随当前设备，需要审批时请回网页或设备确认。"
 	}
 	const denied = "项目授权失效或设备已暂停，请回网页检查"
 	const failed = "会话保存失败，请回网页核查"
@@ -352,6 +352,9 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 			state := "离线"
 			if d.Status == "online" {
 				state = "在线"
+			}
+			if d.Policy.FullControl {
+				state += " · 完全控制"
 			}
 			if i == m.Current || in.Text != "会话列表" && m.Sources[m.Sessions[m.Current]] == id {
 				state += " · 当前"
@@ -395,7 +398,8 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 			fields = []string{"新建"}
 		}
 	}
-	if fields[0] == "切换" || fields[0] == "继续" {
+	// Bare 继续 is a prompt for the current task. 继续 <number> selects a session.
+	if fields[0] == "切换" || (fields[0] == "继续" && len(fields) > 1) {
 		if len(fields) != 2 {
 			return "请发送「切换 设备序号」或「继续 会话序号」"
 		}
@@ -522,7 +526,7 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 				}
 			}
 		}()
-		return "已提交，请在网页审批并在设备确认"
+		return "已提交，请在设备确认。如有待审批请求，请在网页或设备处理。"
 	}
 	if s.coord.SessionAgentEngine(cs) == agent.EngineFreeHand && s.coord.SessionBashTarget(cs) == agent.TargetSandbox {
 		return "微信仅支持远程设备，请在网页将此会话的执行位置切回远程设备。"
@@ -544,10 +548,10 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		stop := context.AfterFunc(ctx, cancel)
 		defer stop()
 		var answer string
-		success := s.coord.RunAgentTurnWithAttachments(agent.WechatContext(turn, checkGrant), u, d, cs, in.Text, model.ProfileID, nil, agent.Route{Primary: model, Answer: &answer})
+		s.coord.RunAgentTurnWithAttachments(agent.WechatContext(turn, checkGrant), u, d, cs, in.Text, model.ProfileID, nil, agent.Route{Primary: model, Answer: &answer})
 		if turn.Err() != nil {
 			answer = "本轮已停止"
-		} else if !success || strings.TrimSpace(answer) == "" {
+		} else if strings.TrimSpace(answer) == "" {
 			answer = "执行失败或无文本回复，请回网页查看会话及审批记录"
 		}
 		c.Lock()

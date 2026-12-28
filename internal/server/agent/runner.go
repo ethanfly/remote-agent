@@ -308,13 +308,10 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	}
 
 	risk, reason := guard.ClassifyRisk(tool, args)
-	policy := device.Policy
 	if wechat {
-		// Never inherit the Web full-control bypass, including for local-only approvals.
-		policy.FullControl = false
 		reason = "个人微信 · " + reason
 	}
-	needsApproval, requireLocal := guard.NeedsApproval(tool, risk, policy)
+	needsApproval, requireLocal := guard.NeedsApproval(tool, risk, device.Policy)
 
 	// Hard policy gates (cannot be bypassed by FullControl or approval tokens).
 	policyDeny := ""
@@ -342,9 +339,6 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		}
 	}
 
-	if wechat {
-		needsApproval = true
-	}
 	// Hard execution deadline so a wedged connection or agent can never hang a
 	// caller forever on context.Background(). Approval wait has its own TTL below.
 	maxSec := device.Policy.Normalize().MaxCommandTimeoutSec
@@ -1307,10 +1301,8 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		rootsDesc = "all drives/folders (*)"
 	}
 	policyHint := "Standard approval policy is active."
-	if ctx.Value(wechatApproval{}) != nil {
-		policyHint = "This turn came from WeChat. Every device tool call requires separate approval outside WeChat."
-	} else if device.Policy.FullControl {
-		policyHint = "Full-control mode is enabled on this device: all commands execute directly without approval prompts."
+	if device.Policy.FullControl {
+		policyHint = "Full-control mode is enabled on this device. Commands run directly; device and project restrictions still apply."
 	}
 	sysPrompt := fmt.Sprintf(
 		"You are Remote Agent, an engineering assistant operating the user's remote %s/%s device %q (shell: %s, allowed roots: %s). %s Use the provided tools carefully and summarize results clearly in concise GitHub-Flavored Markdown (tables, code blocks, lists) using the user's language. Do not escape asterisks or put HTML <br> tags unnecessarily unless inside table cells.",
@@ -1364,10 +1356,6 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		msgs = append(msgs, cm)
 	}
 
-	maxSteps := c.cfg.AgentMaxSteps
-	if maxSteps <= 0 {
-		maxSteps = 16
-	}
 	tools := openAIToolsSchema()
 	var mcpDispatch map[string]mcpToolTarget
 	if route.Resume {
@@ -1411,8 +1399,31 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	if mcpStatus == "MCP" {
 		mcpStatus = "MCP 未加载"
 	}
+	stopWithMessage := func(text string, status string) {
+		if route.Answer != nil && status != "error" {
+			*route.Answer = text
+		}
+		msg := &store.Message{ID: auth.NewID("msg"), SessionID: session.ID, Role: "assistant", Content: text, CreatedAt: max(time.Now().UnixMilli(), lastCreated+1)}
+		_ = c.store.AppendMessage(context.WithoutCancel(ctx), msg)
+		c.broker.PublishSession(session.ID, "message", msg)
+		c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": false, "status": status, "error": text, "max_steps_reached": status == "stopped_max_steps"})
+	}
+	settings, _, settingsErr := c.ExecutionSettings(ctx)
+	if settingsErr != nil {
+		if ctx.Err() != nil {
+			c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+		} else {
+			stopWithMessage("无法读取 Agent 执行设置，请稍后重试。", "error")
+		}
+		return false
+	}
+	maxSteps := settings.ClassicMaxSteps
+	var repeats repeatedBatch
 	visionFallbackNote := false
-	for step := 0; step < maxSteps; step++ {
+	for step := 0; maxSteps == 0 || step < maxSteps; step++ {
+		if ctx.Err() != nil {
+			break
+		}
 		messageID := auth.NewID("msg")
 		created := max(time.Now().UnixMilli(), lastCreated+1)
 		lastCreated = created
@@ -1420,7 +1431,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			c.broker.PublishSession(session.ID, "assistant_delta", &store.Message{ID: messageID, SessionID: session.ID, Role: "assistant", Content: delta, CreatedAt: created})
 		}
 		trace := &ModelTrace{Owner: user.ID, PrepareMS: time.Since(started).Milliseconds()}
-		packed, used, err := pack(msgs, tools, limit)
+		packed, used, err := packWindow(msgs, tools, limit, &msgs)
 		trace.Context = fmt.Sprintf("输入约 %d / %d Token · %s · %s · %s", used, limit, memStatus, skillStatus, mcpStatus)
 		respMsg := &chatMsg{}
 		if err == nil {
@@ -1484,7 +1495,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 				}(session.ID, userPrompt, respText)
 			}
 			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": saveErr == nil})
-			if route.Answer != nil {
+			if route.Answer != nil && saveErr == nil {
 				*route.Answer = respText
 			}
 			return saveErr == nil
@@ -1534,8 +1545,19 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			c.broker.PublishSession(session.ID, "message", tMsg)
 			msgs = append(msgs, chatMsg{Role: "tool", Content: resultStr, ToolCallID: tc.ID})
 		}
+		if ctx.Err() != nil {
+			break
+		}
+		if settings.RepeatGuard && repeats.observe(respMsg.ToolCalls, results) {
+			stopWithMessage(repeatMessage, "stopped_repetition")
+			return false
+		}
 	}
-	c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": ctx.Err() == nil, "cancelled": ctx.Err() != nil, "max_steps_reached": ctx.Err() == nil})
+	if ctx.Err() != nil {
+		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+	} else {
+		stopWithMessage(fmt.Sprintf("本轮已达到经典引擎的 %d 步上限。发送「继续」可接着执行。管理员可在「系统设置 → Agent 执行设置」中调整上限。", maxSteps), "stopped_max_steps")
+	}
 	return false
 }
 

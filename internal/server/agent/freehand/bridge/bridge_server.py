@@ -75,6 +75,55 @@ def _exec_urls(payload: dict[str, Any]) -> tuple[str, str]:
     return base + "/api/v1/internal/freehand/exec", base + "/api/v1/internal/freehand/cancel-exec"
 
 
+def _compaction(enabled: bool, window: int) -> dict[str, Any]:
+    # The runtime needs an explicit threshold when the provider window is unknown.
+    threshold = max(1, (window or 32768) * 3 // 4)
+    return {
+        "enabled": enabled,
+        "threshold_tokens": threshold,
+        "reserve_tokens": min(16384, (window or 32768) // 4),
+        "keep_recent_tokens": min(20000, threshold // 3),
+    }
+
+
+class RepeatGuard:
+    """Per submission: compare tool inputs and results without timing or descriptions."""
+
+    def __init__(self, agent: BridgeAgent, limit: int) -> None:
+        self.agent = agent
+        self.limit = limit
+        self.last = None
+        self.count = 0
+        self.triggered = False
+
+    def observe(self, kind: str, data: dict[str, Any]) -> None:
+        if kind == "tool_start":
+            self.agent.tool_outcome = None
+        if kind != "tool_end":
+            return
+        args = data.get("args")
+        if isinstance(args, dict):
+            args = {k: v for k, v in args.items() if k != "description"}
+        current = (data.get("name"), args, self.agent.tool_outcome or data.get("result"))
+        self.count = self.count + 1 if current == self.last else 1
+        self.last = current
+        if self.count >= self.limit:
+            self.triggered = True
+            self.agent.cancel()
+
+    def on_cancel(self) -> None:
+        if not self.triggered:
+            self.agent.interrupted()
+            return
+        # Called under the runtime's session lock, including mid-batch cancellation.
+        for call_id in self.agent.provider.open_calls(self.agent.items):
+            self.agent.items.append(self.agent.provider.tool_result(call_id, "[not run: repeated unchanged results]"))
+        self.agent.append_note("Repeated tool calls returned identical results. Check progress before retrying.")
+        self.agent.meta["status"] = "stopped_repetition"
+        self.agent.save_transcript()
+        self.agent.save_meta()
+
+
 class BridgeServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -223,6 +272,8 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(temp, (int, float)) and temp > 0:
             request_extra["temperature"] = float(temp)
 
+        window = int(model_cfg.get("context_window") or 0)
+        turns = int(body.get("max_turns") or 0)
         cfg: dict[str, Any] = {
             "provider": "openai-chat",
             "model": str(model_cfg.get("model") or ""),
@@ -239,13 +290,13 @@ class Handler(BaseHTTPRequestHandler):
             "tool_output_max_chars": 40000,
             "status_line": True,
             "progress_updates": False,
-            "max_turns": int(body.get("max_turns") or 100),
-            "compaction": {"enabled": False},
+            "max_turns": turns or None,  # FreeHand's native unlimited value is JSON null.
+            "compaction": _compaction(body.get("auto_compact", True), window),
             "unbounded_connection_retries": False,
             "request_max_retries": 2,
             "stream_max_retries": 2,
             "stream_idle_timeout_ms": int(body.get("stream_idle_timeout_ms") or 300000),
-            "context_window": int(model_cfg["context_window"]) if model_cfg.get("context_window") else None,
+            "context_window": window or None,
         }
         (session_dir / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -306,6 +357,9 @@ class Handler(BaseHTTPRequestHandler):
                     emit({"type": "segment_end", "text": text})
 
         ag.stream_listener = on_stream
+        guard = RepeatGuard(ag, int(body.get("repeat_limit", 5))) if body.get("repeat_guard", True) else None
+        if guard:
+            ag.observer = guard.observe
 
         images: list[dict[str, Any]] = []
         for item in body.get("images") or []:
@@ -361,13 +415,16 @@ class Handler(BaseHTTPRequestHandler):
             before = dict(ag.meta)
             try:
                 submission = _fh.Resume(ag.meta["turn"]) if body.get("retry") else text
-                status, reply = ag.submit(submission, images or None, clear_cancel=False, interactive=True)
+                status, reply = ag.submit(submission, images or None, clear_cancel=False, interactive=True,
+                                          on_cancel=guard.on_cancel if guard else None)
             except (_fh.Cancelled, KeyboardInterrupt):
-                # submit() already ran interrupted() under the session lock before re-raising.
+                # submit() already closed outstanding tool calls under the session lock.
                 status, reply = "cancelled", ""
             except BaseException as base_exc:  # noqa: BLE001
                 self.log_message("turn base exception: %s", traceback.format_exc())
                 status, reply = "error", f"FreeHand turn aborted ({type(base_exc).__name__}: {base_exc})"
+            if guard and guard.triggered:
+                status, reply = "stopped_repetition", "Repeated tool calls returned identical results."
             m = ag.meta
             after_in = int(m.get("input_tokens") or 0) - int(before.get("input_tokens") or 0)
             after_out = int(m.get("output_tokens") or 0) - int(before.get("output_tokens") or 0)

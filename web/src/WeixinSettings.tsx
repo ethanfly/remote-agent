@@ -84,7 +84,7 @@ export function WeixinSettings({
     disabled: !!deviceBlock(d, owner),
     badge: d.status === 'revoked' ? '已吊销' : d.paused ? '已急停' : d.status === 'online' ? '在线' : '离线',
     icon: <span className={`dot ${d.paused ? 'dot-paused' : d.status === 'online' ? 'dot-online' : 'dot-offline'}`} />,
-    hint: deviceBlock(d, owner) || `${d.os} · ${d.policy.full_control ? 'Web 完全控制' : '标准权限'} · 微信逐次审批`,
+    hint: deviceBlock(d, owner) || `${d.os} · ${d.policy.full_control ? '完全控制' : '标准权限'}`,
   }))
   const picker = (
     <Choice
@@ -151,7 +151,7 @@ export function WeixinSettings({
       </div>
       <div className="wx-note">
         <IconShield size={16} />
-        <span>微信发起的工具调用均需在网页或设备端审批。Web 完全控制和交互终端权限保持不变。</span>
+        <span>微信和网页共用「设备管理」中的权限。开启完全控制后，微信也可直接执行高危命令。请只绑定本人微信，按需选择项目。</span>
       </div>
       {error && (
         <div role="alert" className="alert alert-err">
@@ -261,7 +261,7 @@ export function WeixinSettings({
                           <IconMonitor size={14} />
                           <strong>{d.name}</strong>
                           <span className="pill">{d.status === 'online' ? '在线' : '离线'}</span>
-                          <span className="pill pill-low">{d.policy.full_control ? 'Web 完全控制' : '标准权限'}</span>
+                          <span className="pill pill-low">{d.policy.full_control ? '完全控制' : '标准权限'}</span>
                         </div>
                         {!list.length && <small className="muted">暂无项目</small>}
                         {list.map((s) => (

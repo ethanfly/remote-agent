@@ -28,8 +28,8 @@ func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.S
 	}
 	defer func() {
 		latest, err := st.GetDeviceByID(ctx, device)
-		if err != nil || !latest.Policy.FullControl {
-			t.Fatal("微信改变了设备全控权限")
+		if err != nil || latest.Policy != policy {
+			t.Fatal("微信改变了设备权限")
 		}
 		if err := st.UpdateDeviceConfig(ctx, latest, d.Name, d.AllowedRoots, d.Policy, nil); err != nil {
 			t.Fatal(err)
@@ -74,7 +74,9 @@ func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.S
 	grant(409, cs.ID, "missing")
 	grant(200, cs.ID, cs2.ID)
 	send(71, "alice", "设备列表")
-	receive("另一台电脑")
+	if !strings.Contains(receive("另一台电脑"), "完全控制") {
+		t.Fatal("未提示微信全控权限")
+	}
 	send(72, "alice", "切换 2")
 	receive("项目二")
 	s.MockWeixin(mock, nil)
@@ -109,6 +111,8 @@ func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.S
 	receive("微信对话 2")
 	send(15, "alice", "切换 1")
 	receive("已选择会话 1")
+	send(77, "alice", "继续")
+	receive("已收到图片与文件")
 	send(16, "alice", "批准")
 	receive("审批")
 	send(17, "alice", "wx-long-answer")
@@ -125,6 +129,16 @@ func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.S
 	a, b := receive("停止"), receive("停止")
 	if a == b {
 		t.Fatal(a)
+	}
+	send(76, "alice", "wx-approval")
+	receive("已收到图片与文件")
+	latest, err := st.GetDeviceByID(ctx, device)
+	if err != nil || !latest.Policy.FullControl {
+		t.Fatal("微信改变了设备全控权限")
+	}
+	policy.FullControl, policy.AutoApproveRead = false, false
+	if err := st.UpdateDeviceConfig(ctx, latest, d.Name, d.AllowedRoots, policy, nil); err != nil {
+		t.Fatal(err)
 	}
 	send(18, "alice", "wx-approval")
 	user, err := st.GetUserByID(ctx, cs.UserID)

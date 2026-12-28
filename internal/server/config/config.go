@@ -112,6 +112,14 @@ func LoadFromEnv() (*Config, error) {
 		}
 	}
 
+	maxTurns, err := strconv.Atoi(envOr("FREEHAND_MAX_TURNS", "0"))
+	if err != nil || maxTurns < 0 {
+		return nil, fmt.Errorf("FREEHAND_MAX_TURNS must be a non-negative integer (0 = unlimited)")
+	}
+	maxSteps, err := strconv.Atoi(envOr("AGENT_MAX_STEPS", "16"))
+	if err != nil || maxSteps < 0 {
+		return nil, fmt.Errorf("AGENT_MAX_STEPS must be a non-negative integer (0 = unlimited)")
+	}
 	return &Config{
 		ListenAddr:          envOr("LISTEN_ADDR", "127.0.0.1:8080"),
 		PublicURL:           strings.TrimRight(envOr("PUBLIC_URL", "http://127.0.0.1:8080"), "/"),
@@ -128,7 +136,7 @@ func LoadFromEnv() (*Config, error) {
 		OpenAIBaseURL:       strings.TrimRight(envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
 		OpenAIAPIKey:        strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
 		OpenAIModel:         envOr("OPENAI_MODEL", "gpt-4o-mini"),
-		AgentMaxSteps:       envInt("AGENT_MAX_STEPS", 16),
+		AgentMaxSteps:       maxSteps,
 		AgentUpdateDir:      envOr("AGENT_UPDATE_DIR", "./data/updates"),
 		UploadDir:           strings.TrimSpace(os.Getenv("UPLOAD_DIR")),
 		AgentUpdatePubKey:   strings.TrimSpace(os.Getenv("AGENT_UPDATE_PUBKEY")),
@@ -146,7 +154,7 @@ func LoadFromEnv() (*Config, error) {
 		FreeHandDockerBin:     envOr("DOCKER_BIN", "docker"),
 		FreeHandLocalPython:   strings.TrimSpace(os.Getenv("FREEHAND_LOCAL_PYTHON")),
 		FreeHandDefaultEngine: envOr("FREEHAND_DEFAULT_ENGINE", "freehand"),
-		FreeHandMaxTurns:      envInt("FREEHAND_MAX_TURNS", 100),
+		FreeHandMaxTurns:      maxTurns,
 	}, nil
 }
 

@@ -1,18 +1,20 @@
 """Bridge adapter that embeds Microsoft's FreeHand Agent and delegates bash execution to Go.
 
-Only three seams are customized on the upstream Agent:
+The bridge customizes these methods of the upstream Agent:
   1. credentials(): returns the per-turn API key held in memory (never written to disk).
   2. load_prompt(): keeps upstream prompt.md but makes the execution environment and
      transcript location accurate for the selected bash target (remote device vs sandbox).
   3. tool_bash(): forwards bash commands to the Go control plane, which enforces device
      policy, risk classification, the approval center and audit logging, and runs the
-     command on the target device or inside the Docker sandbox container.
+      command on the target device or inside the Docker sandbox container.
+  4. compact_context(): respects the administrator's opt-out even on overflow.
 
 The FreeHand loop, transcript.json context self-management, status meter and
 multi-turn submit()/start() state handling are all unmodified upstream code.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import threading
@@ -70,11 +72,18 @@ class BridgeAgent(_fh.Agent):
         self._context_url = context_url
         self._device_os = (device_os or "").lower()
         self._containerized = containerized
+        self.tool_outcome: tuple[Any, ...] | None = None
 
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         if self._api_key:
             return self._api_key, "api_key"
         return None, "none"
+
+    def compact_context(self, *, force: bool = False) -> bool:
+        # Upstream may still request a paid summary at overflow even when disabled.
+        if not self.cfg["compaction"]["enabled"]:
+            return False
+        return super().compact_context(force=force)
 
     def load_prompt(self) -> None:
         super().load_prompt()
@@ -231,6 +240,7 @@ class BridgeAgent(_fh.Agent):
         dur = time.monotonic() - t1
 
         if "error" in box:
+            self.tool_outcome = ("error", box["error"])
             self.meta["bash_calls"] += 1
             self.journal("tool_error", tool="bash", error=box["error"][:3000])
             return f"bridge error while executing command ({box['error']}).\n[exit 1, {dur:.1f}s]"
@@ -262,6 +272,8 @@ class BridgeAgent(_fh.Agent):
             output=str(out_file),
         )
         max_chars = int(self.cfg.get("tool_output_max_chars") or 40000)
+        # Compare the full output before truncation and before adding elapsed time.
+        self.tool_outcome = (rc, timed_out, note, hashlib.sha256(out_text.encode("utf-8")).digest())
         shown = _fh.truncate_middle(out_text, max_chars, full_ref)
         tail = f"[killed after {data.get('timeout_s') or timeout}s timeout]" if timed_out else f"[exit {rc}, {dur:.1f}s]"
         if note:

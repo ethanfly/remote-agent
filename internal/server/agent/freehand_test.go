@@ -241,6 +241,9 @@ func TestFreeHandLocalPythonEndToEnd(t *testing.T) {
 	// Mock OpenAI-compatible SSE model.
 	var mu sync.Mutex
 	var seenBodies [][]byte
+	var loopCalls, summaries atomic.Int32
+	var sawSummary atomic.Bool
+	cancelStarted := make(chan struct{}, 1)
 	modelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/chat/completions") {
 			http.NotFound(w, r)
@@ -273,7 +276,8 @@ func TestFreeHandLocalPythonEndToEnd(t *testing.T) {
 		if reqBody.Model == "mock-fh-model" && reqBody.Effort != "high" {
 			t.Error("FreeHand lost reasoning effort")
 		}
-		if len(reqBody.Tools) != 1 || reqBody.Tools[0].Function.Name != "bash" {
+		loop := strings.HasPrefix(reqBody.Model, "loop-")
+		if !(loop && len(reqBody.Tools) == 0) && (len(reqBody.Tools) != 1 || reqBody.Tools[0].Function.Name != "bash") {
 			t.Error("only bash should be exposed")
 		}
 		if reqBody.Model == "broken" {
@@ -304,6 +308,37 @@ func TestFreeHandLocalPythonEndToEnd(t *testing.T) {
 		send := func(obj string) {
 			fmt.Fprintf(w, "data: %s\n\n", obj)
 			fl.Flush()
+		}
+		if loop {
+			if len(reqBody.Tools) == 0 {
+				summaries.Add(1)
+				send(`{"choices":[{"index":0,"delta":{"content":"COMPACT_CHECKPOINT"},"finish_reason":"stop"}]}`)
+			} else {
+				if strings.Contains(userText, "COMPACT_CHECKPOINT") {
+					sawSummary.Store(true)
+				}
+				n := loopCalls.Add(1)
+				if reqBody.Model == "loop-cancel" {
+					cancelStarted <- struct{}{}
+					select {
+					case <-r.Context().Done():
+					case <-time.After(5 * time.Second):
+					}
+					return
+				}
+				end := int32(8)
+				if reqBody.Model == "loop-long" {
+					end = 101
+				}
+				if n <= end {
+					send(fmt.Sprintf(`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_%d","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo FH_DEVICE_OK_42\",\"description\":\"step %d\"}"}}]},"finish_reason":null}]}`, n, n))
+					send(`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`)
+				} else {
+					send(`{"choices":[{"index":0,"delta":{"content":"loop done"},"finish_reason":"stop"}]}`)
+				}
+			}
+			send(`[DONE]`)
+			return
 		}
 
 		// Turn A first model call: ask for bash. Once bash result is present, reply final text.
@@ -362,7 +397,16 @@ func TestFreeHandLocalPythonEndToEnd(t *testing.T) {
 			t.Error("unexpected device command")
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "exit_code": 0, "output": "FH_DEVICE_OK_42", "note": "mock-device"})
+		output := "FH_DEVICE_OK_42"
+		switch req.SessionID {
+		case "loop-long":
+			output += fmt.Sprint(execCalls.Load())
+		case "loop-progress":
+			output = strings.Repeat("x", 21000) + fmt.Sprint(execCalls.Load()) + strings.Repeat("y", 21000)
+		case "loop-compact", "loop-disabled":
+			output += strings.Repeat("x", 10000)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "exit_code": 0, "output": output, "note": "mock-device"})
 	})
 	mux.HandleFunc("/api/v1/internal/freehand/cancel-exec", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -405,7 +449,6 @@ func TestFreeHandLocalPythonEndToEnd(t *testing.T) {
 		FreeHandLocalPython:   pyBin,
 		FreeHandBridgePort:    0,
 		FreeHandDefaultEngine: "freehand",
-		FreeHandMaxTurns:      10,
 	}
 	broker := sse.NewBroker()
 	coord = NewCoordinator(cfg, st, hub.New(st, "test", slog.Default()), broker)
@@ -531,6 +574,58 @@ func TestFreeHandLocalPythonEndToEnd(t *testing.T) {
 	m := coord.peekFreeHand()
 	if m == nil || m.activeTurn(cs.ID) != nil {
 		t.Fatal("turn registration must be cleaned up after turn finishes")
+	}
+	t.Setenv("AGENT_CONTEXT_WINDOWS", `{"loop-compact":16384,"loop-disabled":16384}`)
+	for _, tc := range []struct {
+		name      string
+		settings  *ExecutionSettings
+		wantCalls int32
+		wantText  string
+		ok        bool
+	}{
+		{"loop-long", nil, 101, "loop done", true},
+		{"loop-limit", &ExecutionSettings{FreeHandMaxTurns: 2}, 2, "轮次上限", false},
+		{"loop-repeat", &ExecutionSettings{RepeatGuard: true}, 5, "连续 5 次", false},
+		{"loop-progress", &ExecutionSettings{RepeatGuard: true}, 8, "loop done", true},
+		{"loop-compact", &ExecutionSettings{AutoCompact: true}, 8, "loop done", true},
+		{"loop-disabled", &ExecutionSettings{}, 8, "loop done", true},
+		{"loop-cancel", nil, 0, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := coord.SaveExecutionSettings(ctx, tc.settings); err != nil {
+				t.Fatal(err)
+			}
+			loopCalls.Store(0)
+			summaries.Store(0)
+			sawSummary.Store(false)
+			execCalls.Store(0)
+			session := &store.ChatSession{ID: tc.name, UserID: u.ID, DeviceID: dev.ID, Title: tc.name, BashTarget: TargetDevice}
+			if err := st.CreateChatSession(ctx, session); err != nil {
+				t.Fatal(err)
+			}
+			model := *llm
+			model.Model = tc.name
+			turn, stop := context.WithCancel(ctx)
+			defer stop()
+			if tc.name == "loop-cancel" {
+				go func() {
+					select {
+					case <-cancelStarted:
+						stop()
+					case <-turn.Done():
+					}
+				}()
+			}
+			var answer string
+			got := coord.RunFreeHandTurnWithAttachments(turn, u, dev, session, "work", "", nil, Route{Primary: &model, Answer: &answer})
+			if got != tc.ok || execCalls.Load() != tc.wantCalls || !strings.Contains(answer, tc.wantText) || (tc.name == "loop-cancel" && turn.Err() != context.Canceled) {
+				msgs, _ := st.ListMessages(ctx, session.ID)
+				t.Fatalf("success=%t tools=%d answer=%q messages=%+v", got, execCalls.Load(), answer, msgs)
+			}
+			if tc.name == "loop-compact" && (!sawSummary.Load() || summaries.Load() == 0) || tc.name == "loop-disabled" && summaries.Load() != 0 {
+				t.Fatalf("summaries=%d, reused=%v", summaries.Load(), sawSummary.Load())
+			}
+		})
 	}
 }
 

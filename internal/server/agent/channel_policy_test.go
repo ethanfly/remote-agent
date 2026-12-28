@@ -27,15 +27,40 @@ func TestWechatFullControlApproval(t *testing.T) {
 	u := &store.User{ID: "user", Username: "owner", Role: "user"}
 	d := &store.Device{ID: "device", Name: "demo", OS: "linux", AllowedRoots: []string{"/work"}, Policy: proto.DevicePolicy{FullControl: true, RequireLocalHighRisk: true, AutoApproveShell: true}}
 	seedFreeHandTestDevice(t, st, u, d)
+	d, err = st.GetDeviceByID(ctx, d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	cs := &store.ChatSession{ID: "chat", UserID: u.ID, DeviceID: d.ID, Project: &store.Project{Name: "demo", Root: "/work"}}
 	if err := st.CreateChatSession(ctx, cs); err != nil {
 		t.Fatal(err)
 	}
 	c := NewCoordinator(&config.Config{SecretKey: "fixture"}, st, hub.New(st, "test", nil), sse.NewBroker())
+	args := json.RawMessage(`{"command":"sudo rm -rf /tmp/fixture"}`)
+	// A permitted call reaches the offline dispatcher with no approval on either channel.
+	wx := WechatContext(ctx, func(context.Context) bool { return true })
+	checkDirect := func(callCtx context.Context, tool string, raw json.RawMessage) {
+		t.Helper()
+		r, err := c.ExecuteTool(callCtx, u, d, cs.ID, tool, raw)
+		if err == nil || !strings.Contains(err.Error(), "offline") || r == nil || r.ApprovalID != "" || r.Status != proto.CallStatusFailed {
+			t.Fatal(r, err)
+		}
+	}
+	checkDirect(wx, proto.ToolShellExec, args)
+	checkDirect(ctx, proto.ToolShellExec, args)
+	invalid := WechatContext(ctx, func(context.Context) bool { return false })
+	if rec, _ := c.ExecuteTool(invalid, u, d, cs.ID, proto.ToolShellExec, args); rec == nil || rec.Status != proto.CallStatusDenied || rec.ApprovalID != "" {
+		t.Fatal("full control must still verify the project grant", rec)
+	}
+	policy := d.Policy
+	policy.FullControl, policy.AutoApproveRead = false, true
+	if err := st.UpdateDeviceConfig(ctx, d, d.Name, d.AllowedRoots, policy, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkDirect(wx, proto.ToolFSList, json.RawMessage(`{}`))
 	id := make(chan string, 1)
 	c.ApprovalNotice = func(_, a string) { id <- a }
 	done := make(chan *store.ToolCallRecord, 1)
-	args := json.RawMessage(`{"command":"sudo rm -rf /tmp/fixture"}`)
 	go func() {
 		r, _ := c.ExecuteTool(WechatContext(ctx, func(context.Context) bool { return false }), u, d, cs.ID, proto.ToolShellExec, args)
 		done <- r
@@ -59,11 +84,6 @@ func TestWechatFullControlApproval(t *testing.T) {
 	}
 	if rec := <-done; rec == nil || rec.Status != proto.CallStatusDenied || !strings.Contains(rec.ErrorText, "授权已变更") {
 		t.Fatal(rec)
-	}
-	// An offline device fails at dispatch; the original Web policy still requires no approval.
-	r, err := c.ExecuteTool(ctx, u, d, cs.ID, proto.ToolShellExec, args)
-	if err == nil || !strings.Contains(err.Error(), "offline") || r == nil || r.ApprovalID != "" || r.Status != proto.CallStatusFailed {
-		t.Fatal(r, err)
 	}
 }
 

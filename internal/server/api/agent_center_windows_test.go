@@ -404,6 +404,10 @@ func TestAgentCenter(t *testing.T) {
 		}
 		providers := []string{"codex", "antigravity", "pi", "claude", "opencode", "valimart"}
 		for i := 0; i < 2*len(providers); i++ {
+			if i == 1 {
+				pol.FullControl = false
+				update()
+			}
 			if i >= 4 && i%2 == 0 {
 				name := providers[i/2]
 				send(100+i, "alice", "切换 "+name)
@@ -422,6 +426,13 @@ func TestAgentCenter(t *testing.T) {
 			}
 			send(200+i, "alice", "test $(literal)")
 			receive("已提交")
+			if pol.FullControl {
+				receive("hello")
+				if rows, err := st.ListApprovalsForUser(ctx, user, "pending"); err != nil || len(rows) != 0 {
+					t.Fatal(rows, err)
+				}
+				continue
+			}
 			send(200+i, "alice", "test $(literal)")
 			send(300+i, "mallory", "停止")
 			send(400+i, "alice", "切换 remote")

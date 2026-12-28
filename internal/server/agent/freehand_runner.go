@@ -221,6 +221,16 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 	if target == TargetSandbox {
 		targetLabel = "服务端沙箱"
 	}
+	settings, _, settingsErr := c.ExecutionSettings(ctx)
+	if settingsErr != nil {
+		if ctx.Err() != nil {
+			publishDone(map[string]bool{"ok": false, "cancelled": true})
+		} else {
+			publishErrMsg("无法读取 Agent 执行设置，请稍后重试。")
+			publishDone(map[string]bool{"ok": false})
+		}
+		return false
+	}
 
 	if command {
 		switch userPrompt {
@@ -242,10 +252,18 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 			publishDone(map[string]any{"ok": e == nil})
 			return e == nil
 		case "/context":
+			limit := "不限"
+			if settings.FreeHandMaxTurns > 0 {
+				limit = fmt.Sprintf("%d 轮", settings.FreeHandMaxTurns)
+			}
+			compact := "已关闭"
+			if settings.AutoCompact {
+				compact = "已开启"
+			}
 			trace, _ := json.Marshal(contextMarker{Command: "/context"})
 			m := &store.Message{
 				ID: auth.NewID("msg"), SessionID: session.ID, Role: "assistant",
-				Content:   fmt.Sprintf("当前引擎：**FreeHand**（模型自管理上下文）。\n执行位置：**%s**。\n\nFreeHand 的模型可直接读取和精简自身的 `transcript.json` 上下文，无需手动 `/compact`。发送 `/clear` 可归档并清空上下文。", targetLabel),
+				Content:   fmt.Sprintf("**FreeHand · %s**\n\n每条消息的轮次上限：%s。自动压缩上下文：%s。发送 `/clear` 可归档并清空上下文。", targetLabel, limit, compact),
 				Trace:     trace,
 				CreatedAt: time.Now().UnixMilli(),
 			}
@@ -259,7 +277,7 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 			trace, _ := json.Marshal(&ModelTrace{Context: "FreeHand 引擎"})
 			m := &store.Message{
 				ID: auth.NewID("msg"), SessionID: session.ID, Role: "assistant",
-				Content:   "FreeHand 由模型自行编辑 `transcript.json` 管理上下文（不使用固定的摘要压缩流程）。需要彻底清空时请发送 `/clear`。",
+				Content:   "FreeHand 可自动压缩长对话。发送 `/context` 查看当前设置，或直接要求模型精简上下文。发送 `/clear` 可归档并清空上下文。",
 				Trace:     trace,
 				CreatedAt: time.Now().UnixMilli(),
 			}
@@ -388,9 +406,7 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 	} else {
 		envNote.WriteString("The remote target device is a Unix-like system; run POSIX sh/bash compatible commands.")
 	}
-	if ctx.Value(wechatApproval{}) != nil {
-		envNote.WriteString(" Every device command requires separate approval outside WeChat.")
-	} else if policy.FullControl && target == TargetDevice {
+	if policy.FullControl && target == TargetDevice {
 		envNote.WriteString(" This device is in full-control mode (commands run directly without per-command prompts).")
 	}
 	if sp := strings.TrimSpace(llm.SystemPrompt); sp != "" {
@@ -482,10 +498,6 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 	}
 
 	callbackBase := c.callbackBaseURL()
-	maxTurns := c.cfg.FreeHandMaxTurns
-	if maxTurns <= 0 {
-		maxTurns = 100
-	}
 
 	turnCtx, turn, err := m.registerTurn(ctx, user, device, session, target, deviceCwd)
 	if err != nil {
@@ -528,7 +540,10 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 		"callback_base":          callbackBase,
 		"context_url":            contextURL,
 		"env_note":               envNote.String(),
-		"max_turns":              maxTurns,
+		"max_turns":              settings.FreeHandMaxTurns,
+		"auto_compact":           settings.AutoCompact,
+		"repeat_guard":           settings.RepeatGuard,
+		"repeat_limit":           repeatLimit,
 		"default_timeout_s":      120,
 		"images":                 images,
 		"seed_history":           seedHistory,
@@ -568,6 +583,7 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 			"temperature":       temperature,
 			"reasoning_options": ModelReasoning(curLLM.BaseURL, curLLM.Model, curLLM.ReasoningEffort),
 			"max_tokens":        curLLM.MaxTokens,
+			"context_window":    configuredWindow(curLLM.Model),
 		}
 		bodyBytes, _ := json.Marshal(payload)
 		if attemptIdx > 0 {
@@ -577,10 +593,10 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 			})
 		}
 		ok, retriable, replyText := c.runFreeHandBridgeStream(ctx, turnCtx, m, session, user, curLLM, bodyBytes, targetLabel, started, attemptIdx+1 < len(attemptModels), func(payload any) { donePayload = payload })
+		if route.Answer != nil {
+			*route.Answer = replyText
+		}
 		if ok {
-			if route.Answer != nil {
-				*route.Answer = replyText
-			}
 			if !route.Resume && memClient != nil && memCfg != nil && memCfg.AutoSave && strings.TrimSpace(replyText) != "" {
 				go func(sid, uText, aText string) {
 					sCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -790,8 +806,12 @@ func (c *Coordinator) runFreeHandBridgeStream(parentCtx, turnCtx context.Context
 		if turn := m.activeTurn(session.ID); hasBackup && turn != nil && !turn.executed.Load() && doneStatus == "error" && stats.BashCalls == 0 && stats.Version != "" && !savedAny {
 			return false, true, ""
 		}
-		publishErrMsg(freeHandFailureMessage(doneStatus, msgBody))
+		message := freeHandFailureMessage(doneStatus, msgBody)
+		publishErrMsg(message)
 		publishDone(map[string]any{"ok": false, "error": errDetail, "status": doneStatus})
+		if doneStatus == "stopped_max_turns" || doneStatus == "stopped_repetition" {
+			return false, false, message
+		}
 		return false, false, ""
 	}
 
@@ -819,7 +839,9 @@ func freeHandFailureMessage(status, detail string) string {
 	case "context_full":
 		return "**上下文长度超出模型窗口**\n\n" + detail + "\n\n> 你可以先让 FreeHand 精简上下文，或发送 `/clear` 清空后重试（聊天记录原件保留）。"
 	case "stopped_max_turns":
-		return "**本轮已达到最大工具轮次上限（max_turns）**\n\n任务可能还未完全结束，可直接发送「继续」让 FreeHand 接着执行。"
+		return "**本轮已达到 FreeHand 轮次上限**\n\n发送「继续」可接着执行。管理员可在「系统设置 → Agent 执行设置」中调整上限，填 0 表示不限。"
+	case "stopped_repetition":
+		return repeatMessage
 	case "stopped_refusal":
 		return "**模型拒绝回答**\n\n" + detail
 	case "stopped_usage_limit":
