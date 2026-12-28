@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/ethanfly/remote-agent/internal/server/api"
+	"github.com/ethanfly/remote-agent/internal/server/sse"
 	"github.com/ethanfly/remote-agent/internal/server/weixin"
 	"github.com/ethanfly/remote-agent/internal/store"
 	"io"
@@ -15,7 +16,7 @@ import (
 	"time"
 )
 
-func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.Server, owner, other, device string, started chan bool) {
+func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.Server, owner, other, device string, started chan bool, broker *sse.Broker) {
 	ctx := context.Background()
 	d, err := st.GetDeviceByID(ctx, device)
 	if err != nil {
@@ -119,17 +120,25 @@ func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.S
 	if receive("好")+receive("好")+receive("好") != strings.Repeat("好", 1801) {
 		t.Fatal("长答分块错误")
 	}
+	events, stopEvents := broker.SubscribeUser(cs.UserID)
+	defer stopEvents()
 	send(10, "alice", "task-probe")
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
 		t.Fatal("未调用模型")
 	}
+	waitRunningEvent(t, events, cs.ID, true)
+	if running, found := listSessionRunning(t, ts.Client(), ts.URL, owner, cs.ID); !found || !running {
+		t.Fatalf("微信运行中列表状态错误: running=%v found=%v", running, found)
+	}
 	send(11, "alice", "停止")
 	a, b := receive("停止"), receive("停止")
 	if a == b {
 		t.Fatal(a)
 	}
+	waitRunningEvent(t, events, cs.ID, false)
+	waitListRunning(t, ts.Client(), ts.URL, owner, cs.ID, false)
 	send(76, "alice", "wx-approval")
 	receive("已收到图片与文件")
 	latest, err := st.GetDeviceByID(ctx, device)

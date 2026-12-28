@@ -3,6 +3,7 @@ import { beginFrame, canControl, profile, transfer, moveGate, drawFrame, frameRe
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import { Choice } from './Choice'
+import { DesktopAssistant } from './DesktopAssistant'
 import { IconExternal, IconMouse, IconRefresh, IconSend, IconShield, IconStop, IconTerminal, IconX } from './Icons'
 import { formatBytes } from './Attachments'
 import type { Device, InputControlArgsPayload, InputGrant, ScreenPreview } from './types'
@@ -64,6 +65,7 @@ export function ScreenControlModal({
   const [myUserId, setMyUserId] = useState('')
   const [isAdmin, setIsAdmin] = useState(false)
   const [allowPolicy, setAllowPolicy] = useState(Boolean(device.policy?.allow_remote_input))
+  const [requiresLocal, setRequiresLocal] = useState(Boolean(device.policy?.require_local_high_risk))
   const [mouseEnabled, setMouseEnabled] = useState(false)
   const [captureKeys, setCaptureKeys] = useState(false)
   const [grantBusy, setGrantBusy] = useState(false)
@@ -72,6 +74,7 @@ export function ScreenControlModal({
   const [typeText, setTypeText] = useState('')
   const [nowTs, setNowTs] = useState(() => Date.now())
   const [autoRevokeOnClose, setAutoRevokeOnClose] = useState(true)
+  const [assistant, setAssistant] = useState(false)
 
   const stageFocusRef = useRef<HTMLDivElement | null>(null)
   const imgWrapRef = useRef<HTMLDivElement | null>(null)
@@ -99,11 +102,12 @@ export function ScreenControlModal({
       setMyUserId(st.my_user_id)
       setIsAdmin(st.is_admin)
       setAllowPolicy(st.allow_remote_input)
+      setRequiresLocal(st.requires_local ?? Boolean(device.policy?.require_local_high_risk))
       return st.grant
     } catch {
       return null
     }
-  }, [device.id])
+  }, [device.id, device.policy?.require_local_high_risk])
 
   useEffect(() => {
     void refreshGrant()
@@ -131,6 +135,7 @@ export function ScreenControlModal({
   // If grant disappears/expired or paused, stop mouse/key modes.
   useEffect(() => {
     if (!isHolder || !grant?.active) {
+      setAssistant(false)
       setTypeText('')
       setPad(false)
       upload.current?.abort()
@@ -235,14 +240,8 @@ export function ScreenControlModal({
     return () => window.clearInterval(t)
   }, [auto, capture])
 
-  const handleClose = useCallback(() => {
-    const g = grantRef.current
-    const uid = myUserIdRef.current
-    if (autoRevokeRef.current && g && uid && g.user_id === uid && g.expires_at > Date.now()) {
-      void api.revokeInputControl(device.id, 'operator closed preview').catch(() => {})
-    }
-    onClose()
-  }, [device.id, onClose])
+  // The unmount cleanup above handles revocation for every close path.
+  const handleClose = onClose
 
   // Global Esc handling only closes modal when keyboard capture is OFF.
   useEffect(() => {
@@ -263,7 +262,7 @@ export function ScreenControlModal({
       const res = await api.grantInputControl(device.id, { ttl_sec: 300, force })
       setGrant(res.grant)
       setMouseEnabled(true)
-      setInputMsg({ text: force ? '已强制接管远程控制授权，正在下发到执行端…' : '授权已下发，开启鼠标控制（若策略要求本机确认，请留意被控电脑弹窗）', ok: true })
+      setInputMsg({ text: `${force ? '已发起接管' : '授权已下发'}，${requiresLocal ? '请在被控电脑确认' : '无需客户端弹窗确认'}。`, ok: true })
       void refreshGrant()
     } catch (err) {
       const e = err as ApiError
@@ -280,6 +279,7 @@ export function ScreenControlModal({
   }
 
   const stopControl = useCallback(async () => {
+    setAssistant(false)
     setMouseEnabled(false)
     setCaptureKeys(false)
     try {
@@ -497,7 +497,7 @@ export function ScreenControlModal({
               items={[{value:'auto',label:'自适应'},{value:'hd',label:'高清 4K'},
                 ...['1280','1600','1920','2560'].map(value => ({value,label:value+'px'}))]} />
             <label className="toggle-inline" title="每 1.5 秒自动截屏；画面未变化时客户端直接复用缓存、不重复传输也不产生审计记录">
-              <input type="checkbox" checked={auto} onChange={(e) => {
+              <input type="checkbox" checked={auto} disabled={assistant} onChange={(e) => {
                 if (e.target.checked) resumeFrame.allow()
                 setAuto(e.target.checked)
               }} /> 自动刷新
@@ -521,6 +521,7 @@ export function ScreenControlModal({
           <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             <IconMouse size={15} />
             <strong style={{ fontSize: 12.5 }}>远程键鼠</strong>
+            {allowPolicy && myUserId && !requiresLocal && !heldByOther && <span className="pill pill-low">免本机确认</span>}
             {!allowPolicy && (
               <span className="pill pill-high" title="需由设备所有者在「策略与共享」中开启「允许远程键鼠控制」">策略未允许</span>
             )}
@@ -547,15 +548,16 @@ export function ScreenControlModal({
             {isHolder && grant && (
               <>
                 <span className={`pill ${grant.active ? 'pill-ok' : 'pill-medium'}`}>
-                  {grant.active ? `控制已激活 · 剩余 ${Math.floor(remainingSec / 60)}:${String(remainingSec % 60).padStart(2, '0')}` : `等待本机确认 / 下发中 · ${remainingSec}s`}
+                  {grant.active ? `控制已激活 · 剩余 ${Math.floor(remainingSec / 60)}:${String(remainingSec % 60).padStart(2, '0')}` : `${requiresLocal ? '等待本机确认' : '授权下发中'} · ${remainingSec}s`}
                 </span>
                 <label className="toggle-inline">
-                  <input type="checkbox" checked={mouseEnabled} onChange={(e) => setMouseEnabled(e.target.checked)} />
+                  <input type="checkbox" checked={mouseEnabled} disabled={assistant} onChange={(e) => setMouseEnabled(e.target.checked)} />
                   鼠标控制
                 </label>
                 <button
                   type="button"
                   className={`btn btn-sm ${captureKeys ? 'btn-primary' : ''}`}
+                  disabled={assistant}
                   onClick={() => {
                     const next = !captureKeys
                     setCaptureKeys(next)
@@ -564,6 +566,21 @@ export function ScreenControlModal({
                   title="开启后键盘按键会发送到远端电脑（Esc 退出捕获）"
                 >
                   <IconTerminal size={12} /> {captureKeys ? '键盘捕获中（Esc 退出）' : '开启键盘捕获'}
+                </button>
+                <button className={`btn btn-sm ${assistant ? 'btn-primary' : ''}`} aria-pressed={assistant}
+                  disabled={!grant.active || sending || actionBusy || (!assistant && loading)}
+                  onClick={() => {
+                    if (!assistant) {
+                      setMouseEnabled(false)
+                      setCaptureKeys(false)
+                      setPad(false)
+                      setAuto(false)
+                      setInputMsg(null)
+                      void capture()
+                    }
+                    setAssistant(!assistant)
+                  }}>
+                  {assistant ? '退出桌面助手' : '桌面助手 · Computer Use'}
                 </button>
                 <button className="btn btn-sm btn-danger" onClick={() => void stopControl()} title="立即停止并撤销远程控制授权">
                   <IconStop size={12} /> 停止控制（急停）
@@ -584,7 +601,12 @@ export function ScreenControlModal({
           </div>
         )}
 
-        {isHolder && (
+        {assistant && grant?.active && isHolder && (
+          <DesktopAssistant key={grant.granted_at} deviceId={device.id} grantedAt={grant.granted_at} now={nowTs}
+            preview={preview} stage={imgWrapRef.current} loading={loading} refresh={capture} />
+        )}
+
+        {isHolder && !assistant && (
           <div className="ic-tools-row">
             <div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>
               {quickHotkeys.map((h) => (
@@ -623,7 +645,7 @@ export function ScreenControlModal({
 
         <div
           ref={stageFocusRef}
-          onDragOver={e=>e.preventDefault()} onDrop={drop}
+          onDragOver={e=>e.preventDefault()} onDrop={assistant ? e => e.preventDefault() : drop}
           style={{overflow:'auto',display:'block',maxHeight:'65dvh'}}
           tabIndex={0}
           className={`preview-stage preview-stage-v14 ${captureKeys ? 'capturing-keys' : ''} ${mouseEnabled && isHolder ? 'mouse-active' : ''}`}
@@ -720,7 +742,7 @@ export function ScreenControlModal({
           </span>
           <span className="muted" style={{ fontSize: 11 }}>
             {mouseEnabled && isHolder
-              ? '鼠标控制已开启：左键点击画面点击远端，右键点击远端右键，滚轮滚动远端页面。远程键鼠不开放给 AI 模型。'
+              ? '鼠标控制已开启，支持左键、右键与滚轮。普通对话无法调用远程键鼠。'
               : '截屏遵循审批与目录策略并记入审计；画面无变化时自动去重不写审计。'}
           </span>
         </div>

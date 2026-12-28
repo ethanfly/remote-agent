@@ -1,4 +1,5 @@
 import { chooseRestoredId, chooseRestoredModel, readUiPrefs, writeUiPrefs } from './uiState'
+import { applySessionRunning, mergeSessionList, readSessionRunning, recordSessionRunning, type SessionRunningOverride } from './sessionStatus'
 import { analysisDraft } from './terminalSelection'
 import { AgentCenter } from './AgentCenter'
 import { Projects } from './Projects'
@@ -68,6 +69,8 @@ import { ScreenControlModal } from './ScreenControlModal'
 import { WeixinSettings } from './WeixinSettings'
 import { AlertsSettings } from './AlertsSettings'
 import { saveBlobDownload } from './toolRunner'
+import { describeToolCall, extractToolDiff, formatToolDuration } from './toolDisplay'
+import { ToolIcon } from './ToolIcon'
 import { nextClientVersion } from './releaseVersion'
 import type {
   AgentRelease,
@@ -97,6 +100,12 @@ type Theme = 'dark' | 'light'
 const formatTime = (ms: number) => (ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '—')
 const formatClock = (ms: number) =>
   ms ? new Date(ms).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' }) : ''
+
+function SessionStatusIcon({ running }: { running?: boolean }) {
+  return running
+    ? <span className="session-spinner" role="status" aria-label="进行中" title="进行中" />
+    : <IconChat size={14} />
+}
 
 const riskLabel: Record<string, string> = {
   low: '低风险',
@@ -177,41 +186,28 @@ function formatToolArgsDetail(tool: string, args: Record<string, unknown> | unde
 
 function renderOutputPretty(tool: string, text: string) {
   if (!text) return null
-  if (tool === 'fs.write' || tool === 'fs.edit' || tool === 'fs.write_base64') {
-    try {
-      const obj = JSON.parse(text) as { diff?: string }
-      if (obj.diff) {
-        return (
-          <pre className="code-block">
-            {obj.diff.split('\n').map((line, i) => {
-              const cls = line.startsWith('+')
-                ? 'diff-add'
-                : line.startsWith('-')
-                  ? 'diff-del'
-                  : line.startsWith('@@')
-                    ? 'diff-hunk'
-                    : ''
-              return (
-                <span key={i} className={cls}>
-                  {line}
-                </span>
-              )
-            })}
-          </pre>
-        )
-      }
-    } catch {
-      // fallback
-    }
+  const diff = extractToolDiff(tool, text)
+  if (diff) {
+    return (
+      <pre className="code-block tool-diff-pre">
+        {diff.lines.map((line, i) => (
+          <span key={i} className={`diff-line diff-${line.kind}`}>
+            {line.text || ' '}
+          </span>
+        ))}
+      </pre>
+    )
   }
   if (tool === 'shell.exec') {
     try {
-      const obj = JSON.parse(text) as { stdout?: string; stderr?: string }
-      if (obj.stdout !== undefined || obj.stderr !== undefined) {
+      const obj = JSON.parse(text) as { stdout?: unknown; stderr?: unknown }
+      const stdout = typeof obj?.stdout === 'string' ? obj.stdout : ''
+      const stderr = typeof obj?.stderr === 'string' ? obj.stderr : ''
+      if (typeof obj?.stdout === 'string' || typeof obj?.stderr === 'string') {
         return (
           <pre className="code-block">
-            {obj.stdout}
-            {obj.stderr ? `\n[stderr]\n${obj.stderr}` : ''}
+            {stdout}
+            {stderr ? `${stdout ? '\n' : ''}[stderr]\n${stderr}` : ''}
           </pre>
         )
       }
@@ -239,15 +235,6 @@ function renderOutputPretty(tool: string, text: string) {
     }
   }
   return <pre className="code-block">{redactLongBase64(text)}</pre>
-}
-
-function toolIconFor(name: string) {
-  if (name.startsWith('shell')) return <IconTerminal size={15} />
-  if (name.startsWith('search')) return <IconSearch size={15} />
-  if (name.startsWith('mcp')) return <IconPlug size={15} />
-  if (name.startsWith('screen')) return <IconCamera size={15} />
-  if (name.startsWith('fs.')) return <IconFile size={15} />
-  return <IconGrid size={15} />
 }
 
 function BrandMark({ size }: { size?: number }) {
@@ -278,7 +265,12 @@ export default function App() {
   const [models, setModels] = useState<ModelProfile[]>([])
   const [selectedModelId, setSelectedModelId] = useState('')
   const [sessions, setSessions] = useState<ChatSession[]>([])
+  const runningSeqRef = useRef(0)
+  const runningOverridesRef = useRef(new Map<string, SessionRunningOverride>())
+  const refreshSeqRef = useRef(0)
   const [activeDeviceId, setActiveDeviceId] = useState('')
+  const activeDeviceIdRef = useRef(activeDeviceId)
+  activeDeviceIdRef.current = activeDeviceId
   const [activeSessionId, setActiveSessionId] = useState('')
   const [messages, setMessages] = useState<Message[]>([])
   const [calls, setCalls] = useState<ToolCallRecord[]>([])
@@ -334,13 +326,20 @@ export default function App() {
   }, [approvalTarget])
 
   const refreshSessions = useCallback(async (devId?: string) => {
+    const seq = runningSeqRef.current
+    const requestId = ++refreshSeqRef.current
     const list = await api.listSessions(devId)
-    setSessions(list)
+    if (requestId !== refreshSeqRef.current) return
+    const merged = mergeSessionList(list, runningOverridesRef.current, seq)
+    setSessions(merged)
     const saved = user ? readUiPrefs(user.id) : {}
-    setActiveSessionId((cur) => chooseRestoredId(cur, saved.sessionId, list.map((s) => s.id)))
+    setActiveSessionId((cur) => chooseRestoredId(cur, saved.sessionId, merged.map((s) => s.id)))
   }, [user?.id])
 
   const handleSwitchDevice = useCallback((id: string) => {
+    refreshSeqRef.current += 1
+    setAgentBusy({ active: false, label: '' })
+    setMemoryHint('')
     setActiveDeviceId(id)
     setActiveSessionId('')
     setMessages([])
@@ -397,9 +396,27 @@ export default function App() {
     refreshDevices().catch(() => {})
     refreshModels().catch(() => {})
     refreshApprovals().catch(() => {})
+    refreshSeqRef.current += 1
+    runningSeqRef.current = 0
+    runningOverridesRef.current.clear()
     const es = connectEvents('/api/v1/events')
     es.addEventListener('snapshot', () => {
       void Promise.allSettled([refreshDevices(), refreshApprovals(), refreshModels()])
+      const devId = activeDeviceIdRef.current
+      if (devId) void refreshSessions(devId).catch(() => {})
+    })
+    es.addEventListener('session_running', (e) => {
+      let payload: unknown
+      try {
+        payload = JSON.parse((e as MessageEvent).data)
+      } catch {
+        return
+      }
+      const update = readSessionRunning(payload)
+      if (!update) return
+      runningSeqRef.current += 1
+      recordSessionRunning(runningOverridesRef.current, update.session_id, update.running, runningSeqRef.current)
+      setSessions((prev) => applySessionRunning(prev, update.session_id, update.running))
     })
     es.addEventListener('device_status', (e) => {
       const payload = JSON.parse((e as MessageEvent).data) as {
@@ -479,7 +496,7 @@ export default function App() {
       window.clearTimeout(refreshTimer)
       es.close()
     }
-  }, [user, refreshDevices, refreshModels, refreshApprovals, flash])
+  }, [user, refreshDevices, refreshModels, refreshApprovals, refreshSessions, flash])
 
   useEffect(() => {
     if (!user || !activeDeviceId) return
@@ -498,6 +515,7 @@ export default function App() {
 
   useEffect(() => {
     if (!user || !activeDeviceId) {
+      refreshSeqRef.current += 1
       setSessions([])
       setActiveSessionId('')
       return
@@ -728,7 +746,7 @@ export default function App() {
             memoryHint={memoryHint}
             refreshSessions={() => refreshSessions(activeDeviceId)}
             onAutoCreatedSession={(id) => { autoCreatedSessionRef.current = id }}
-            onSessionUpdated={(updated) => setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))}
+            onSessionUpdated={(updated) => setSessions((prev) => prev.map((s) => (s.id === updated.id ? { ...updated, running: s.running } : s)))}
             onDeleteSession={handleDeleteSession}
             onJumpDevices={() => navigate('devices')}
             onJumpModels={() => navigate('models')}
@@ -1629,14 +1647,20 @@ function ConsoleView({
             </div>
           )}
           {sessions.map((s) => (
-            <div key={s.id} className={`session-item ${activeSessionId === s.id ? 'active' : ''}`}>
+            <div
+              key={s.id}
+              className={`session-item ${activeSessionId === s.id ? 'active' : ''}`}
+              data-session-id={s.id}
+              data-running={s.running ? 'true' : 'false'}
+            >
               <button
                 type="button"
                 className="session-item-btn"
                 onClick={() => setActiveSessionId(s.id)}
                 title={s.title}
+                aria-busy={s.running || undefined}
               >
-                <IconChat size={14} />
+                <SessionStatusIcon running={s.running} />
                 <span className="session-item-title">{s.title}</span>
               </button>
               <button
@@ -1668,7 +1692,7 @@ function ConsoleView({
               <IconChat size={14} /> 会话
             </button>
             <Choice label="当前会话" className="session-choice" icon={<IconChat size={14} />} value={activeSessionId}
-              placeholder="新对话" onChange={setActiveSessionId} items={sessions.map(s => ({value:s.id, label:s.title}))} />
+              placeholder="新对话" onChange={setActiveSessionId} items={sessions.map(s => ({ value: s.id, label: s.title, running: !!s.running, icon: <SessionStatusIcon running={s.running} /> }))} />
             <button type="button" className="btn btn-ghost btn-sm" onClick={createNewSession} title="新建对话">
               <IconPlus size={14} /> <span className="hide-mobile">新对话</span>
             </button>
@@ -1859,9 +1883,11 @@ function ConsoleView({
               const c = item.data
               const isRunning = c.status === 'running' || c.status === 'pending_approval' || c.status === 'queued'
               const expanded = openCalls[c.id] ?? isRunning
-              const dur = c.finished_at && c.started_at ? `${((c.finished_at - c.started_at) / 1000).toFixed(2)}s` : ''
-              const summary = formatToolSummary(c.tool, c.args)
+              const dur = formatToolDuration(c.started_at, c.finished_at)
+              const desc = describeToolCall(c.tool, c.args)
               const argsDetail = formatToolArgsDetail(c.tool, c.args)
+              const diff = c.output_text ? extractToolDiff(c.tool, c.output_text) : null
+              const toggle = () => setOpenCalls((prev) => ({ ...prev, [c.id]: !expanded }))
               const statusPillCls =
                 c.status === 'succeeded'
                   ? 'pill-ok'
@@ -1869,73 +1895,76 @@ function ConsoleView({
                     ? 'pill-critical'
                     : c.status === 'pending_approval'
                       ? 'pill-medium'
-                      : 'pill-low'
+                      : c.status === 'running'
+                        ? 'pill-accent'
+                        : 'pill-low'
               return (
-                <div key={c.id} className={`tool-card st-${c.status}`}>
-                  <div
-                    className="row-between"
-                    style={{ cursor: 'pointer', flexWrap: 'nowrap' }}
-                    onClick={() => setOpenCalls((prev) => ({ ...prev, [c.id]: !expanded }))}
-                  >
-                    <div className="row" style={{ flexWrap: 'nowrap', minWidth: 0, flex: 1, overflow: 'hidden' }}>
-                      <span className="tool-status-dot" />
-                      <span className="tool-icon-box">{toolIconFor(c.tool)}</span>
-                      <span className="tool-name" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {c.tool}
+                <div key={c.id} className={`tool-card st-${c.status}`} data-kind={desc.kind}>
+                  <div className="tool-card-head">
+                    <button type="button" className="tool-card-toggle" aria-expanded={expanded} onClick={toggle}>
+                      <span className="tool-card-lead">
+                        <span className="tool-status-dot" aria-hidden="true" />
+                        <span className="tool-icon-box" aria-hidden="true"><ToolIcon name={desc.icon} size={14} /></span>
+                        <span className="tool-name">{desc.action}</span>
+                        {desc.target && <span className="tool-target" title={desc.target}>{desc.target}</span>}
+                        {desc.meta && <span className="tool-meta" title={desc.meta}>{desc.meta}</span>}
                       </span>
-                      {c.tool.startsWith('mcp.') && <span className="pill pill-low hide-mobile">MCP</span>}
-                      {c.risk_level !== 'low' && (
-                        <span className={`pill pill-${c.risk_level} hide-mobile`}>{riskLabel[c.risk_level] || c.risk_level}</span>
-                      )}
-                      <span className={`pill ${statusPillCls}`}>
-                        {isRunning && c.status !== 'pending_approval' && <IconRefresh size={10} className="spin" />}
-                        {statusLabel[c.status] || c.status}
+                      <span className="tool-card-chips">
+                        {c.risk_level !== 'low' && (
+                          <span className={`pill pill-${c.risk_level} tool-risk`}>{riskLabel[c.risk_level] || c.risk_level}</span>
+                        )}
+                        {diff && (diff.added > 0 || diff.removed > 0) && (
+                          <span className="tool-diffstat" title={`真实差异：新增 ${diff.added} 行，删除 ${diff.removed} 行`}>
+                            <span className="plus">+{diff.added}</span>
+                            <span className="minus">-{diff.removed}</span>
+                          </span>
+                        )}
+                        {c.exit_code !== undefined && c.exit_code !== null && c.exit_code !== 0 && (
+                          <span className="tool-exit" title={`退出码 ${c.exit_code}`}>exit {c.exit_code}</span>
+                        )}
+                        {dur && <span className="tool-duration" title="耗时">{dur}</span>}
+                        <span className={`pill tool-status ${statusPillCls}`}>
+                          {isRunning && c.status !== 'pending_approval' && <IconRefresh size={10} className="spin" />}
+                          {statusLabel[c.status] || c.status}
+                        </span>
                       </span>
-                      {c.exit_code !== undefined && c.exit_code !== null && c.exit_code !== 0 && (
-                        <span className="muted mono hide-mobile" style={{ color: 'var(--danger-text)' }}>exit {c.exit_code}</span>
-                      )}
-                      {dur && <span className="muted mono hide-mobile" style={{ fontSize: 11 }}>{dur}</span>}
-                    </div>
-
-                    <div className="row" style={{ flexWrap: 'nowrap', gap: 3, marginLeft: 8 }} onClick={(e) => e.stopPropagation()}>
-                      {isRunning && (
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          title="终止执行"
-                          onClick={() => {
-                            api.cancelCall(activeSessionId, c.id).then(() => flash('已发送终止信号')).catch(() => {})
-                          }}
-                        >
-                          <IconStop size={11} /> <span className="hide-mobile">终止</span>
-                        </button>
-                      )}
-                      {!expanded && c.output_text && (
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          style={{ width: 28, height: 28 }}
-                          title="复制输出"
-                          onClick={() => void copyOutput(c.output_text)}
-                        >
-                          <IconCopy size={12} />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        style={{ width: 26, height: 26 }}
-                        onClick={() => setOpenCalls((prev) => ({ ...prev, [c.id]: !expanded }))}
-                      >
-                        <IconChevron size={14} open={expanded} />
-                      </button>
-                    </div>
+                      <span className="tool-card-chevron" aria-hidden="true"><IconChevron size={14} open={expanded} /></span>
+                    </button>
+                    {(isRunning || (!expanded && !!c.output_text)) && (
+                      <div className="tool-card-actions">
+                        {isRunning && (
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm tool-stop"
+                            title="终止执行"
+                            aria-label="终止执行"
+                            onClick={() => {
+                              api.cancelCall(activeSessionId, c.id).then(() => flash('已发送终止信号')).catch(() => {})
+                            }}
+                          >
+                            <IconStop size={11} /> <span>终止</span>
+                          </button>
+                        )}
+                        {!expanded && c.output_text && (
+                          <button
+                            type="button"
+                            className="icon-btn tool-copy"
+                            title="复制输出"
+                            aria-label="复制输出"
+                            onClick={() => void copyOutput(c.output_text)}
+                          >
+                            <IconCopy size={12} />
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  {!expanded && summary && (
-                    <div className="tool-summary" title={summary}>{summary}</div>
-                  )}
                   {expanded && (
-                    <>
+                    <div className="tool-detail">
+                      <div className="tool-detail-head">
+                        <span className="tool-detail-kicker">工具</span>
+                        <code className="tool-realname">{c.tool}</code>
+                      </div>
                       {argsDetail && (
                         <>
                           <div className="tool-label-sm">
@@ -1955,11 +1984,11 @@ function ConsoleView({
                         </>
                       )}
                       {c.error_text && (
-                        <div className="alert alert-err" style={{ marginTop: 8, marginBottom: 0 }}>{c.error_text}</div>
+                        <div className="alert alert-err tool-error" role="alert">{c.error_text}</div>
                       )}
                       {c.output_pending ? <ToolOutput call={c} render={renderAnalyzableOutput} />
                         : c.output_text && renderAnalyzableOutput(c.tool, c.output_text)}
-                    </>
+                    </div>
                   )}
                 </div>
               )
@@ -2179,14 +2208,20 @@ function ConsoleView({
               </button>
               <div className="session-list">
                 {sessions.map((s) => (
-                  <div key={s.id} className={`session-item ${activeSessionId === s.id ? 'active' : ''}`}>
+                  <div
+                    key={s.id}
+                    className={`session-item ${activeSessionId === s.id ? 'active' : ''}`}
+                    data-session-id={s.id}
+                    data-running={s.running ? 'true' : 'false'}
+                  >
                     <button
                       type="button"
                       className="session-item-btn"
                       onClick={() => { setActiveSessionId(s.id); setShowMobileSessions(false) }}
                       style={{ padding: '10px 8px' }}
+                      aria-busy={s.running || undefined}
                     >
-                      <IconChat size={14} />
+                      <SessionStatusIcon running={s.running} />
                       <span className="session-item-title">{s.title}</span>
                     </button>
                     <button
@@ -3520,10 +3555,22 @@ function DeviceSettingsModal({
           <label className="toggle">
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}><IconMouse size={14} /> 允许远程键鼠控制（allow_remote_input）</div>
-              <div className="muted" style={{ fontSize: 11.5 }}>开启后，操作者可在屏幕预览中申请 5 分钟限时键鼠控制；需要单独授权且绝不开放给 AI 模型</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>操作者可在屏幕预览中申请 5 分钟键鼠控制。桌面助手需手动发送画面并逐步确认，普通对话无法调用键鼠。</div>
             </div>
-            <input type="checkbox" checked={Boolean(policy.allow_remote_input)} onChange={(e) => setPolicy({ ...policy, allow_remote_input: e.target.checked })} />
+            <input type="checkbox" checked={Boolean(policy.allow_remote_input)} onChange={(e) => setPolicy({ ...policy, allow_remote_input: e.target.checked, unattended_input_owner: e.target.checked ? policy.unattended_input_owner : '' })} />
           </label>
+          {isOwner && policy.allow_remote_input && <label className="toggle">
+            <div>无人值守 · 本人免客户端确认
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                {policy.require_local_high_risk
+                  ? '仅免除设备所有者申请键鼠控制时的本机弹窗。其他高危操作与交互终端仍按原策略确认。'
+                  : '当前策略已免本机弹窗。勾选后，即使开启高危操作本机确认，本人仍可远程申请键鼠控制。'}
+                {policy.require_local_high_risk && device.status === 'online' && !device.capabilities?.includes('input.unattended') && ' 当前客户端需更新才能使用此例外。'}
+              </div>
+            </div>
+            <input type="checkbox" checked={policy.unattended_input_owner === device.owner_id}
+              onChange={e => setPolicy({ ...policy, unattended_input_owner: e.target.checked ? device.owner_id : '' })} />
+          </label>}
         </div>
 
         <div style={{ marginTop: 16 }}>

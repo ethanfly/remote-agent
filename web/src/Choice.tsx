@@ -8,6 +8,7 @@ export type ChoiceItem = {
   hint?: string
   badge?: string
   icon?: ReactNode
+  running?: boolean
   disabled?: boolean
 }
 
@@ -143,6 +144,7 @@ export function Choice({ label, value, items, onChange, disabled, placeholder, t
   return <>
     <button type="button" ref={anchor} role="combobox" aria-label={label} aria-expanded={open}
       aria-controls={open ? id : undefined} aria-activedescendant={open ? `${id}-${current}` : undefined}
+      aria-busy={selected?.running || undefined} data-running={selected?.running ? 'true' : undefined}
       className={`choice ${className}`} disabled={locked} title={title || `${label} · ${text}`}
       onClick={() => open ? close() : show()} onKeyDown={onKeyDown}>
       {(selected?.icon || icon) && <span className="choice-symbol">{selected?.icon || icon}</span>}
@@ -155,6 +157,7 @@ export function Choice({ label, value, items, onChange, disabled, placeholder, t
         <div role="listbox" id={id} aria-label={label}>
           {items.map((item, i) => <div key={item.value} id={`${id}-${i}`} role="option"
             aria-selected={item.value === value} aria-disabled={!!item.disabled}
+            aria-busy={item.running || undefined} data-value={item.value} data-running={item.running ? 'true' : undefined}
             className={`choice-option${i === current ? ' focused' : ''}`} onClick={() => choose(item)}>
             {(item.icon || icon) && <span className="choice-symbol">{item.icon || icon}</span>}
             <div className="choice-copy"><div>{item.label}{item.badge && <small>{item.badge}</small>}</div>

@@ -46,6 +46,9 @@ func ModelHTTPClient(timeout time.Duration) *http.Client {
 	return client
 }
 
+// BeginTurn acquires the per-session operation lock without marking it as a
+// running turn. Configuration updates and deletion use this lock only, so they
+// never appear in session lists as running.
 func (c *Coordinator) BeginTurn(id string) (context.Context, func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -53,28 +56,66 @@ func (c *Coordinator) BeginTurn(id string) (context.Context, func()) {
 		return nil, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	c.turns[id] = cancel
+	t := &sessionTurn{cancel: cancel}
+	c.turns[id] = t
 	return ctx, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if c.turns[id] != t {
+			cancel()
+			return
+		}
 		delete(c.turns, id)
+		if t.running {
+			c.publishRunning(t.owner, id, false)
+		}
 		cancel()
 	}
 }
+
+// StartRun marks an acquired lock as a real running turn owned by the session
+// owner. State changes are published while holding the coordinator lock so a
+// finish from the previous turn can never arrive after the next start.
+func (c *Coordinator) StartRun(id, owner string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.turns[id]
+	if t == nil || t.running {
+		return false
+	}
+	t.running = true
+	t.owner = owner
+	c.publishRunning(owner, id, true)
+	return true
+}
+
+func (c *Coordinator) publishRunning(owner, id string, running bool) {
+	if c.broker == nil || owner == "" {
+		return
+	}
+	c.broker.PublishUser(owner, "session_running", map[string]any{
+		"session_id": id,
+		"running":    running,
+	})
+}
+
 func (c *Coordinator) StopTurn(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	cancel := c.turns[id]
-	if cancel == nil {
+	t := c.turns[id]
+	if t == nil || !t.running {
 		return false
 	}
-	cancel()
+	t.cancel()
 	return true
 }
+
+// TurnActive reports whether a real turn (not a config or delete lock) is running.
 func (c *Coordinator) TurnActive(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.turns[id] != nil
+	t := c.turns[id]
+	return t != nil && t.running
 }
 
 var (

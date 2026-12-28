@@ -500,27 +500,17 @@ func (h *Hub) handleAgentInputControl(dev *store.Device, p proto.InputControlPay
 	h.mu.Lock()
 	switch p.State {
 	case proto.InputControlActive:
-		g, ok := h.inputGrants[dev.ID]
-		if !ok {
-			// Daemon still holds a grant (e.g. server restarted): adopt it so the
-			// UI reflects reality and the operator can still revoke/use it.
-			exp := p.ExpiresAt
-			if exp <= time.Now().UnixMilli() {
-				exp = time.Now().Add(5 * time.Minute).UnixMilli()
-			}
-			g = &InputGrant{
-				DeviceID: dev.ID, UserID: p.UserID, By: p.By,
-				GrantedAt: time.Now().UnixMilli(), ExpiresAt: exp, Active: true,
-			}
-			h.inputGrants[dev.ID] = g
-		} else {
-			g.Active = true
-			if p.ExpiresAt > 0 {
-				g.ExpiresAt = p.ExpiresAt
-			}
-			if p.By != "" {
-				g.By = p.By
-			}
+		g := h.inputGrants[dev.ID]
+		// A delayed acknowledgement must never recreate a revoked grant.
+		// After a server restart the operator needs to request a fresh window.
+		if g == nil || g.ExpiresAt <= time.Now().UnixMilli() || p.UserID == "" || g.UserID != p.UserID ||
+			(p.ExpiresAt != 0 && g.ExpiresAt != p.ExpiresAt) {
+			h.mu.Unlock()
+			return
+		}
+		g.Active = true
+		if p.By != "" {
+			g.By = p.By
 		}
 		cp := *g
 		h.mu.Unlock()
@@ -607,14 +597,16 @@ func (h *Hub) GrantInputControl(ctx context.Context, device *store.Device, userI
 		State:     proto.InputControlGranted,
 		By:        by,
 		UserID:    userID,
-		ExpiresAt: g.ExpiresAt,
+		ExpiresAt: cp.ExpiresAt,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if err := h.writeFrame(ctx, ac, f); err != nil {
 		h.mu.Lock()
-		delete(h.inputGrants, device.ID)
+		if h.inputGrants[device.ID] == g {
+			delete(h.inputGrants, device.ID)
+		}
 		h.mu.Unlock()
 		return nil, fmt.Errorf("%w: %v", ErrDeviceOffline, err)
 	}

@@ -175,6 +175,10 @@ func TestHubInputGrantLifecycleOverWS(t *testing.T) {
 	if h.HasValidInputGrant(dev.ID, "userA") || !h.HasValidInputGrant(dev.ID, "userB") {
 		t.Fatal("force takeover did not transfer grant to userB")
 	}
+	h.handleAgentInputControl(dev, proto.InputControlPayload{State: proto.InputControlActive, UserID: "userA", ExpiresAt: g.ExpiresAt})
+	if h.GetInputGrant(dev.ID).Active {
+		t.Fatal("previous operator's confirmation activated the new grant")
+	}
 
 	// Agent frame active updates grant.Active.
 	af, _ := proto.NewFrame(proto.FrameInputControl, "", "", 0, proto.InputControlPayload{State: proto.InputControlActive, UserID: "userB"})
@@ -188,8 +192,10 @@ func TestHubInputGrantLifecycleOverWS(t *testing.T) {
 	}
 
 	// Revoke clears grant and notifies listeners.
+	active := h.GetInputGrant(dev.ID)
 	before := changes.Load()
 	h.RevokeInputControl(ctx, dev.ID, "Bob", "user clicked stop")
+	h.handleAgentInputControl(dev, proto.InputControlPayload{State: proto.InputControlActive, UserID: "userB", ExpiresAt: active.ExpiresAt})
 	time.Sleep(50 * time.Millisecond)
 	if h.GetInputGrant(dev.ID) != nil || h.HasValidInputGrant(dev.ID, "userB") {
 		t.Fatal("grant should be nil after revoke")

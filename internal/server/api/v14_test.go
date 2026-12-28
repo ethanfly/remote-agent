@@ -488,17 +488,46 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 		t.Fatalf("grant must fail 409 when allow_remote_input=false, got %d", cd)
 	}
 	pol.AllowRemoteInput = true
+	// This daemon has no ConfirmLocal hook. Enable owner-only unattended
+	// control without relaxing local confirmation for other high-risk tools.
+	pol.RequireLocalHighRisk = true
+	pol.UnattendedInputOwner = "another-user"
+	code, _ = doJSON(t, hc, "PATCH", ts.URL+"/api/v1/devices/"+paired.DeviceID, aliceAuth.Token, map[string]any{"policy": pol})
+	if code != http.StatusForbidden {
+		t.Fatalf("unattended control may only target the device owner, got %d", code)
+	}
+	pol.UnattendedInputOwner = aliceAuth.User.ID
 	code, _ = doJSON(t, hc, "PATCH", ts.URL+"/api/v1/devices/"+paired.DeviceID, aliceAuth.Token, map[string]any{"policy": pol})
 	if code != http.StatusOK {
 		t.Fatalf("enable allow_remote_input failed: %d", code)
+	}
+	for token, wantLocal := range map[string]bool{aliceAuth.Token: false, bobAuth.Token: true} {
+		cd, data = doJSON(t, hc, "GET", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/input-control", token, nil)
+		var status struct {
+			Local *bool `json:"requires_local"`
+		}
+		if cd != http.StatusOK || json.Unmarshal(data, &status) != nil || status.Local == nil || *status.Local != wantLocal {
+			t.Fatalf("expected requires_local=%v, got %d %s", wantLocal, cd, data)
+		}
 	}
 	cd, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/input-control/grant", aliceAuth.Token, map[string]any{"ttl_sec": 60})
 	if cd != http.StatusOK {
 		t.Fatalf("grant after enabling allow_remote_input failed: %d %s", cd, data)
 	}
-	// After grant, input.control/run for a bogus action passes grant gate and returns 409 from executor invalid_args (proving grant check passed!).
+	// The grant request returns before the daemon acknowledges local activation.
+	activationDeadline := time.Now().Add(3 * time.Second)
+	for {
+		if grant := h.GetInputGrant(paired.DeviceID); grant != nil && grant.Active && grant.UserID == aliceAuth.User.ID {
+			break
+		}
+		if time.Now().After(activationDeadline) {
+			t.Fatal("client did not activate remote input")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// After activation the bogus action reaches the executor's validation.
 	cd, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/input-control/run", aliceAuth.Token, map[string]any{"action": "not_a_real_action"})
-	if cd != http.StatusConflict || strings.Contains(string(data), "no active remote input control grant") {
+	if cd != http.StatusConflict || !strings.Contains(string(data), "unsupported input action") {
 		t.Fatalf("expected invalid_args denial from daemon (grant passed), got %d %s", cd, data)
 	}
 	cd, _ = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/input-control/revoke", aliceAuth.Token, map[string]any{})
@@ -510,6 +539,20 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 	cd, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/input-control/run", aliceAuth.Token, map[string]any{"action": "not_a_real_action"})
 	if cd != http.StatusConflict || !strings.Contains(string(data), "grant") {
 		t.Fatalf("expected no-grant denial after revoke, got %d %s", cd, data)
+	}
+	if !strings.Contains(string(data), `"duration_ms":0`) {
+		t.Fatalf("denied action should have zero execution time: %s", data)
+	}
+
+	pol.AllowRemoteInput = false
+	code, data = doJSON(t, hc, "PATCH", ts.URL+"/api/v1/devices/"+paired.DeviceID, aliceAuth.Token, map[string]any{"policy": pol})
+	var disabled store.Device
+	if code != http.StatusOK || json.Unmarshal(data, &disabled) != nil || disabled.Policy.UnattendedInputOwner != "" || !disabled.Policy.RequireLocalHighRisk {
+		t.Fatalf("disabling input must clear only its unattended exception: %d %s", code, data)
+	}
+	logs, err := st.ListAuditLogs(ctx, &aliceAuth.User, store.AuditFilter{Tool: "input.unattended.policy"})
+	if err != nil || len(logs) != 2 {
+		t.Fatalf("expected unattended enable/disable audit: %v %v", logs, err)
 	}
 
 	// Release history, version download, and rollback activation.

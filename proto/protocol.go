@@ -170,6 +170,15 @@ type DevicePolicy struct {
 	// device. Even when true, every input.control call requires an active local
 	// input-control grant on the daemon (revoked by emergency stop or TTL expiry).
 	AllowRemoteInput bool `json:"allow_remote_input"`
+	// UnattendedInputOwner exempts just the device owner's time-boxed desktop
+	// grant from RequireLocalHighRisk. Other tools keep their confirmation rules.
+	UnattendedInputOwner string `json:"unattended_input_owner,omitempty"`
+}
+
+const UnattendedInputCapability = "input.unattended"
+
+func (p DevicePolicy) InputNeedsLocalConfirmation(userID string) bool {
+	return p.RequireLocalHighRisk && (userID == "" || p.UnattendedInputOwner != userID)
 }
 
 func DefaultDevicePolicy() DevicePolicy {
@@ -234,17 +243,18 @@ type HeartbeatPayload struct {
 // ToolCallPayload instructs agentd to run one validated tool call.
 type ProjectScope struct{ User, Device, Project, Root, Session, Task string }
 type ToolCallPayload struct {
-	Workspace     *ProjectScope   `json:"workspace,omitempty"`
-	RequesterID   string          `json:"requester_id,omitempty"`
-	CallID        string          `json:"call_id"`
-	Tool          string          `json:"tool"`
-	Args          json.RawMessage `json:"args"`
-	ArgsHash      string          `json:"args_hash"`
-	TimeoutMS     int             `json:"timeout_ms"`
-	RiskLevel     RiskLevel       `json:"risk_level"`
-	ApprovalID    string          `json:"approval_id,omitempty"`
-	ApprovalToken string          `json:"approval_token,omitempty"`
-	RequestedBy   string          `json:"requested_by,omitempty"`
+	InputGrantExpiresAt int64           `json:"input_grant_expires_at,omitempty"`
+	Workspace           *ProjectScope   `json:"workspace,omitempty"`
+	RequesterID         string          `json:"requester_id,omitempty"`
+	CallID              string          `json:"call_id"`
+	Tool                string          `json:"tool"`
+	Args                json.RawMessage `json:"args"`
+	ArgsHash            string          `json:"args_hash"`
+	TimeoutMS           int             `json:"timeout_ms"`
+	RiskLevel           RiskLevel       `json:"risk_level"`
+	ApprovalID          string          `json:"approval_id,omitempty"`
+	ApprovalToken       string          `json:"approval_token,omitempty"`
+	RequestedBy         string          `json:"requested_by,omitempty"`
 }
 
 // ToolChunkPayload carries streamed stdout/stderr from shell.exec.

@@ -47,6 +47,12 @@ type ResolvedLLM struct {
 	Source          string // "db" | "env"
 }
 
+type sessionTurn struct {
+	cancel  context.CancelFunc
+	running bool
+	owner   string
+}
+
 type Coordinator struct {
 	ApprovalNotice func(owner, id string)
 	skills         map[string]skillEntry
@@ -66,7 +72,7 @@ type Coordinator struct {
 
 	mu       sync.Mutex
 	waiters  map[string]chan approvalResult
-	turns    map[string]context.CancelFunc
+	turns    map[string]*sessionTurn
 	cancels  map[string]context.CancelFunc
 	mcpCache map[string]mcpCacheEntry
 
@@ -92,7 +98,7 @@ func NewCoordinator(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse
 		hub:      h,
 		broker:   broker,
 		httpC:    modelClient(),
-		turns:    make(map[string]context.CancelFunc),
+		turns:    make(map[string]*sessionTurn),
 		waiters:  make(map[string]chan approvalResult),
 		cancels:  make(map[string]context.CancelFunc),
 		mcpCache: make(map[string]mcpCacheEntry),
@@ -315,6 +321,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 
 	// Hard policy gates (cannot be bypassed by FullControl or approval tokens).
 	policyDeny := ""
+	var inputGrantExpiresAt int64
 	switch tool {
 	case proto.AgentProbe, proto.AgentHistory, proto.AgentChat, proto.AgentPreview, proto.AgentInstall:
 		if device.OwnerID != user.ID || device.Policy.AgentCenterOwner != user.ID || device.RevokedAt != 0 || device.Paused {
@@ -329,11 +336,12 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	case proto.ToolInputControl:
 		if !device.Policy.AllowRemoteInput {
 			policyDeny = "remote mouse/keyboard control is disabled by device policy (allow_remote_input)"
-		} else if !c.hub.HasValidInputGrant(device.ID, user.ID) {
+		} else if grant := c.hub.GetInputGrant(device.ID); grant == nil || !grant.Active || grant.UserID != user.ID {
 			policyDeny = "no active remote input control grant for this operator; start control from screen preview first"
 		} else {
 			// Holding a valid time-boxed grant replaces per-event approval; local
 			// daemon still independently verifies its own grant and policy.
+			inputGrantExpiresAt = grant.ExpiresAt
 			needsApproval = false
 			requireLocal = false
 		}
@@ -402,6 +410,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		now := time.Now().UnixMilli()
 		rec.Status = proto.CallStatusDenied
 		rec.ErrorText = policyDeny
+		rec.StartedAt = now
 		rec.FinishedAt = now
 		_ = c.store.UpdateToolCallStatus(context.Background(), callID, proto.CallStatusDenied, "", policyDeny, nil, now, now)
 		c.broker.PublishSession(sessionID, "tool_done", rec)
@@ -549,11 +558,12 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		timeoutMS = 25000
 	}
 	var requesterID string
-	if agentTool(tool) {
+	if agentTool(tool) || tool == proto.ToolInputControl {
 		requesterID = user.ID
 	}
 	outcome, err := c.hub.CallTool(callCtx, device.ID, proto.ToolCallPayload{
-		Workspace: scope, RequesterID: requesterID,
+		InputGrantExpiresAt: inputGrantExpiresAt,
+		Workspace:           scope, RequesterID: requesterID,
 		CallID:        callID,
 		Tool:          tool,
 		Args:          args,

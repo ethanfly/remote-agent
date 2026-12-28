@@ -32,6 +32,12 @@ import type {
   User,
 } from './types'
 
+export type DesktopPlan = {
+  id?: string
+  expires_at?: number
+  step: { action: 'move' | 'click' | 'key' | 'wheel' | 'type' | 'stop'; reason: string; x?: number; y?: number; key?: string; text?: string; delta?: number }
+}
+
 export class ApiError extends Error {
   status: number
   mfaRequired?: boolean
@@ -277,6 +283,10 @@ export const api = {
     ),
 
   // Remote mouse / keyboard control (time-boxed operator grant; never LLM-exposed)
+  planDesktop: (id: string, body: { goal: string; model_id: string; model: string; base_url?: string; call_id: string; frame_id: string; granted_at: number }, signal: AbortSignal) =>
+    req<DesktopPlan>(`/api/v1/devices/${id}/computer-use/plan`, { method: 'POST', body: JSON.stringify(body), signal }),
+  confirmDesktop: (id: string, stepId: string, signal: AbortSignal) =>
+    req<{ ok: boolean; call_id: string }>(`/api/v1/devices/${id}/computer-use/confirm`, { method: 'POST', body: JSON.stringify({ id: stepId }), signal }),
   getInputControl: (id: string) => req<InputControlStatus>(`/api/v1/devices/${id}/input-control`),
   grantInputControl: (id: string, body?: { ttl_sec?: number; force?: boolean }) =>
     req<{ ok: boolean; grant: InputGrant }>(`/api/v1/devices/${id}/input-control/grant`, {

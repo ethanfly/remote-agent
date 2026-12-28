@@ -71,6 +71,7 @@ export interface DevicePolicy {
   agent_center_owner?: string
   terminal_owner?: string
   allow_remote_input?: boolean
+  unattended_input_owner?: string
 }
 
 export interface DeviceUpdateState {
@@ -198,6 +199,7 @@ export interface InputGrant {
 }
 
 export interface InputControlStatus {
+  requires_local?: boolean
   grant: InputGrant | null
   allow_remote_input: boolean
   paused: boolean
@@ -312,6 +314,7 @@ export interface ChatSession {
   title: string
   agent_engine?: string
   bash_target?: string
+  running?: boolean
   created_at: number
   updated_at: number
 }

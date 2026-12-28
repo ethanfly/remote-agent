@@ -539,6 +539,10 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 	if turn == nil {
 		return "会话忙，请稍后再试"
 	}
+	if !s.coord.StartRun(cs.ID, cs.UserID) {
+		finish()
+		return "会话忙，请稍后再试"
+	}
 	c.running = cs.ID
 	c.jobs.Add(1)
 	go func() {

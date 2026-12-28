@@ -563,7 +563,7 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			t.Fatal(status)
 		}
 	})
-	t.Run("WeixinChat", func(t *testing.T) { testWeixinChat(t, srv, st, ts, tok, bobTok, pr.DeviceID, taskStarted) })
+	t.Run("WeixinChat", func(t *testing.T) { testWeixinChat(t, srv, st, ts, tok, bobTok, pr.DeviceID, taskStarted, broker) })
 	t.Run("Weixin", func(t *testing.T) { testWeixin(t, srv, st, ts, tok, bobTok, pr.DeviceID) })
 	t.Run("Notifications", func(t *testing.T) {
 		endpoint := ts.URL + "/api/v1/notifications"

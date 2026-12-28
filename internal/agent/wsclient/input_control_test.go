@@ -51,6 +51,26 @@ func TestLocalInputControlGrantEnforcement(t *testing.T) {
 	if c.HasActiveInputGrant() {
 		t.Fatal("grant must be refused when local user declines ConfirmLocal")
 	}
+	// Unattended mode affects only the actual owner, even with local high-risk
+	// confirmation enabled and no one available to acknowledge a prompt.
+	pol.UnattendedInputOwner = "u1"
+	g.SetPolicy(pol)
+	c.hooks.ConfirmLocal = nil
+	request := proto.InputControlPayload{State: proto.InputControlGranted, UserID: "u2", ExpiresAt: time.Now().Add(time.Minute).UnixMilli()}
+	c.grantInputControl(request)
+	if c.HasActiveInputGrant() {
+		t.Fatal("shared operator acquired unattended control")
+	}
+	request.UserID = "u1"
+	c.grantInputControl(request)
+	if !c.HasActiveInputGrant() || !c.guard.Policy().RequireLocalHighRisk {
+		t.Fatal("expected owner control without changing high-risk confirmation")
+	}
+	pol.UnattendedInputOwner = ""
+	c.applyDevicePolicy(pol)
+	if c.HasActiveInputGrant() {
+		t.Fatal("removing unattended exception must invalidate the existing grant")
+	}
 
 	// 3. Enable policy + local ConfirmLocal allows -> local grant active.
 	pol.RequireLocalHighRisk = false
@@ -61,6 +81,9 @@ func TestLocalInputControlGrantEnforcement(t *testing.T) {
 	})
 	if !c.HasActiveInputGrant() {
 		t.Fatal("expected active local input grant after policy + local approval")
+	}
+	if !c.matchesInputGrant("u1", c.inputExpiresAt) || c.matchesInputGrant("u2", c.inputExpiresAt) || c.matchesInputGrant("u1", c.inputExpiresAt-1) {
+		t.Fatal("remote input must match the local operator and grant window")
 	}
 
 	// 4. Local revoke clears grant immediately.

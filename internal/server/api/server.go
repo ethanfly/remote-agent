@@ -43,6 +43,7 @@ const (
 )
 
 type Server struct {
+	desktopSteps  sync.Map // device ID -> *pendingDesktopStep
 	frames        frameCache
 	native        nativeRuns
 	wx            weixinService
@@ -108,6 +109,9 @@ func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, co
 			}
 		},
 		OnInputControlChange: func(d *store.Device, g *hub.InputGrant) {
+			if g == nil || !g.Active {
+				s.desktopSteps.Delete(d.ID)
+			}
 			payload := map[string]any{
 				"device_id": d.ID, "device_name": d.Name, "active": g != nil, "grant": g,
 			}
@@ -244,6 +248,8 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Post("/devices/{id}/input-control/grant", s.handleGrantInputControl)
 			pr.Post("/devices/{id}/input-control/revoke", s.handleRevokeInputControl)
 			pr.Post("/devices/{id}/input-control/run", s.handleRunInputControl)
+			pr.Post("/devices/{id}/computer-use/plan", s.handleDesktopPlan)
+			pr.Post("/devices/{id}/computer-use/confirm", s.handleDesktopConfirm)
 			pr.Get("/tool-calls/{callID}", s.handleGetToolCall)
 			pr.Post("/tool-calls/{callID}/cancel", s.handleCancelToolCall)
 			pr.Get("/alerts/config", s.handleGetAlertConfig)
@@ -1017,20 +1023,35 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		}
 		policy.TerminalOwner = ""
 	}
-	var audit *store.ToolCallRecord
+	if !policy.AllowRemoteInput {
+		policy.UnattendedInputOwner = ""
+	}
+	var audits []*store.ToolCallRecord
+	addPolicyAudit := func(tool string, enabled bool) {
+		now := time.Now().UnixMilli()
+		args, _ := json.Marshal(map[string]bool{"enabled": enabled})
+		audit := &store.ToolCallRecord{ID: auth.NewID("call"), DeviceID: d.ID, UserID: d.OwnerID,
+			Tool: tool, RiskLevel: proto.RiskCritical, Args: args, Status: proto.CallStatusSucceeded,
+			StartedAt: now, FinishedAt: now, CreatedAt: now}
+		audit.ArgsHash, _ = proto.ComputeArgsHash(audit.ID, d.ID, audit.Tool, args)
+		audits = append(audits, audit)
+	}
+	unattendedChanged := policy.UnattendedInputOwner != d.Policy.UnattendedInputOwner
+	if unattendedChanged {
+		if currentUser(r).ID != d.OwnerID || policy.UnattendedInputOwner != "" && policy.UnattendedInputOwner != d.OwnerID {
+			writeError(w, http.StatusForbidden, "仅设备所有者可为本人设置无人值守键鼠控制")
+			return
+		}
+		addPolicyAudit("input.unattended.policy", policy.UnattendedInputOwner != "")
+	}
 	if policy.TerminalOwner != d.Policy.TerminalOwner {
 		if currentUser(r).ID != d.OwnerID || policy.TerminalOwner != "" && policy.TerminalOwner != d.OwnerID {
 			writeError(w, http.StatusForbidden, "仅设备所有者可变更终端授权")
 			return
 		}
-		now := time.Now().UnixMilli()
-		args, _ := json.Marshal(map[string]bool{"enabled": policy.TerminalOwner != ""})
-		audit = &store.ToolCallRecord{ID: auth.NewID("call"), DeviceID: d.ID, UserID: d.OwnerID,
-			Tool: "terminal.policy", RiskLevel: proto.RiskCritical, Args: args, Status: proto.CallStatusSucceeded,
-			StartedAt: now, FinishedAt: now, CreatedAt: now}
-		audit.ArgsHash, _ = proto.ComputeArgsHash(audit.ID, d.ID, audit.Tool, args)
+		addPolicyAudit("terminal.policy", policy.TerminalOwner != "")
 	}
-	if err := s.store.UpdateDeviceConfig(r.Context(), d, name, roots, policy, audit); err != nil {
+	if err := s.store.UpdateDeviceConfig(r.Context(), d, name, roots, policy, audits...); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			writeError(w, http.StatusConflict, "设备策略已变化，请刷新后重试")
 			return
@@ -1039,8 +1060,8 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.hub.PushPolicy(r.Context(), d.ID, roots, policy)
-	if !policy.AllowRemoteInput {
-		s.hub.RevokeInputControl(r.Context(), d.ID, "policy", "allow_remote_input disabled by device policy")
+	if (!policy.AllowRemoteInput || unattendedChanged || policy.RequireLocalHighRisk != d.Policy.RequireLocalHighRisk) && s.hub.GetInputGrant(d.ID) != nil {
+		s.hub.RevokeInputControl(r.Context(), d.ID, "policy", "remote input policy changed")
 	}
 	d.Name = name
 	d.AllowedRoots = roots
@@ -1173,16 +1194,22 @@ func (s *Server) handleDeleteGrant(w http.ResponseWriter, r *http.Request) {
 
 // ---------- Sessions, Messages, Tool Calls & SSE ----------
 
+type sessionListItem struct {
+	store.ChatSession
+	Running bool `json:"running"`
+}
+
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	list, err := s.store.ListChatSessions(r.Context(), currentUser(r).ID, r.URL.Query().Get("device_id"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if list == nil {
-		list = []store.ChatSession{}
+	out := make([]sessionListItem, 0, len(list))
+	for _, cs := range list {
+		out = append(out, sessionListItem{ChatSession: cs, Running: s.coord.TurnActive(cs.ID)})
 	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
@@ -1415,6 +1442,11 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.BindAttachmentsToMessage(r.Context(), user.ID, req.AttachmentIDs, cs.ID)
 	}
 
+	if !s.coord.StartRun(cs.ID, cs.UserID) {
+		finish()
+		writeError(w, http.StatusConflict, "当前会话正在执行，请先停止")
+		return
+	}
 	go func() {
 		defer finish()
 		s.coord.RunAgentTurnWithAttachments(ctx, user, d, cs, content, req.ModelID, atts, route)

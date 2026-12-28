@@ -83,6 +83,13 @@ func (s *Server) dispatchTasks() {
 			retry()
 			return
 		}
+		owner := t.Owner
+		if cs, err := s.store.GetChatSession(context.Background(), t.Session); err == nil && cs != nil && cs.UserID != "" {
+			owner = cs.UserID
+		}
+		if owner != "" {
+			s.coord.StartRun(t.Session, owner)
+		}
 		q.active[t.ID] = t
 		go s.runTask(ctx, finish, t)
 	}

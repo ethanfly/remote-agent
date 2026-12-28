@@ -546,7 +546,7 @@ func (s *Store) MarkAllDevicesOffline(ctx context.Context) error {
 	return err
 }
 
-func (s *Store) UpdateDeviceConfig(ctx context.Context, device *Device, name string, allowedRoots []string, policy proto.DevicePolicy, audit *ToolCallRecord) error {
+func (s *Store) UpdateDeviceConfig(ctx context.Context, device *Device, name string, allowedRoots []string, policy proto.DevicePolicy, audits ...*ToolCallRecord) error {
 	if allowedRoots == nil {
 		allowedRoots = []string{}
 	}
@@ -577,7 +577,20 @@ func (s *Store) UpdateDeviceConfig(ctx context.Context, device *Device, name str
 	if changed != 1 {
 		return ErrConflict
 	}
-	if policy.TerminalOwner != device.Policy.TerminalOwner {
+	for tool, changed := range map[string]bool{
+		"terminal.policy":         policy.TerminalOwner != device.Policy.TerminalOwner,
+		"input.unattended.policy": policy.UnattendedInputOwner != device.Policy.UnattendedInputOwner,
+	} {
+		if !changed {
+			continue
+		}
+		var audit *ToolCallRecord
+		for _, record := range audits {
+			if record != nil && record.Tool == tool {
+				audit = record
+				break
+			}
+		}
 		if audit == nil || audit.DeviceID != device.ID || audit.UserID != device.OwnerID {
 			return ErrConflict
 		}

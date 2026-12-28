@@ -246,6 +246,9 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 
 	hostname, _ := os.Hostname()
 	capabilities := c.exec.Capabilities()
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+		capabilities = append(capabilities, proto.UnattendedInputCapability)
+	}
 	if c.terminals.localAll && c.hooks.ConfirmLocal != nil && (runtime.GOOS == "windows" || runtime.GOOS == "linux") {
 		capabilities = append(capabilities, proto.TerminalCapability)
 	}
@@ -360,15 +363,12 @@ func (c *Client) handleFrame(ctx context.Context, f proto.Frame) {
 	case proto.FrameRegistered:
 		var reg proto.RegisteredPayload
 		if err := json.Unmarshal(f.Payload, &reg); err == nil {
-			c.guard.SetPolicy(reg.Policy)
+			c.applyDevicePolicy(reg.Policy)
 			c.terminals.stopAll()
 			// Only narrow or adopt server roots if local config had none; never let
 			// a compromised server silently expand empty roots to "/" or "C:\".
 			if len(c.guard.Roots()) == 0 && len(reg.AllowedRoots) > 0 {
 				c.guard.SetRoots(reg.AllowedRoots)
-			}
-			if !reg.Policy.AllowRemoteInput && c.HasActiveInputGrant() {
-				c.RevokeInputGrant("policy disabled allow_remote_input")
 			}
 			c.logger.Info("registered device", "device_id", reg.DeviceID, "server", reg.ServerVersion)
 			if c.hooks.OnRegistered != nil {
@@ -396,7 +396,7 @@ func (c *Client) handleFrame(ctx context.Context, f proto.Frame) {
 		if err := json.Unmarshal(f.Payload, &upd); err != nil {
 			return
 		}
-		c.guard.SetPolicy(upd.Policy)
+		c.applyDevicePolicy(upd.Policy)
 		// Allow server-initiated policy updates; log roots changes clearly.
 		if len(upd.AllowedRoots) > 0 {
 			c.guard.SetRoots(upd.AllowedRoots)
@@ -561,7 +561,7 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 	if call.Tool == proto.ToolInputControl {
 		// Defense-in-depth: never execute mouse/keyboard without a valid local
 		// time-boxed grant, regardless of approval_token or full_control policy.
-		if !c.HasActiveInputGrant() {
+		if !c.matchesInputGrant(call.RequesterID, call.InputGrantExpiresAt) {
 			sendErr("denied", "remote input.control denied: no active local control grant (start control from screen preview; may be expired or emergency-stopped)", nil)
 			return
 		}

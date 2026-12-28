@@ -19,9 +19,11 @@ func (s *Server) handleGetInputControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := currentUser(r)
+	local := d.Policy.InputNeedsLocalConfirmation(user.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"grant":              s.hub.GetInputGrant(d.ID),
 		"allow_remote_input": d.Policy.AllowRemoteInput,
+		"requires_local":     local,
 		"paused":             d.Paused,
 		"can_operate":        role.CanOperate(),
 		"my_user_id":         user.ID,
@@ -67,6 +69,10 @@ func (s *Server) handleGrantInputControl(w http.ResponseWriter, r *http.Request)
 	}
 	force := req.Force && currentUser(r).Role == "admin"
 	user := currentUser(r)
+	if d.Policy.RequireLocalHighRisk && !d.Policy.InputNeedsLocalConfirmation(user.ID) && !s.hub.SupportsTool(d.ID, proto.UnattendedInputCapability) {
+		writeError(w, http.StatusConflict, "当前客户端不支持单独的无人值守策略，请先更新客户端")
+		return
+	}
 	grant, err := s.hub.GrantInputControl(r.Context(), d, user.ID, s.displayName(user), ttl, force)
 	if err != nil {
 		switch {

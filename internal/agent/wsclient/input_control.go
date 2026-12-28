@@ -9,6 +9,19 @@ import (
 	"github.com/ethanfly/remote-agent/proto"
 )
 
+// Recheck local grants on every policy push, including reconnect after an
+// offline policy change. A fresh grant must use the new confirmation rule.
+func (c *Client) applyDevicePolicy(p proto.DevicePolicy) {
+	old := c.guard.Policy()
+	c.guard.SetPolicy(p)
+	c.inputMu.Lock()
+	active := c.inputExpiresAt > 0
+	c.inputMu.Unlock()
+	if active && (!p.AllowRemoteInput || old.UnattendedInputOwner != p.UnattendedInputOwner || old.RequireLocalHighRisk != p.RequireLocalHighRisk) {
+		c.RevokeInputGrant("remote input policy changed")
+	}
+}
+
 // handleInputControlFrame handles FrameInputControl from the server.
 func (c *Client) handleInputControlFrame(raw json.RawMessage) {
 	var p proto.InputControlPayload
@@ -37,20 +50,21 @@ func (c *Client) grantInputControl(p proto.InputControlPayload) {
 		c.sendInputState(proto.InputControlRevoked, by, p.UserID, 0, "device is paused (emergency stop)")
 		return
 	}
-	if !c.guard.Policy().AllowRemoteInput {
+	policy := c.guard.Policy()
+	if !policy.AllowRemoteInput {
 		c.sendInputState(proto.InputControlRevoked, by, p.UserID, 0, "remote input disabled by device policy (allow_remote_input)")
 		return
 	}
 	// If local high-risk confirmation is required by policy, ask the on-device user
 	// once per grant window before any remote mouse/keyboard event is accepted.
-	if c.guard.Policy().RequireLocalHighRisk {
+	if policy.InputNeedsLocalConfirmation(p.UserID) {
 		args, _ := json.Marshal(map[string]string{"action": "grant_remote_control", "by": by, "expires_in": fmt.Sprint((p.ExpiresAt-now)/1000) + "s"})
 		call := proto.ToolCallPayload{
 			CallID: "input-grant-" + fmt.Sprint(now),
 			Tool:   proto.ToolInputControl,
 			Args:   args,
 		}
-		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, proto.RiskHigh, "远程鼠标键盘控制授权请求（来自 "+by+"），是否允许本次限时控制？") {
+		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, proto.RiskHigh, "来自 "+by+" 的限时键鼠控制请求。操作者可将截图交给视觉模型分析，逐步确认后操作。是否允许？") {
 			c.logger.Warn("local user declined remote input grant", "by", by)
 			c.RevokeInputGrant("declined by local user")
 			return
@@ -58,6 +72,11 @@ func (c *Client) grantInputControl(p proto.InputControlPayload) {
 	}
 
 	c.inputMu.Lock()
+	if c.paused.Load() || time.Now().UnixMilli() >= p.ExpiresAt || c.guard.Policy() != policy {
+		c.inputMu.Unlock()
+		c.RevokeInputGrant("grant expired, paused or policy changed during confirmation")
+		return
+	}
 	c.inputBy = by
 	c.inputUserID = p.UserID
 	c.inputExpiresAt = p.ExpiresAt
@@ -102,8 +121,17 @@ func (c *Client) RevokeInputGrant(reason string) {
 
 // HasActiveInputGrant reports whether a live, non-expired local grant exists.
 func (c *Client) HasActiveInputGrant() bool {
+	return c.matchesInputGrant("", 0)
+}
+
+// Older servers omit both fields. New requests must match the local operator
+// and grant window even if a takeover occurs while a call is in flight.
+func (c *Client) matchesInputGrant(userID string, expiresAt int64) bool {
 	c.inputMu.Lock()
 	defer c.inputMu.Unlock()
+	if (userID != "" || expiresAt != 0) && (userID != c.inputUserID || expiresAt != c.inputExpiresAt) {
+		return false
+	}
 	return c.inputExpiresAt > time.Now().UnixMilli() && !c.paused.Load() && c.guard.Policy().AllowRemoteInput
 }
 
@@ -113,7 +141,7 @@ func (c *Client) SyncInputStateAfterConnect() {
 	c.inputMu.Lock()
 	by, uid, exp := c.inputBy, c.inputUserID, c.inputExpiresAt
 	c.inputMu.Unlock()
-	if exp > time.Now().UnixMilli() && !c.paused.Load() {
+	if exp > time.Now().UnixMilli() && !c.paused.Load() && c.guard.Policy().AllowRemoteInput {
 		c.sendInputState(proto.InputControlActive, by, uid, exp, "")
 	} else {
 		c.RevokeInputGrant("synced on connect (no active local grant)")
