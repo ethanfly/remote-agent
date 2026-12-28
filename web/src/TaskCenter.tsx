@@ -1,11 +1,13 @@
 ﻿import { useEffect, useRef, useState } from 'react'
 import { req } from './api'
+import { Schedules } from './Schedules'
 import { Notifications } from './Notifications'
 
 import { stepView, type Step } from './taskPlan'
 
 type Draft = { Text: string; Optional: boolean }
 type Task = {
+  ScheduleID?: string
   ID: string; Session: string; Title: string; State: string; Created: number; Revision: number
   Done: number; Total: number; Log: string[]; Plan?: Step[]
 }
@@ -93,6 +95,7 @@ export function TaskCenter({ session, model }: { session: string; model: string 
       <h3>后台任务</h3>
       {target ? <button className="btn btn-ghost" onClick={() => { setTarget(''); history.replaceState(null, '', location.pathname + location.search) }}>查看全部任务</button> : <>
       {open && <Notifications />}
+      {open && !target && <Schedules session={session} show={id=>{setFilter('');setTarget(id)}} />}
       {session ? <>
         <textarea style={{ width: '100%' }} rows={4} disabled={busy} value={draft} onChange={e => { key.current = ''; setPlan([]); setDraft(e.target.value) }} placeholder="使用当前会话与主模型，每行一步，最多 20 步" />
         <button className="btn btn-ghost" disabled={busy || !draft.trim()} onClick={() => submit('plan')}>AI 生成计划</button>
@@ -123,7 +126,7 @@ export function TaskCenter({ session, model }: { session: string; model: string 
         <strong>{states[t.State]} · {t.Done}/{t.Total}</strong> {t.Session === session ? '当前会话' : t.Title || t.Session}
         <div>{new Date(t.Created).toLocaleString()} · {t.ID.slice(-8)}</div>
         <progress style={{ width: '100%' }} max={t.Total} value={t.Done} />
-        <button className="btn btn-ghost" disabled={busy} onClick={() => submit('inspect', t)}>查看步骤内容</button>
+        {t.ScheduleID ? <div>定时工作流 · {t.Title}</div> : <button className="btn btn-ghost" disabled={busy} onClick={() => submit('inspect', t)}>查看步骤内容</button>}
         {t.Plan?.map((step, i) => {
           const view = stepView(t.State, t.Done, i, step, Date.now())
           const text = detail?.id === t.ID && detail.revision === t.Revision ? detail.steps[i] : undefined
@@ -137,12 +140,12 @@ export function TaskCenter({ session, model }: { session: string; model: string 
             {view.editable && step.Optional && <button disabled={busy} className="btn btn-ghost" onClick={() => submit('skip', t, i)}>跳过</button>}
           </div>
         })}
-        {['running', 'pausing', 'queued', 'paused'].includes(t.State) && t.Total < 20 && <button className="btn btn-ghost" disabled={busy} onClick={() => {
+        {!t.ScheduleID && ['running', 'pausing', 'queued', 'paused'].includes(t.State) && t.Total < 20 && <button className="btn btn-ghost" disabled={busy} onClick={() => {
           const value = window.prompt('在下一未开始步骤前执行补充指令，按提交顺序执行')
           if (value?.trim()) void submit('supplement', t, undefined, value)
         }}>补充指令</button>}
         <details><summary>进度日志（UTC）</summary>{t.Log.map((line, i) => <p key={i}>{line}</p>)}</details>
-        {actions[t.State]?.map(a => <button className="btn btn-ghost" key={a} disabled={busy} onClick={() => submit(a, t)}>{labels[a]}</button>)}
+        {actions[t.State]?.filter(a=>!t.ScheduleID||a!=='retry').map(a => <button className="btn btn-ghost" key={a} disabled={busy} onClick={() => submit(a, t)}>{labels[a]}</button>)}
       </article>)}
     </dialog>
   </>

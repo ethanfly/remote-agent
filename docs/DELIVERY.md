@@ -1,5 +1,20 @@
 # Remote Agent 交付记录
 
+## 1.8a 定时任务与工作流 · 2026-12-28
+
+| 项目 | 操作与实现 | 本地证据及限制 |
+| --- | --- | --- |
+| 定时管理、停启 | 在任务 → 定时任务与工作流，选本人设备项目会话，确认创建、编辑并启用、暂停、恢复、删除。web/src/TaskCenter.tsx、Schedules.tsx → GET/POST /api/v1/schedules → internal/server/api/schedules.go | TestV14FeaturesEndToEnd/ScheduleHTTP 覆盖未确认拒绝、越权、重复创建、编辑、旧版本冲突和停启删除。候选取最近 100 个会话，每人最多 50 个计划。暂停和删除阻止后续触发，已排队实例从任务中心另行取消 |
+| 时区、补跑和防重 | cmd/server/main.go 启动时及每 15 秒扫描。填 IANA 时区与 HH:mm，每日或周一至五。新建、更新、恢复从下一次开始。停机错过默认跳过，可选补最近一次。按当地日期去重，夏令时缺失分钟按错过处理 | TestScheduleCalendar 验证上海、纽约夏令时前进及回拨、周末和无效时区。TestScheduleRestart 实测 SQLite 重开、跳过、跨日补跑、旧版本重复提交、跨用户删除拒绝。internal/store/schedules.go 在同一事务中推进版本并写唯一任务，沿用单服务进程任务队列，不保证外部副作用恰好一次 |
+| 历史与取消 | 刷新计划查看最近 20 次触发或跳过，点运行结果查看步骤、耗时和日志。internal/server/api/tasks.go、web/src/taskPlan.ts 沿用后台任务检查点和中断确认。执行期间固定工作流，不允许通用步骤编辑 | ScheduleHTTP 读取入队记录至完成并经 HTTP 取消暂停实例。长停机仅记录最近一个错过日期。删除计划后任务中心仍有独立记录 |
+| 中文草案与复用 | web/src/scheduleDraft.ts 在浏览器解析“工作日下午3点半运行测试”“每天 09:30 汇总昨日变更”。核对脚本或 AI、设备、时间后确认。复用工作流复制为新草案 | web/schedule.test.mjs 覆盖脚本与 AI 区分、非法时间及失败显示。规则限每天或工作日及数字时间，非任意自然语言。草案不自动提交 |
+| 脚本、AI、多设备与权限 | 每步可换设备及项目。脚本限项目 Build/Test，走 ExecuteTool 和原审批审计。AI 走项目模型与 RunAgentTurnWithAttachments。创建和恢复核对所有者，执行时重新校验会话、设备、操作权限、项目摘要、模型 ID、名称和地址摘要。名称和 AI 指令拒绝部分常见密钥格式，禁止填入机密 | ScheduleHTTP 在临时目录、本地 SQLite 和两条本机 WS 执行端连接上，执行第一设备 echo 测试命令，再由第二设备项目会话调用本地 HTTP 模拟模型，核对目标会话、请求及完成状态。使用测试策略，未实测人工审批、真实模型和跨物理设备网络 |
+| 依赖与失败策略 | 1–12 步按序执行，每步可依赖一个前序成功步骤。默认失败停止，可选继续独立步骤，依赖失败则递归跳过。继续后总结果保留失败 | TestScheduleDependencies 覆盖依赖传递、独立会话切换、失败停止与最终状态。ScheduleHTTP 拒绝自依赖 |
+
+升级时 internal/store/tasks.go 通过启动建表新增 schedules，旧任务无工作流字段仍按原逻辑运行。回退前先停用全部计划，等待在途实例结束或取消，备份数据库。旧服务无法执行新工作流，不要让旧服务恢复或重试这些实例。版本元数据留待 1.8 里程碑统一更新。PostgreSQL、Linux 实机、手机浏览器、实际断网与进程崩溃恢复待验。未发布或部署。
+
+本地验证使用工作树 bin/go-cache、bin/tmp16c。npm.cmd --prefix web run build、node --test web/*.test.mjs（29/29）、go vet ./...、git diff --check 通过。Linux amd64、CGO_ENABLED=0 的 go build ./... 退出 0，用户目录模块版本缓存提示拒写。完整 go test ./... 仅 TestScreenCapturePrimary 的 Windows BitBlt 截屏与 TestEndToEndControlPlaneAndDaemon 关联 HTTP 502 失败（bin/sall2.log）。仅排除上述两项复跑通过（bin/srest.log）。本轮专项结果见 bin/starget.log。
+
 ## 1.7-review · 2026-12-28
 
 本轮按下方各单元操作步骤核对 App.tsx 入口、设备协议和测试。版本更新至 1.7.0，覆盖 cmd/server、cmd/agentd、Makefile、scripts/build.ps1、scripts/release.ps1、Web 包及锁文件、版本输入提示。README 补充升级与入口。本轮无新增迁移，未发布。

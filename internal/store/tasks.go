@@ -6,7 +6,8 @@ import (
 	"time"
 )
 
-const taskSchema = `CREATE TABLE IF NOT EXISTS background_tasks (
+const taskSchema = `CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, revision BIGINT NOT NULL, enabled INTEGER NOT NULL, data TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS background_tasks (
  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, state TEXT NOT NULL,
  created BIGINT NOT NULL, revision BIGINT NOT NULL, details TEXT NOT NULL, payload TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS task_queue_idx ON background_tasks(state,created);
@@ -25,16 +26,19 @@ func (s *Store) ClaimNotification(id string) bool {
 }
 
 type TaskInput struct {
+	Workflow            []WorkflowStep
 	RequestHash         string
 	Steps               []string
 	ModelID, Model, URL string
 }
 type TaskStep struct {
+	Failed                        bool
 	Optional, Skipped, Supplement bool
 	Started, Elapsed              int64
 }
 
 type Task struct {
+	ScheduleID                string
 	Plan                      []TaskStep
 	ID, Owner, Session, State string
 	Title                     string

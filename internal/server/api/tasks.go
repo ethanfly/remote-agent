@@ -107,6 +107,9 @@ func (s *Server) executeStep(ctx context.Context, t store.Task) string {
 	if !cs.Project.Valid(device) {
 		return "项目目录授权失效"
 	}
+	if t.ScheduleID != "" {
+		return s.workflowStep(ctx, t, u, device, cs)
+	}
 	m, err := s.coord.ResolveModel(ctx, t.Input.ModelID)
 	if err != nil || m == nil || m.Model != t.Input.Model || m.BaseURL != t.Input.URL || m.ProfileID != t.Input.ModelID {
 		return "原模型配置不可用"
@@ -140,6 +143,11 @@ func (s *Server) runTask(ctx context.Context, finish func(), t *store.Task) {
 	switch {
 	case t.State == "cancelling" || ctx.Err() != nil:
 		state, reason = "cancelled", "已停止，请核查已执行的操作"
+	case t.ScheduleID != "":
+		state, reason = advanceFlow(&next, reason)
+		if state == "queued" && t.State == "pausing" {
+			state = "paused"
+		}
 	case reason == "":
 		next.Done++
 		advanceSkipped(&next)
@@ -337,6 +345,10 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		t = list[0]
+		if t.ScheduleID != "" && !slices.Contains([]string{"pause", "resume", "cancel", "confirm"}, req.Action) {
+			writeError(w, 409, "定时工作流步骤已锁定")
+			return
+		}
 		state = taskTransition(t.State, req.Action)
 		reason = map[string]string{"pause": "请求暂停", "resume": "继续排队", "cancel": "请求取消", "retry": "用户确认重试", "confirm": "用户确认重跑中断步骤"}[req.Action]
 		if req.Action == "edit" || req.Action == "skip" || req.Action == "supplement" || req.Action == "inspect" {

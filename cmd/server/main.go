@@ -79,6 +79,7 @@ func main() {
 
 	// Background alert evaluation (delayed offline thresholds, recovery, cooldowns).
 	go apiSrv.Alerts().Run(ctx)
+	go apiSrv.RunSchedules(ctx)
 	// Daily SQLite online backup (VACUUM INTO + signing key archival) & audit retention cleanup.
 	go maintenance.RunDailyLoop(ctx, st, cfg, apiSrv.UploadRootDir(), logger.Info)
 
