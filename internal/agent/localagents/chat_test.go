@@ -67,7 +67,7 @@ func TestChat(t *testing.T) {
 		if _, err = run(ctx, bad, noop); err == nil {
 			t.Fatal("missing resume became new")
 		}
-		if provider == Codex {
+		{
 			turn, stop := context.WithCancel(ctx)
 			q.Prompt = "wait"
 			seen := false
@@ -80,7 +80,11 @@ func TestChat(t *testing.T) {
 			})
 			stop()
 			if err == nil || !seen || ctx.Err() != nil {
-				t.Fatal("cancel", err)
+				t.Fatal(provider, "cancel", err)
+			}
+			q.Prompt = "test $(literal)"
+			if reopened, err := run(ctx, q, noop); err != nil || reopened != first {
+				t.Fatal(provider, "reopen", reopened, err)
 			}
 		}
 	}

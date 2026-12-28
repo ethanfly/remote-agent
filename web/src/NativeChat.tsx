@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ApiError, req } from './api'
 
-import { nativeSlot, resumeID, type Scope, type Reply } from './nativeSession'
+import { nativeControl, nativeSlot, resumeID, type Scope, type Reply } from './nativeSession'
 
 export function NativeChat({ device, provider, root, id }: Scope) {
   const slot = nativeSlot({ device, provider, root, id })
@@ -21,7 +21,7 @@ export function NativeChat({ device, provider, root, id }: Scope) {
     async function poll() {
       try {
         const state = await req<Reply>(url, { method: 'POST', signal: controller.signal,
-          body: JSON.stringify({ Key: key, Root: root, Action: 'status' }) })
+          body: JSON.stringify(nativeControl('status', key, root, provider)) })
         if (controller.signal.aborted) return
         setReply(state)
         if (state.Done) setSession(resumeID(id, state))
@@ -41,7 +41,7 @@ export function NativeChat({ device, provider, root, id }: Scope) {
     }
     void poll()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [key, running, url, root, id, slot])
+  }, [key, running, url, root, provider, id, slot])
 
   async function send(stop: boolean) {
     const next = stop ? key : Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
@@ -49,8 +49,8 @@ export function NativeChat({ device, provider, root, id }: Scope) {
     setError('')
     if (!stop) sessionStorage.setItem(slot, next)
     try {
-      const result = await req<Reply>(url, { method: 'POST', body: JSON.stringify({
-        Action: stop ? 'stop' : 'start', Key: next, Root: root, Provider: provider, ID: session, Model: model, Prompt: prompt,
+      const result = await req<Reply>(url, { method: 'POST', body: JSON.stringify(stop ? nativeControl('stop', key, root, provider) : {
+        Action: 'start', Key: next, Root: root, Provider: provider, ID: session, Model: model, Prompt: prompt,
       }) })
       setKey(next)
       setReply(result)
@@ -77,7 +77,7 @@ export function NativeChat({ device, provider, root, id }: Scope) {
     <div className="row" style={{ flexWrap: 'wrap' }}>
       {running ? <button className="btn" disabled={sending} onClick={() => send(true)}>停止</button> :
         <button className="btn" disabled={sending || !prompt.trim() || !root} onClick={() => send(false)}>{session ? '继续原生会话' : '新建原生会话'}</button>}
-      {key && !running && <button className="btn" onClick={() => {
+      {key && !running && !sending && <button className="btn" onClick={() => {
         sessionStorage.removeItem(slot); setKey(''); setSession(id); setReply(undefined); setError('')
       }}>{id ? '返回所选会话' : '另开会话'}</button>}
       <span role="status">{error || reply?.Status}</span>

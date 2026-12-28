@@ -27,6 +27,7 @@ type nativeState struct {
 }
 type nativeRun struct {
 	nativeState
+	provider      localagents.Provider
 	root, session string
 	digest        [32]byte
 	cancel        context.CancelFunc
@@ -75,7 +76,7 @@ func (s *Server) startNative(parent context.Context, u *store.User, d *store.Dev
 		return nil
 	}
 	ctx, cancel := context.WithCancel(parent)
-	run := &nativeRun{root: q.Root, session: session, digest: digest, cancel: cancel, done: make(chan struct{}), nativeState: nativeState{Status: "等待审批或设备确认"}}
+	run := &nativeRun{provider: q.Provider, root: q.Root, session: session, digest: digest, cancel: cancel, done: make(chan struct{}), nativeState: nativeState{Status: "等待审批或设备确认"}}
 	n.runs[key] = run
 	go func() {
 		defer cancel()
@@ -152,7 +153,7 @@ func (s *Server) handleNative(w http.ResponseWriter, r *http.Request) {
 	}
 	s.native.Lock()
 	run := s.native.runs[key]
-	if run == nil || run.root != in.Root {
+	if run == nil || run.root != in.Root || (in.Provider != "" && in.Provider != run.provider) {
 		s.native.Unlock()
 		writeError(w, 404, "记录已过期，请查询原生历史")
 		return

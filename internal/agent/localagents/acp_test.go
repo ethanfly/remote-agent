@@ -79,9 +79,15 @@ func TestACP(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			turn, stop := context.WithCancel(ctx)
+			defer stop()
 			q.Prompt = "wait"
-			if _, err := run(func(string) { cancel() }); err == nil {
+			if _, err := RunChat(turn, q, []string{home}, func() bool { return allowed }, func(string) { stop() }); err == nil {
 				t.Fatal("not cancelled")
+			}
+			q.Prompt = "test $(literal)"
+			if reopened, err := run(noop); err != nil || reopened != a {
+				t.Fatal("reopen", reopened, err)
 			}
 			if _, err := os.Stat(filepath.Join(home, name+".cancel")); err != nil {
 				t.Fatal(err)

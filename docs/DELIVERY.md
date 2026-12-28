@@ -1,5 +1,18 @@
 # Remote Agent 交付记录
 
+## 1.7accept 六家 Agent 验收 · 2026-12-28（本地模拟通过）
+
+逐家能力和依赖见 [验收矩阵](AGENT-MATRIX.md)。设备本人启用中心，选择授权项目，进入原生对话与历史。逐轮确认新建、继续，输出期间编辑下一条草稿并停止，刷新后继续同一记录。检查共享账号拒绝、归档恢复和安装复检。
+
+| 验收项 | 实现和证据 |
+| --- | --- |
+| 检测及历史 | internal/agent/localagents 的 TestProbeLayouts、TestHistory 覆盖双平台布局、六家临时历史和项目限制 |
+| 原生生命周期 | TestChat、TestACP 六家假进程验证创建、继续、输出期间取消、按原键重开。testdata/fake.go 增加 Pi、Claude 等待分支 |
+| 停止和隔离 | web/src/NativeChat.tsx、nativeSession.ts 状态及停止只发送操作、请求键、项目和厂商，避免长草稿触发请求上限。internal/server/api/native.go 拒绝厂商错配，兼容旧端省略厂商。nativeSession.test.mjs 和 TestAgentCenter 覆盖请求字段、跨厂商停止 404、原键保留、共享用户拒绝 |
+| 管理和安装 | TestAgentCenter 增测 Pi 取消置顶、恢复后别名保留。TestSignedInstall 六家签名夹具，Codex 假包走 HTTP 和 WS，真实渠道待配置 |
+
+npm.cmd --prefix web run build、node --test web/*.test.mjs（12 项）、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块缓存写入被拒。首次 shell 测试无法启动 WindowsApps 的 pwsh，仅在测试子进程 PATH 排除 WindowsApps 后重跑。go test ./... 仅 TestScreenCapturePrimary、TestEndToEndControlPlaneAndDaemon 因 BitBlt 和截屏 502 失败（bin/accept-final.log），只跳过该两项后通过（bin/accept-rest.log）。沿用 1.6.0 元数据，无迁移。真实厂商、Linux 运行、手机、桌面审批、ARM64 和 PostgreSQL 未验。
+
 ## 1.7connect 三家原生会话 · 2026-12-28
 
 设备本人启用 Agent 中心，选择授权项目，在设备端登录对应 CLI 并保留本机逐轮确认。设备详情 → Agent 中心 → 刷新状态 → 原生对话与历史，发送首条消息，核对回答、停止、刷新后从原历史继续。微信配对并授权项目后发送「Agent列表」「切换 opencode」「切换 antigravity」或「切换 valimart」，再发正文，可用「新建」「继续 序号」「停止」。

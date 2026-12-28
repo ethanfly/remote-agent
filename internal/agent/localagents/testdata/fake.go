@@ -36,13 +36,16 @@ func main() {
 		checkResume()
 		decoder := json.NewDecoder(os.Stdin)
 		var req map[string]string
-		if decoder.Decode(&req) != nil || req["type"] != "prompt" || req["message"] != "test $(literal)" {
+		if decoder.Decode(&req) != nil || req["type"] != "prompt" || (req["message"] != "test $(literal)" && req["message"] != "wait") {
 			os.Exit(1)
 		}
 		if args != "--mode rpc --no-tools --no-extensions --no-skills --no-prompt-templates --model demo" && args != "--mode rpc --no-tools --no-extensions --no-skills --no-prompt-templates --session "+filepath.Join(cwd, dir, "session.jsonl")+" --model demo" {
 			os.Exit(1)
 		}
 		fmt.Println(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hello"}}`)
+		if req["message"] == "wait" {
+			time.Sleep(30 * time.Second)
+		}
 		fmt.Println(`{"type":"agent_end"}`)
 		if decoder.Decode(&req) != nil || req["type"] != "get_state" {
 			os.Exit(1)
@@ -63,6 +66,9 @@ func main() {
 			}
 			header = map[string]any{"type": "user", "cwd": cwd, "sessionId": id, "message": map[string]string{"role": "user", "content": "hello"}}
 			fmt.Println(`{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"hello"}}}`)
+			if string(data) == "wait" {
+				time.Sleep(30 * time.Second)
+			}
 			fmt.Printf(`{"type":"result","subtype":"success","session_id":%q}`, id)
 		} else {
 			checkResume()

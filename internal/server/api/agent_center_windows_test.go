@@ -260,8 +260,13 @@ func TestAgentCenter(t *testing.T) {
 	post(ownerAuth.Token, 409)
 	chat["Key"] = "native-test-002"
 	chat["Action"] = "stop"
+	chat["Provider"] = "pi"
+	post(ownerAuth.Token, 404)
+	chat["Provider"] = "codex"
 	post(ownerAuth.Token, 200)
-	waitChat("已停止")
+	if stopped := waitChat("已停止"); stopped["Previous"] != chat["ID"] {
+		t.Fatal(stopped)
+	}
 	prepareACP()
 	original := chat
 	chat = map[string]string{"Root": workDir, "Provider": "antigravity", "Key": "native-agy-001", "Action": "start", "Prompt": "test $(literal)"}
@@ -325,6 +330,16 @@ func TestAgentCenter(t *testing.T) {
 	query["Filter"] = "archived"
 	query["Search"] = "custom"
 	if raw = history(ownerAuth.Token, 200); !strings.Contains(raw, `"Pinned":true`) {
+		t.Fatal(raw)
+	}
+	delete(query, "Filter")
+	delete(query, "Search")
+	query["ID"] = page.Items[0].ID
+	query["Meta"] = map[string]any{"Alias": "custom", "Archived": false, "Pinned": false}
+	history(ownerAuth.Token, 200)
+	delete(query, "ID")
+	delete(query, "Meta")
+	if raw = history(ownerAuth.Token, 200); !strings.Contains(raw, `"Alias":"custom"`) || strings.Contains(raw, `"Pinned":true`) || strings.Contains(raw, `"Archived":true`) {
 		t.Fatal(raw)
 	}
 	_, logData := doJSON(t, hc, "GET", ts.URL+"/api/v1/audit?device_id="+paired.DeviceID+"&tool=agents.history", ownerAuth.Token, nil)
