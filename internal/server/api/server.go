@@ -276,6 +276,11 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Get("/sessions", s.handleListSessions)
 			pr.Post("/sessions", s.handleCreateSession)
 			pr.Get("/sessions/{id}", s.handleGetSession)
+			pr.Get("/chat/input-prefs", s.handleChatInputPrefs)
+			pr.Put("/chat/input-prefs", s.handleChatInputPrefs)
+			pr.Delete("/sessions/{id}/pending-inputs/{inputID}", s.handleCancelPendingInput)
+			pr.Delete("/sessions/{id}/pending-inputs", s.handleClearPendingInputs)
+			pr.Post("/sessions/{id}/pending-inputs/clear", s.handleClearPendingInputs)
 			pr.Patch("/sessions/{id}/agent-config", s.handleUpdateSessionAgentConfig)
 			pr.Post("/sessions/{id}/agent-config", s.handleUpdateSessionAgentConfig)
 			pr.Delete("/sessions/{id}", s.handleDeleteSession)
@@ -1325,6 +1330,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		AttachmentIDs []string                         `json:"attachment_ids"`
 		AgentEngine   string                           `json:"agent_engine"`
 		BashTarget    string                           `json:"bash_target"`
+		Mode          string                           `json:"mode"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024*1024)
 	defer r.Body.Close()
@@ -1410,6 +1416,53 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// While a web-started turn is running, accept live steering or queueing instead
+	// of rejecting with 409. Non-web runs (WeChat/tasks) keep strict single-run lock.
+	if active, chain := s.coord.SessionTurnState(cs.ID); active {
+		if !chain || route.Resume {
+			writeError(w, http.StatusConflict, "当前会话正在执行，请先停止")
+			return
+		}
+		mode := strings.TrimSpace(req.Mode)
+		if mode == "" {
+			mode = s.loadChatInputMode(r.Context(), user.ID)
+		}
+		if mode != agent.LiveInputSteer && mode != agent.LiveInputQueue {
+			writeError(w, http.StatusBadRequest, "mode 必须是 steer（引导当前对话）或 queue（排队模式）")
+			return
+		}
+		if cs.Project != nil {
+			req.ModelID = cs.Project.Model
+		}
+		_ = s.store.BindAttachmentsToMessage(r.Context(), user.ID, req.AttachmentIDs, cs.ID)
+		item := &agent.PendingInput{
+			Content:       content,
+			ModelID:       req.ModelID,
+			UserID:        user.ID,
+			Username:      user.Username,
+			AttachmentIDs: req.AttachmentIDs,
+			Attachments:   atts,
+		}
+		finalMode, enqErr := s.coord.EnqueueLiveInput(cs.ID, item, mode, s.coord.SessionAgentEngine(cs))
+		if enqErr != nil {
+			if errors.Is(enqErr, agent.ErrTurnNotRunning) {
+				// The turn finished between the check and enqueue: fall through to
+				// start a normal new turn immediately so the message never strands.
+			} else {
+				writeError(w, http.StatusTooManyRequests, enqErr.Error())
+				return
+			}
+		} else {
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"accepted": true,
+				"queued":   true,
+				"mode":     finalMode,
+				"input_id": item.ID,
+			})
+			return
+		}
+	}
+
 	ctx, finish := s.coord.BeginTurn(cs.ID)
 	if finish == nil {
 		writeError(w, http.StatusConflict, "当前会话正在执行，请先停止")
@@ -1442,14 +1495,14 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.BindAttachmentsToMessage(r.Context(), user.ID, req.AttachmentIDs, cs.ID)
 	}
 
-	if !s.coord.StartRun(cs.ID, cs.UserID) {
+	if !s.coord.StartChainRun(cs.ID, cs.UserID) {
 		finish()
 		writeError(w, http.StatusConflict, "当前会话正在执行，请先停止")
 		return
 	}
 	go func() {
 		defer finish()
-		s.coord.RunAgentTurnWithAttachments(ctx, user, d, cs, content, req.ModelID, atts, route)
+		s.coord.RunWebTurnChain(ctx, user, d, cs, content, req.ModelID, atts, route)
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
 }

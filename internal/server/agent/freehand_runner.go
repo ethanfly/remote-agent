@@ -22,12 +22,14 @@ import (
 )
 
 type freeHandBridgeEvent struct {
-	Type   string          `json:"type"`
-	Text   string          `json:"text"`
-	Status string          `json:"status"`
-	OK     bool            `json:"ok"`
-	Reply  string          `json:"reply"`
-	Meta   json.RawMessage `json:"meta"`
+	Type             string          `json:"type"`
+	Text             string          `json:"text"`
+	Status           string          `json:"status"`
+	OK               bool            `json:"ok"`
+	Reply            string          `json:"reply"`
+	Meta             json.RawMessage `json:"meta"`
+	IDs              []string        `json:"ids"`
+	UnconsumedSteers []string        `json:"unconsumed_steers"`
 }
 
 type freeHandMetaStats struct {
@@ -152,6 +154,11 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 		route = routes[0]
 	}
 	publishDone := func(payload any) {
+		cont := ctx.Err() == nil && c.hasAnyPendingItems(session.ID)
+		payload = withContinuedPayload(payload, cont)
+		if route.onDoneCont != nil {
+			route.onDoneCont(cont)
+		}
 		c.broker.PublishSession(session.ID, "agent_done", payload)
 	}
 	publishErrMsg := func(text string) {
@@ -665,6 +672,12 @@ func (c *Coordinator) runFreeHandBridgeStream(parentCtx, turnCtx context.Context
 		return false, false, ""
 	}
 
+	// Bridge has registered _ACTIVE[sid] before sending 200 headers: deliver any
+	// steering messages queued while the turn was still preparing the bridge.
+	if at := m.activeTurn(session.ID); at != nil && parentCtx.Err() == nil {
+		c.flushPendingFreeHandSteers(session.ID, at.runID)
+	}
+
 	var (
 		curID       string
 		curCreated  int64
@@ -756,6 +769,28 @@ func (c *Coordinator) runFreeHandBridgeStream(parentCtx, turnCtx context.Context
 				txt = curBuf.String()
 			}
 			saveSegment(txt, "", "")
+		case "steer_consumed":
+			// Emitted by BridgeAgent.take_pending before the next model request.
+			// Persist the exact user messages that entered the model context now,
+			// in order, ahead of the model's upcoming reply segment.
+			if strings.TrimSpace(curBuf.String()) != "" {
+				saveSegment(curBuf.String(), "", "")
+			}
+			consumed := c.consumeFreeHandSteers(session.ID, ev.IDs)
+			for _, item := range consumed {
+				uMsg := &store.Message{
+					ID:          auth.NewID("msg"),
+					SessionID:   session.ID,
+					Role:        "user",
+					Content:     item.Content,
+					Attachments: item.Attachments,
+				}
+				if err := c.store.AppendMessage(context.WithoutCancel(parentCtx), uMsg); err != nil {
+					continue
+				}
+				c.broker.PublishSession(session.ID, "message", uMsg)
+				lastCreated = max(lastCreated, uMsg.CreatedAt)
+			}
 		case "done":
 			gotDone = true
 			finalReply = ev.Reply
@@ -764,6 +799,8 @@ func (c *Coordinator) runFreeHandBridgeStream(parentCtx, turnCtx context.Context
 			if len(ev.Meta) > 0 {
 				_ = json.Unmarshal(ev.Meta, &stats)
 			}
+			stopped := parentCtx.Err() != nil || doneStatus == "cancelled"
+			c.handleFreeHandUnconsumedSteers(session.ID, ev.UnconsumedSteers, stopped)
 		}
 	}
 

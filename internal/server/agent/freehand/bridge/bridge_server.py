@@ -186,8 +186,69 @@ class Handler(BaseHTTPRequestHandler):
                     if cand is not None and getattr(cand, "_bridge_run_id", "") == run_id:
                         ag = cand
                 if ag is not None:
+                    ag.clear_steers()
                     ag.cancel()
                 self._send_json(200, {"ok": True, "cancelled": ag is not None})
+                return
+            if self.path == "/steer":
+                body = self._read_json()
+                sid = str(body.get("session_id") or "")
+                run_id = str(body.get("run_id") or "")
+                action = str(body.get("action") or "enqueue")
+                steer_id = str(body.get("steer_id") or "")
+                if not _SAFE_ID.match(sid) or not run_id or len(run_id) > 96:
+                    self._send_json(400, {"error": "invalid session_id or run_id"})
+                    return
+                if action == "clear":
+                    raw_ids = body.get("steer_ids")
+                    ids = [str(x)[:128] for x in raw_ids] if isinstance(raw_ids, list) else None
+                    with _LOCK:
+                        ag = _ACTIVE.get(sid)
+                        active = ag is not None and getattr(ag, "_bridge_run_id", "") == run_id
+                        if active:
+                            ag.clear_steers(ids)
+                    self._send_json(200, {"ok": True, "cleared": active})
+                    return
+                if not steer_id or len(steer_id) > 128:
+                    self._send_json(400, {"error": "steer_id required"})
+                    return
+                if action == "enqueue":
+                    text = str(body.get("text") or "")
+                    if not text.strip() or len(text.encode("utf-8")) > 256 * 1024:
+                        self._send_json(400, {"error": "steer text required or too long"})
+                        return
+                    images: list[dict[str, Any]] = []
+                    for item in (body.get("images") or [])[:12]:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            raw = base64.b64decode(str(item.get("b64") or ""), validate=True)
+                        except Exception:
+                            continue
+                        part = _fh.image_part(raw)
+                        if part:
+                            images.append(part)
+                    with _LOCK:
+                        ag = _ACTIVE.get(sid)
+                        if ag is None or getattr(ag, "_bridge_run_id", "") != run_id or not getattr(ag, "_accepting_steers", True):
+                            self._send_json(409, {"error": "turn not active", "code": "turn_closed"})
+                            return
+                        queued, status = ag.queue_steer(steer_id, text, images)
+                    if status == "closed":
+                        self._send_json(409, {"error": "turn closed", "code": "turn_closed"})
+                    else:
+                        self._send_json(200, {"ok": True, "queued": queued, "status": status})
+                    return
+                if action == "remove":
+                    with _LOCK:
+                        ag = _ACTIVE.get(sid)
+                        if ag is None or getattr(ag, "_bridge_run_id", "") != run_id:
+                            self._send_json(200, {"ok": True, "removed": False, "inactive": True})
+                            return
+                        removed = ag.remove_steer(steer_id)
+                    self._send_json(200, {"ok": True, "removed": removed})
+                    return
+                self._send_json(400, {"error": "unsupported steer action"})
                 return
             if self.path == "/reset":
                 body = self._read_json()
@@ -357,6 +418,11 @@ class Handler(BaseHTTPRequestHandler):
                     emit({"type": "segment_end", "text": text})
 
         ag.stream_listener = on_stream
+
+        def on_steers_taken(ids: list[str]) -> None:
+            emit({"type": "steer_consumed", "ids": ids})
+
+        ag.steer_listener = on_steers_taken
         guard = RepeatGuard(ag, int(body.get("repeat_limit", 5))) if body.get("repeat_guard", True) else None
         if guard:
             ag.observer = guard.observe
@@ -453,6 +519,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         with _LOCK:
+            unconsumed_steers = ag.drain_unconsumed_steers()
             if _ACTIVE.get(sid) is ag:
                 del _ACTIVE[sid]
         emit({
@@ -461,6 +528,7 @@ class Handler(BaseHTTPRequestHandler):
             "ok": status in ("replied", "done"),
             "reply": reply,
             "meta": meta,
+            "unconsumed_steers": unconsumed_steers,
         })
         finished.set()
 

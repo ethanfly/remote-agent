@@ -50,6 +50,8 @@ type ResolvedLLM struct {
 type sessionTurn struct {
 	cancel  context.CancelFunc
 	running bool
+	chain   bool
+	stopped bool
 	owner   string
 }
 
@@ -73,6 +75,7 @@ type Coordinator struct {
 	mu       sync.Mutex
 	waiters  map[string]chan approvalResult
 	turns    map[string]*sessionTurn
+	inboxes  map[string]*sessionInbox
 	cancels  map[string]context.CancelFunc
 	mcpCache map[string]mcpCacheEntry
 
@@ -99,6 +102,7 @@ func NewCoordinator(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse
 		broker:   broker,
 		httpC:    modelClient(),
 		turns:    make(map[string]*sessionTurn),
+		inboxes:  make(map[string]*sessionInbox),
 		waiters:  make(map[string]chan approvalResult),
 		cancels:  make(map[string]context.CancelFunc),
 		mcpCache: make(map[string]mcpCacheEntry),
@@ -1148,7 +1152,14 @@ func WechatContext(ctx context.Context, check func(context.Context) bool) contex
 }
 
 // RunAgentTurnWithAttachments runs one agent turn including uploaded images and files.
+// RunAgentTurnWithAttachments runs exactly one turn (external callers such as WeChat,
+// schedules and multi-step tasks rely on single-turn semantics). Queued follow-up
+// chaining for web turns is driven by RunWebTurnChain.
 func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment, routes ...Route) (success bool) {
+	return c.runSingleTurn(ctx, user, device, session, userPrompt, modelID, attachments, routes...)
+}
+
+func (c *Coordinator) runSingleTurn(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment, routes ...Route) (success bool) {
 	if c.SessionAgentEngine(session) == EngineFreeHand {
 		return c.RunFreeHandTurnWithAttachments(ctx, user, device, session, userPrompt, modelID, attachments, routes...)
 	}
@@ -1156,6 +1167,14 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	route := Route{}
 	if len(routes) > 0 {
 		route = routes[0]
+	}
+	publishDone := func(payload any) {
+		cont := ctx.Err() == nil && c.hasAnyPendingItems(session.ID)
+		payload = withContinuedPayload(payload, cont)
+		if route.onDoneCont != nil {
+			route.onDoneCont(cont)
+		}
+		c.broker.PublishSession(session.ID, "agent_done", payload)
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -1169,7 +1188,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			}
 			_ = c.store.AppendMessage(context.Background(), errMsg)
 			c.broker.PublishSession(session.ID, "message", errMsg)
-			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": false, "error": fmt.Sprint(r)})
+			publishDone(map[string]any{"ok": false, "error": fmt.Sprint(r)})
 		}
 	}()
 
@@ -1225,7 +1244,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		route.Primary = llm
 	}
 	if ctx.Err() != nil {
-		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+		publishDone(map[string]bool{"ok": false, "cancelled": true})
 		return
 	}
 	if command && llm == nil {
@@ -1247,7 +1266,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		}
 		_ = c.store.AppendMessage(ctx, reply)
 		c.broker.PublishSession(session.ID, "message", reply)
-		c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": false})
+		publishDone(map[string]any{"ok": false})
 		return
 	}
 
@@ -1260,7 +1279,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 
 	history, historyErr := c.store.ListMessages(ctx, session.ID)
 	if historyErr != nil {
-		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false})
+		publishDone(map[string]bool{"ok": false})
 		return
 	}
 	lastCreated := int64(0)
@@ -1402,7 +1421,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		if e == nil {
 			c.broker.PublishSession(session.ID, "message", m)
 		}
-		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": e == nil})
+		publishDone(map[string]bool{"ok": e == nil})
 		success = e == nil
 		return
 	}
@@ -1416,12 +1435,12 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		msg := &store.Message{ID: auth.NewID("msg"), SessionID: session.ID, Role: "assistant", Content: text, CreatedAt: max(time.Now().UnixMilli(), lastCreated+1)}
 		_ = c.store.AppendMessage(context.WithoutCancel(ctx), msg)
 		c.broker.PublishSession(session.ID, "message", msg)
-		c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": false, "status": status, "error": text, "max_steps_reached": status == "stopped_max_steps"})
+		publishDone(map[string]any{"ok": false, "status": status, "error": text, "max_steps_reached": status == "stopped_max_steps"})
 	}
 	settings, _, settingsErr := c.ExecutionSettings(ctx)
 	if settingsErr != nil {
 		if ctx.Err() != nil {
-			c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+			publishDone(map[string]bool{"ok": false, "cancelled": true})
 		} else {
 			stopWithMessage("无法读取 Agent 执行设置，请稍后重试。", "error")
 		}
@@ -1433,6 +1452,43 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	for step := 0; maxSteps == 0 || step < maxSteps; step++ {
 		if ctx.Err() != nil {
 			break
+		}
+		// Inject queued steering messages safely after any in-flight tool batch has
+		// produced its tool results, right before the next model call.
+		if steered := c.drainClassicSteers(session.ID); len(steered) > 0 {
+			imgBudget := 12
+			for _, item := range steered {
+				actor := user
+				if item.UserID != "" && item.UserID != user.ID {
+					if u, uErr := c.store.GetUserByID(context.WithoutCancel(ctx), item.UserID); uErr == nil && u != nil {
+						actor = u
+					}
+				}
+				uMsg := &store.Message{
+					ID:          auth.NewID("msg"),
+					SessionID:   session.ID,
+					Role:        "user",
+					Content:     item.Content,
+					Attachments: item.Attachments,
+				}
+				if err := c.store.AppendMessage(context.WithoutCancel(ctx), uMsg); err != nil {
+					slog.Warn("append steered user message failed", "session_id", session.ID, "err", err)
+					continue
+				}
+				c.broker.PublishSession(session.ID, "message", uMsg)
+				lastCreated = max(lastCreated, uMsg.CreatedAt)
+				var content any = item.Content
+				parts := c.buildAttachmentLLMParts(context.WithoutCancel(ctx), item.Attachments, &imgBudget, device, actor, session, true)
+				if len(parts) > 0 {
+					textVal := item.Content
+					if strings.TrimSpace(textVal) == "" {
+						textVal = "请查看以下附件内容。"
+					}
+					arr := []map[string]any{{"type": "text", "text": textVal}}
+					content = append(arr, parts...)
+				}
+				msgs = append(msgs, chatMsg{Role: "user", Content: content})
+			}
 		}
 		messageID := auth.NewID("msg")
 		created := max(time.Now().UnixMilli(), lastCreated+1)
@@ -1466,7 +1522,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 			errMsg := &store.Message{Trace: metadata, ID: messageID, SessionID: session.ID, Role: "assistant", Content: partial + "\n\n> " + err.Error(), CreatedAt: created}
 			_ = c.store.AppendMessage(context.WithoutCancel(ctx), errMsg)
 			c.broker.PublishSession(session.ID, "message", errMsg)
-			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": false, "error": err.Error()})
+			publishDone(map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		tcJSON, _ := json.Marshal(respMsg.ToolCalls)
@@ -1492,8 +1548,13 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 
 		if len(respMsg.ToolCalls) == 0 {
 			if ctx.Err() != nil {
-				c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+				publishDone(map[string]bool{"ok": false, "cancelled": true})
 				return
+			}
+			// A steering message may have arrived while the model was streaming its
+			// final answer. Keep the turn open one more pass so it is never dropped.
+			if c.hasSteerInputs(session.ID) {
+				continue
 			}
 			if !route.Resume && memClient != nil && memCfg.AutoSave && strings.TrimSpace(respText) != "" {
 				go func(sid, uText, aText string) {
@@ -1504,7 +1565,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 					}
 				}(session.ID, userPrompt, respText)
 			}
-			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": saveErr == nil})
+			publishDone(map[string]any{"ok": saveErr == nil})
 			if route.Answer != nil && saveErr == nil {
 				*route.Answer = respText
 			}
@@ -1564,7 +1625,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 		}
 	}
 	if ctx.Err() != nil {
-		c.broker.PublishSession(session.ID, "agent_done", map[string]bool{"ok": false, "cancelled": true})
+		publishDone(map[string]bool{"ok": false, "cancelled": true})
 	} else {
 		stopWithMessage(fmt.Sprintf("本轮已达到经典引擎的 %d 步上限。发送「继续」可接着执行。管理员可在「系统设置 → Agent 执行设置」中调整上限。", maxSteps), "stopped_max_steps")
 	}

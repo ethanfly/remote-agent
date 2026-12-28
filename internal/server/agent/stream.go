@@ -66,6 +66,7 @@ func (c *Coordinator) BeginTurn(id string) (context.Context, func()) {
 			return
 		}
 		delete(c.turns, id)
+		delete(c.inboxes, id)
 		if t.running {
 			c.publishRunning(t.owner, id, false)
 		}
@@ -99,6 +100,35 @@ func (c *Coordinator) publishRunning(owner, id string, running bool) {
 	})
 }
 
+// StartChainRun marks a web turn chain as running so follow-up inputs can be
+// steered into it or queued on its turn lock.
+func (c *Coordinator) StartChainRun(id, owner string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.turns[id]
+	if t == nil || t.running {
+		return false
+	}
+	t.running = true
+	t.chain = true
+	t.stopped = false
+	t.owner = owner
+	c.publishRunning(owner, id, true)
+	return true
+}
+
+// SessionTurnState reports whether a turn is running and whether it is a web
+// chain-managed turn that accepts live steering/queueing.
+func (c *Coordinator) SessionTurnState(id string) (active bool, chain bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.turns[id]
+	if t == nil || !t.running {
+		return false, false
+	}
+	return true, t.chain && !t.stopped
+}
+
 func (c *Coordinator) StopTurn(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -106,6 +136,8 @@ func (c *Coordinator) StopTurn(id string) bool {
 	if t == nil || !t.running {
 		return false
 	}
+	t.stopped = true
+	c.clearInboxItemsLocked(id)
 	t.cancel()
 	return true
 }

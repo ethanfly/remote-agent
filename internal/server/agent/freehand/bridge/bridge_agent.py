@@ -74,6 +74,81 @@ class BridgeAgent(_fh.Agent):
         self._containerized = containerized
         self.tool_outcome: tuple[Any, ...] | None = None
 
+        # Live steering ("guide current turn") support. Bridge mode never installs upstream's
+        # live _steer transport, so _inbox only receives items through queue_steer() and
+        # _steer_meta stays index-aligned with _inbox under _inbox_lock.
+        self._steer_meta: list[str] = []
+        self._seen_steer_ids: set[str] = set()
+        self._cancelled_steer_ids: set[str] = set()
+        self._accepting_steers = True
+        self.steer_listener: Any = None
+
+    def queue_steer(self, steer_id: str, text: str, images: list[dict[str, Any]] | None = None) -> tuple[bool, str]:
+        """Queue a steering message. Idempotent by steer_id; honors cancellation tombstones."""
+        with self._inbox_lock:
+            if steer_id in self._cancelled_steer_ids:
+                return False, "cancelled"
+            if steer_id in self._seen_steer_ids:
+                return True, "duplicate"
+            if not self._accepting_steers:
+                return False, "closed"
+            self._seen_steer_ids.add(steer_id)
+            self._inbox.append((text, list(images or [])))
+            self._steer_meta.append(steer_id)
+            return True, "queued"
+
+    def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
+        """Upstream consumes _inbox here before each model call. Report IDs only after removal."""
+        with self._inbox_lock:
+            taken = self._inbox[:limit]
+            del self._inbox[:limit]
+            meta = self._steer_meta[:limit]
+            del self._steer_meta[:limit]
+        ids = [sid for sid in meta if sid]
+        if ids and self.steer_listener is not None:
+            try:
+                self.steer_listener(ids)
+            except Exception:
+                pass
+        return taken
+
+    def remove_steer(self, steer_id: str) -> bool:
+        """Withdraw a not-yet-consumed steer and tombstone its ID against in-flight enqueues."""
+        with self._inbox_lock:
+            self._cancelled_steer_ids.add(steer_id)
+            for i, sid in enumerate(self._steer_meta):
+                if sid == steer_id:
+                    del self._inbox[i]
+                    del self._steer_meta[i]
+                    return True
+            return False
+
+    def clear_steers(self, steer_ids: list[str] | None = None) -> None:
+        """Clear selected steer IDs (or all bridge steers when None), tombstoning them."""
+        with self._inbox_lock:
+            if steer_ids is None:
+                self._cancelled_steer_ids.update(sid for sid in self._steer_meta if sid)
+                self._inbox.clear()
+                self._steer_meta.clear()
+                return
+            doomed = {sid for sid in steer_ids if sid}
+            self._cancelled_steer_ids.update(doomed)
+            kept: list[tuple[tuple[str, list[dict[str, Any]]], str]] = []
+            for entry, sid in zip(self._inbox, self._steer_meta):
+                if sid not in doomed:
+                    kept.append((entry, sid))
+            self._inbox = [entry for entry, _ in kept]
+            self._steer_meta = [sid for _, sid in kept]
+
+    def drain_unconsumed_steers(self) -> list[str]:
+        """Atomically close the steer inbox and hand back unconsumed IDs for Go follow-up turns."""
+        with self._inbox_lock:
+            self._accepting_steers = False
+            ids = [sid for sid in self._steer_meta if sid]
+            self._inbox.clear()
+            self._steer_meta.clear()
+            return ids
+
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         if self._api_key:
             return self._api_key, "api_key"

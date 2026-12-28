@@ -86,6 +86,7 @@ type Route struct {
 	Answer          *string
 	Primary, Backup *ResolvedLLM
 	Resume          bool
+	onDoneCont      func(bool) // internal: notifies chain runner whether agent_done advertised queued follow-ups
 }
 
 func (c *Coordinator) complete(ctx context.Context, route *Route, msgs []chatMsg, tools []map[string]any, emit func(string), trace *ModelTrace, start time.Time) (*chatMsg, error) {

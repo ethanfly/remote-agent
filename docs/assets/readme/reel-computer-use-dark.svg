@@ -1,0 +1,183 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" width="1000" height="420" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',system-ui,-apple-system,'Segoe UI',sans-serif">
+
+  <defs>
+    <linearGradient id="g-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#121211"/>
+      <stop offset="100%" stop-color="#1B1B19"/>
+    </linearGradient>
+    <linearGradient id="g-acc" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F0642B"/>
+      <stop offset="100%" stop-color="#D9480F"/>
+    </linearGradient>
+    <linearGradient id="g-tile" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#262623"/>
+      <stop offset="100%" stop-color="#121211"/>
+    </linearGradient>
+    <linearGradient id="g-scan" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F0642B" stop-opacity="0"/>
+      <stop offset="80%" stop-color="#F0642B" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#F0642B" stop-opacity="0.55"/>
+    </linearGradient>
+    <radialGradient id="g-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#F0642B" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#F0642B" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="g-dots" width="26" height="26" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#FFFFFF" fill-opacity="0.035"/>
+    </pattern>
+    <filter id="g-shadow" x="-12%" y="-12%" width="124%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+<defs><clipPath id="desk-clip"><rect x="28" y="100" width="616" height="292" rx="16"/></clipPath></defs>
+
+    <rect x="1" y="1" width="998" height="418" rx="24" fill="url(#g-bg)" stroke="#343430" stroke-width="1.5"/>
+    <rect x="28" y="23" width="5" height="23" rx="2.5" fill="#F0642B"/>
+    <text x="44" y="42" font-size="20" font-weight="700" fill="#F4F3EF">桌面助手 · 看见画面，想一步，确认一步</text>
+    
+<rect x="650" y="23" width="108" height="28" rx="14" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.8"/>
+<text x="704" y="41" text-anchor="middle" font-size="12" font-weight="600" fill="#F0642B">45s 有效期</text>
+<rect x="768" y="23" width="108" height="28" rx="14" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.8"/>
+<text x="822" y="41" text-anchor="middle" font-size="12" font-weight="600" fill="#F0642B">画面变化复核</text>
+<rect x="886" y="23" width="86" height="28" rx="14" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.8"/>
+<text x="929" y="41" text-anchor="middle" font-size="12" font-weight="600" fill="#F0642B">单步确认</text>
+
+    <g filter="url(#g-shadow)">
+      <rect x="28" y="66" width="616" height="326" rx="16" fill="#1E1E1C" stroke="#464640"/>
+    </g>
+    <path d="M28 82 a16 16 0 0 1 16-16 h584 a16 16 0 0 1 16 16 v18 h-616 z" fill="#272C35"/>
+    <circle cx="49" cy="83" r="4.5" fill="#F48781"/><circle cx="64" cy="83" r="4.5" fill="#E8B45A"/><circle cx="79" cy="83" r="4.5" fill="#6FD39B"/>
+    <text x="98" y="88" font-size="12" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#A6A39B">远程桌面 · 工作站 · 1920×1080</text>
+    <rect x="526" y="73" width="102" height="21" rx="10.5" fill="rgba(111,211,155,0.12)"/>
+    <text x="577" y="87" text-anchor="middle" font-size="10.5" font-weight="600" fill="#6FD39B">无需客户端确认</text>
+    <g clip-path="url(#desk-clip)">
+      <rect x="28" y="100" width="616" height="292" fill="#1D242E"/>
+      <rect x="54" y="118" width="566" height="252" rx="12" fill="#1E1E1C" stroke="#464640" filter="url(#g-shadow)"/>
+      <rect x="54" y="118" width="566" height="34" rx="12" fill="#272C35"/>
+      <rect x="54" y="140" width="566" height="12" fill="#272C35"/>
+      <text x="72" y="140" font-size="12.5" font-weight="600" fill="#F4F3EF">文件资源管理器</text>
+      <rect x="54" y="152" width="134" height="218" fill="#191917"/>
+      <line x1="188" y1="152" x2="188" y2="370" stroke="#343430"/>
+    
+<text x="80" y="185" font-size="12.5" fill="#A6A39B" font-weight="400">桌面</text>
+<text x="80" y="225" font-size="12.5" fill="#F4F3EF" font-weight="600">系统设置</text>
+<text x="80" y="265" font-size="12.5" fill="#A6A39B" font-weight="400">下载</text>
+<text x="80" y="305" font-size="12.5" fill="#A6A39B" font-weight="400">图片</text>
+<text x="80" y="345" font-size="12.5" fill="#A6A39B" font-weight="400">文档</text>
+
+      <g opacity="0">
+        <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.2083;0.2583;0.9333;0.9833;1" dur="12s" repeatCount="indefinite" />
+        <rect x="63" y="203" width="116" height="34" rx="8" fill="rgba(240,100,43,0.13)" stroke="#F0642B" stroke-width="1.5"/>
+      </g>
+    
+
+      <g opacity="1">
+        <animate attributeName="opacity" values="1;1;0;0;1;1" keyTimes="0;0.7333;0.7542;0.975;0.9958;1" dur="12s" repeatCount="indefinite" />
+        <text x="210" y="182" font-size="14" font-weight="700" fill="#F4F3EF">概览</text>
+    
+<rect x="210" y="196" width="110" height="66" rx="8" fill="#252523" stroke="#343430"/>
+<text x="222" y="220" font-size="11.5" fill="#A6A39B">CPU</text>
+<text x="222" y="246" font-size="18" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" font-weight="700" fill="#F4F3EF">12%</text>
+<rect x="332" y="196" width="110" height="66" rx="8" fill="#252523" stroke="#343430"/>
+<text x="344" y="220" font-size="11.5" fill="#A6A39B">内存</text>
+<text x="344" y="246" font-size="18" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" font-weight="700" fill="#F4F3EF">38%</text>
+<rect x="454" y="196" width="110" height="66" rx="8" fill="#252523" stroke="#343430"/>
+<text x="466" y="220" font-size="11.5" fill="#A6A39B">磁盘</text>
+<text x="466" y="246" font-size="18" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" font-weight="700" fill="#F4F3EF">64%</text>
+
+        <rect x="210" y="278" width="354" height="72" rx="8" fill="#252523" stroke="#343430"/>
+        <rect x="226" y="294" width="220" height="8" rx="4" fill="#464640"/>
+        <rect x="226" y="312" width="290" height="8" rx="4" fill="#343430"/>
+        <rect x="226" y="330" width="170" height="8" rx="4" fill="#343430"/>
+      </g>
+    
+
+      <g opacity="0">
+        <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.7583;0.7792;0.9458;0.9667;1" dur="12s" repeatCount="indefinite" />
+        <text x="210" y="182" font-size="14" font-weight="700" fill="#F4F3EF">系统设置</text>
+        <text x="564" y="182" text-anchor="end" font-size="12" font-weight="600" fill="#6FD39B">✓ 已进入目标页面</text>
+    
+<rect x="210" y="196" width="354" height="30" rx="6" fill="#252523" stroke="#343430" stroke-width="0.8"/>
+<text x="222" y="216" font-size="12" fill="#F4F3EF">显示与亮度</text>
+<rect x="532" y="203" width="24" height="14" rx="7" fill="#F0642B"/>
+<rect x="210" y="234" width="354" height="30" rx="6" fill="#252523" stroke="#343430" stroke-width="0.8"/>
+<text x="222" y="254" font-size="12" fill="#F4F3EF">电源与睡眠</text>
+<rect x="532" y="241" width="24" height="14" rx="7" fill="#F0642B"/>
+<rect x="210" y="272" width="354" height="30" rx="6" fill="#252523" stroke="#343430" stroke-width="0.8"/>
+<text x="222" y="292" font-size="12" fill="#F4F3EF">存储空间</text>
+<rect x="532" y="279" width="24" height="14" rx="7" fill="#464640"/>
+<rect x="210" y="310" width="354" height="30" rx="6" fill="#252523" stroke="#343430" stroke-width="0.8"/>
+<text x="222" y="330" font-size="12" fill="#F4F3EF">关于本机</text>
+<rect x="532" y="317" width="24" height="14" rx="7" fill="#464640"/>
+</g>
+
+      <rect x="28" y="100" width="616" height="46" fill="url(#g-scan)" opacity="0">
+        <animate attributeName="y" values="100;346;346;100" keyTimes="0;0.2083;0.2167;1" dur="12s" repeatCount="indefinite" />
+        <animate attributeName="opacity" values="0.95;0.95;0;0;0.95" keyTimes="0;0.1917;0.225;0.9917;1" dur="12s" repeatCount="indefinite" />
+      </rect>
+    
+
+      <g opacity="0">
+        <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.2083;0.25;0.9333;0.9833;1" dur="12s" repeatCount="indefinite" />
+        <circle cx="122" cy="220" r="18" fill="none" stroke="#F0642B" stroke-width="1.8">
+          <animate attributeName="r" values="16;28" dur="1.6s" repeatCount="indefinite"/>
+          <animate attributeName="opacity" values="0.9;0" dur="1.6s" repeatCount="indefinite"/>
+        </circle>
+        <path d="M104 214 v-9 h9 M131 205 h9 v9 M140 226 v9 h-9 M113 235 h-9 v-9" fill="none" stroke="#F0642B" stroke-width="2.2" stroke-linecap="round"/>
+      </g>
+    
+
+      <g>
+        <animateMotion dur="12s" repeatCount="indefinite" calcMode="linear"
+          keyPoints="0;0;1;1;0;0" keyTimes="0;0.26;0.45;0.92;0.94;1" path="M 476 338 L 126 224"/>
+        <circle cx="0" cy="0" r="2" fill="none" stroke="#F0642B" stroke-width="2.5">
+          <animate attributeName="r" values="2;2;22;22" keyTimes="0;0.75;0.83;1" dur="12s" repeatCount="indefinite"/>
+          <animate attributeName="opacity" values="0;0;0.9;0;0" keyTimes="0;0.745;0.755;0.84;1" dur="12s" repeatCount="indefinite"/>
+        </circle>
+        <path d="M0 0 L0 22 L5.5 17 L10 26 L13.5 24 L9 15 L16.5 15 Z" fill="#FFFFFF" stroke="#141413" stroke-width="1.6" stroke-linejoin="round"/>
+      </g>
+    </g>
+    
+
+      <rect x="664" y="66" width="308" height="326" rx="16" fill="#1E1E1C" stroke="#464640" filter="url(#g-shadow)"/>
+      <g transform="translate(682,82) scale(0.8333)"><circle cx="12" cy="12" r="8.5" fill="none" stroke="#F0642B" stroke-width="1.8"/><path d="M12 6v12M8 9.5c2 1.5 6 1.5 8 0M8 14.5c2-1.5 6-1.5 8 0" fill="none" stroke="#F0642B" stroke-width="1.5" stroke-linecap="round"/></g>
+      <text x="710" y="98" font-size="14.5" font-weight="700" fill="#F4F3EF">桌面助手 · Computer Use</text>
+      <rect x="682" y="110" width="272" height="28" rx="8" fill="#252523" stroke="#343430"/>
+      <circle cx="696" cy="124" r="3.5" fill="#6FD39B"/>
+      <text x="706" y="128" font-size="11.5" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#A6A39B">视觉模型 · vision-pro</text>
+      <rect x="682" y="148" width="272" height="46" rx="10" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.8"/>
+      <text x="696" y="165" font-size="10.5" font-weight="600" fill="#F0642B">操作目标</text>
+      <text x="696" y="184" font-size="13" font-weight="600" fill="#F4F3EF">打开左侧「系统设置」</text>
+    
+<circle cx="694" cy="219" r="10" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.9"/>
+<text x="694" y="223" text-anchor="middle" font-size="11" font-weight="700" fill="#F0642B">1</text>
+<text x="714" y="224" font-size="13" font-weight="600" fill="#F4F3EF">截屏并发送视觉模型</text>
+<g opacity="0"><animate attributeName="opacity" values="1;1;0;0" keyTimes="0;0.225;0.25;1" dur="12s" repeatCount="indefinite" /><circle cx="940" cy="219" r="4" fill="#F0642B"><animate attributeName="opacity" values="1;0.3;1" dur="1s" repeatCount="indefinite"/></circle></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.225;0.25;0.9333;0.9667;1" dur="12s" repeatCount="indefinite" /><circle cx="940" cy="219" r="8" fill="#6FD39B" fill-opacity="0.16"/><path d="M936.4 219 l2.3 2.6 l4.4 -4.8" fill="none" stroke="#6FD39B" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></g>
+<circle cx="694" cy="257" r="10" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.9"/>
+<text x="694" y="261" text-anchor="middle" font-size="11" font-weight="700" fill="#F0642B">2</text>
+<text x="714" y="262" font-size="13" font-weight="600" fill="#F4F3EF">生成单步建议</text>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.2333;0.2583;0.45;0.475;1" dur="12s" repeatCount="indefinite" /><circle cx="940" cy="257" r="4" fill="#F0642B"><animate attributeName="opacity" values="1;0.3;1" dur="1s" repeatCount="indefinite"/></circle></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.45;0.475;0.9333;0.9667;1" dur="12s" repeatCount="indefinite" /><circle cx="940" cy="257" r="8" fill="#6FD39B" fill-opacity="0.16"/><path d="M936.4 257 l2.3 2.6 l4.4 -4.8" fill="none" stroke="#6FD39B" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></g>
+<circle cx="694" cy="295" r="10" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.9"/>
+<text x="694" y="299" text-anchor="middle" font-size="11" font-weight="700" fill="#F0642B">3</text>
+<text x="714" y="300" font-size="13" font-weight="600" fill="#F4F3EF">网页确认 · 画面复核</text>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.4583;0.4833;0.7417;0.7667;1" dur="12s" repeatCount="indefinite" /><circle cx="940" cy="295" r="4" fill="#F0642B"><animate attributeName="opacity" values="1;0.3;1" dur="1s" repeatCount="indefinite"/></circle></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.7417;0.7667;0.9333;0.9667;1" dur="12s" repeatCount="indefinite" /><circle cx="940" cy="295" r="8" fill="#6FD39B" fill-opacity="0.16"/><path d="M936.4 295 l2.3 2.6 l4.4 -4.8" fill="none" stroke="#6FD39B" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></g>
+<circle cx="694" cy="333" r="10" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.9"/>
+<text x="694" y="337" text-anchor="middle" font-size="11" font-weight="700" fill="#F0642B">4</text>
+<text x="714" y="338" font-size="13" font-weight="600" fill="#F4F3EF">执行动作并刷新画面</text>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.75;0.775;0.9333;0.9667;1" dur="12s" repeatCount="indefinite" /><circle cx="940" cy="333" r="4" fill="#F0642B"><animate attributeName="opacity" values="1;0.3;1" dur="1s" repeatCount="indefinite"/></circle></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.75;0.775;0.9333;0.9667;1" dur="12s" repeatCount="indefinite" /><circle cx="940" cy="333" r="8" fill="#6FD39B" fill-opacity="0.16"/><path d="M936.4 333 l2.3 2.6 l4.4 -4.8" fill="none" stroke="#6FD39B" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></g>
+
+      <rect x="682" y="354" width="272" height="30" rx="8" fill="url(#g-acc)"/>
+      <g>
+        <animate attributeName="opacity" values="1;1;0;0;1;1" keyTimes="0;0.7375;0.7542;0.975;0.9958;1" dur="12s" repeatCount="indefinite" />
+        <text x="818" y="374" text-anchor="middle" font-size="12.5" font-weight="700" fill="#FFFFFF">确认执行一步</text>
+      </g>
+      <g opacity="0">
+        <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.7583;0.7792;0.9458;0.9625;1" dur="12s" repeatCount="indefinite" />
+        <rect x="682" y="354" width="272" height="30" rx="8" fill="#6FD39B"/>
+        <text x="818" y="374" text-anchor="middle" font-size="12.5" font-weight="700" fill="#FFFFFF">✓ 已执行 · 画面已更新</text>
+      </g>
+    </svg>

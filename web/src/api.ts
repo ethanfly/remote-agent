@@ -14,6 +14,8 @@ import type {
   InputControlArgsPayload,
   InputControlStatus,
   InputGrant,
+  LiveInputMode,
+  PendingInput,
   MaintenanceOverview,
   MCPServer,
   MCPToolInfo,
@@ -368,7 +370,7 @@ export const api = {
   toolOutput: (id: string, call: string, signal: AbortSignal) =>
     req<{ output_text: string }>(`/api/v1/sessions/${id}?output=${encodeURIComponent(call)}`, { signal }),
   getSession: (id: string, before = '', signal?: AbortSignal) =>
-    req<{ session: ChatSession; device: Device; next_cursor: string; turn_active?: boolean; messages: Message[]; tool_calls: ToolCallRecord[] }>(
+    req<{ session: ChatSession; device: Device; next_cursor: string; turn_active?: boolean; messages: Message[]; tool_calls: ToolCallRecord[]; pending_inputs?: PendingInput[] }>(
       `/api/v1/sessions/${id}?limit=50&before=${encodeURIComponent(before)}`, { signal }
     ),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/v1/sessions/${id}`, { method: 'DELETE' }),
@@ -379,9 +381,9 @@ export const api = {
     attachment_ids?: string[],
     backup?: ModelProfile,
     resume_from?: string,
-    agentConfig?: { agent_engine?: string; bash_target?: string },
+    agentConfig?: { agent_engine?: string; bash_target?: string; mode?: LiveInputMode },
   ) =>
-    req<{ accepted: boolean }>(`/api/v1/sessions/${sessionId}/messages`, {
+    req<{ accepted: boolean; queued?: boolean; mode?: LiveInputMode; input_id?: string }>(`/api/v1/sessions/${sessionId}/messages`, {
       method: 'POST',
       body: JSON.stringify({
         content,
@@ -391,8 +393,23 @@ export const api = {
         ...(attachment_ids && attachment_ids.length ? { attachment_ids } : {}),
         ...(agentConfig?.agent_engine ? { agent_engine: agentConfig.agent_engine } : {}),
         ...(agentConfig?.bash_target ? { bash_target: agentConfig.bash_target } : {}),
+        ...(agentConfig?.mode ? { mode: agentConfig.mode } : {}),
       }),
     }),
+  getChatInputPrefs: () =>
+    req<{ input_mode: LiveInputMode }>('/api/v1/chat/input-prefs'),
+  updateChatInputPrefs: (input_mode: LiveInputMode) =>
+    req<{ input_mode: LiveInputMode }>('/api/v1/chat/input-prefs', {
+      method: 'PUT',
+      body: JSON.stringify({ input_mode }),
+    }),
+  cancelPendingInput: (sessionId: string, inputId: string) =>
+    req<{ removed: boolean; delivered: boolean }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/pending-inputs/${encodeURIComponent(inputId)}`,
+      { method: 'DELETE' }
+    ),
+  clearPendingInputs: (sessionId: string) =>
+    req<{ cleared: number }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/pending-inputs`, { method: 'DELETE' }),
   uploadAttachment: (file: File, sessionId?: string, onProgress?: (pct: number) => void) =>
     new Promise<import('./types').Attachment>((resolve, reject) => {
       const xhr = new XMLHttpRequest()

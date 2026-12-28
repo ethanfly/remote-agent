@@ -802,6 +802,69 @@ func (m *freeHandManager) cancelTurnOnBridge(sessionID, runID string) {
 	}
 }
 
+type bridgeSteerHTTPError struct {
+	StatusCode int
+	Code       string
+	Message    string
+}
+
+func (e *bridgeSteerHTTPError) Error() string {
+	return fmt.Sprintf("bridge steer HTTP %d: %s", e.StatusCode, e.Message)
+}
+
+type bridgeSteerResponse struct {
+	OK       bool   `json:"ok"`
+	Queued   bool   `json:"queued"`
+	Status   string `json:"status"`
+	Removed  bool   `json:"removed"`
+	Inactive bool   `json:"inactive"`
+	Cleared  bool   `json:"cleared"`
+}
+
+// steerOnBridge calls the bridge /steer control endpoint. Unlike /turn it uses the
+// short-timeout control client and runs on its own HTTP handler thread in Python.
+func (m *freeHandManager) steerOnBridge(ctx context.Context, payload map[string]any) (*bridgeSteerResponse, error) {
+	if m == nil || m.url() == "" {
+		return nil, errors.New("freehand bridge not ready")
+	}
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.url()+"/steer", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-FreeHand-Bridge-Key", m.bridgeKey)
+	client := m.ctrlClient
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		he := &bridgeSteerHTTPError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
+		var er struct {
+			Code  string `json:"code"`
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &er) == nil {
+			he.Code = er.Code
+			if er.Error != "" {
+				he.Message = er.Error
+			}
+		}
+		return nil, he
+	}
+	out := &bridgeSteerResponse{}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // BridgeKeyForInternalHandler authenticates callbacks coming from the Python bridge.
 func (c *Coordinator) BridgeKeyForInternalHandler(provided string) bool {
 	m := c.peekFreeHand()

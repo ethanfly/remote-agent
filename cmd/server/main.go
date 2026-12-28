@@ -23,7 +23,7 @@ import (
 	"github.com/ethanfly/remote-agent/web"
 )
 
-var Version = "1.13.0"
+var Version = "1.14.0"
 
 func main() {
 	envFile := flag.String("env", "", "Path to .env config file (optional)")

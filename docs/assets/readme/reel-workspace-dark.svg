@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" width="1000" height="420" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',system-ui,-apple-system,'Segoe UI',sans-serif">
+
+  <defs>
+    <linearGradient id="g-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#121211"/>
+      <stop offset="100%" stop-color="#1B1B19"/>
+    </linearGradient>
+    <linearGradient id="g-acc" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F0642B"/>
+      <stop offset="100%" stop-color="#D9480F"/>
+    </linearGradient>
+    <linearGradient id="g-tile" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#262623"/>
+      <stop offset="100%" stop-color="#121211"/>
+    </linearGradient>
+    <linearGradient id="g-scan" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F0642B" stop-opacity="0"/>
+      <stop offset="80%" stop-color="#F0642B" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#F0642B" stop-opacity="0.55"/>
+    </linearGradient>
+    <radialGradient id="g-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#F0642B" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#F0642B" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="g-dots" width="26" height="26" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#FFFFFF" fill-opacity="0.035"/>
+    </pattern>
+    <filter id="g-shadow" x="-12%" y="-12%" width="124%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+    <rect x="1" y="1" width="998" height="418" rx="24" fill="url(#g-bg)" stroke="#343430" stroke-width="1.5"/>
+    <rect x="28" y="23" width="5" height="23" rx="2.5" fill="#F0642B"/>
+    <text x="44" y="42" font-size="20" font-weight="700" fill="#F4F3EF">实时工作区 · 会话状态与工具卡片一目了然</text>
+    
+<rect x="660" y="23" width="96" height="28" rx="14" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.8"/>
+<text x="708" y="41" text-anchor="middle" font-size="12" font-weight="600" fill="#F0642B">SSE 实时推送</text>
+<rect x="766" y="23" width="100" height="28" rx="14" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.8"/>
+<text x="816" y="41" text-anchor="middle" font-size="12" font-weight="600" fill="#F0642B">中文动作摘要</text>
+<rect x="876" y="23" width="96" height="28" rx="14" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)" stroke-width="0.8"/>
+<text x="924" y="41" text-anchor="middle" font-size="12" font-weight="600" fill="#F0642B">真实 Diff</text>
+
+      <rect x="28" y="66" width="284" height="326" rx="16" fill="#1E1E1C" stroke="#464640" filter="url(#g-shadow)"/>
+      <text x="46" y="95" font-size="13.5" font-weight="700" fill="#F4F3EF">会话列表</text>
+      <text x="294" y="95" text-anchor="end" font-size="11" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#F0642B">● live</text>
+    
+<rect x="40" y="108" width="260" height="56" rx="10" fill="rgba(240,100,43,0.13)" stroke="rgba(240,100,43,0.42)"/>
+<text x="80" y="132" font-size="13" font-weight="600" fill="#F4F3EF">桌面巡检与构建</text>
+<text x="80" y="151" font-size="11" fill="#A6A39B">工作站 · FreeHand</text>
+<g><animateTransform attributeName="transform" type="rotate" from="0 61 136" to="360 61 136" dur="1.3s" repeatCount="indefinite"/><circle cx="61" cy="136" r="7.5" fill="none" stroke="#F0642B" stroke-opacity="0.2" stroke-width="2.4"/><circle cx="61" cy="136" r="7.5" fill="none" stroke="#F0642B" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="33.93 13.19"/></g>
+<text x="286" y="140" text-anchor="end" font-size="11" font-weight="600" fill="#F0642B">运行中</text>
+<rect x="40" y="174" width="260" height="56" rx="10" fill="#252523" stroke="#343430"/>
+<text x="80" y="198" font-size="13" font-weight="600" fill="#F4F3EF">依赖安全升级</text>
+<text x="80" y="217" font-size="11" fill="#A6A39B">云服务器 · 经典引擎</text>
+<g opacity="1"><animate attributeName="opacity" values="1;1;0;0;1;1" keyTimes="0;0.3542;0.3708;0.9792;0.9958;1" dur="12s" repeatCount="indefinite" /><g><animateTransform attributeName="transform" type="rotate" from="0 61 202" to="360 61 202" dur="1.3s" repeatCount="indefinite"/><circle cx="61" cy="202" r="7.5" fill="none" stroke="#F0642B" stroke-opacity="0.2" stroke-width="2.4"/><circle cx="61" cy="202" r="7.5" fill="none" stroke="#F0642B" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="33.93 13.19"/></g></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.375;0.3917;0.9542;0.9708;1" dur="12s" repeatCount="indefinite" /><circle cx="61" cy="202" r="8" fill="#6FD39B" fill-opacity="0.16"/><path d="M57.4 202 l2.3 2.6 l4.4 -4.8" fill="none" stroke="#6FD39B" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></g>
+<text x="286" y="206" text-anchor="end" font-size="11" font-weight="600" fill="#F0642B"><animate attributeName="opacity" values="1;1;0;0;1;1" keyTimes="0;0.3542;0.3708;0.9792;0.9958;1" dur="12s" repeatCount="indefinite" />运行中</text>
+<text x="286" y="206" text-anchor="end" font-size="11" font-weight="600" fill="#6FD39B"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.375;0.3917;0.9542;0.9708;1" dur="12s" repeatCount="indefinite" />已完成</text>
+<rect x="40" y="240" width="260" height="56" rx="10" fill="#252523" stroke="#343430"/>
+<text x="80" y="264" font-size="13" font-weight="600" fill="#F4F3EF">夜间备份校验</text>
+<text x="80" y="283" font-size="11" fill="#A6A39B">NAS · 后台任务</text>
+<g opacity="1"><animate attributeName="opacity" values="1;1;0;0;1;1" keyTimes="0;0.4333;0.45;0.9792;0.9958;1" dur="12s" repeatCount="indefinite" /><circle cx="61" cy="268" r="4" fill="#76736C"/></g>
+<g opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.4542;0.4708;0.9542;0.9708;1" dur="12s" repeatCount="indefinite" /><g><animateTransform attributeName="transform" type="rotate" from="0 61 268" to="360 61 268" dur="1.3s" repeatCount="indefinite"/><circle cx="61" cy="268" r="7.5" fill="none" stroke="#F0642B" stroke-opacity="0.2" stroke-width="2.4"/><circle cx="61" cy="268" r="7.5" fill="none" stroke="#F0642B" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="33.93 13.19"/></g></g>
+<text x="286" y="272" text-anchor="end" font-size="11" font-weight="600" fill="#A6A39B"><animate attributeName="opacity" values="1;1;0;0;1;1" keyTimes="0;0.4333;0.45;0.9792;0.9958;1" dur="12s" repeatCount="indefinite" />空闲</text>
+<text x="286" y="272" text-anchor="end" font-size="11" font-weight="600" fill="#F0642B"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.4542;0.4708;0.9542;0.9708;1" dur="12s" repeatCount="indefinite" />运行中</text>
+<rect x="40" y="306" width="260" height="56" rx="10" fill="#252523" stroke="#343430"/>
+<text x="80" y="330" font-size="13" font-weight="600" fill="#F4F3EF">日志归档报告</text>
+<text x="80" y="349" font-size="11" fill="#A6A39B">工作站 · 已完成</text>
+<circle cx="61" cy="334" r="8" fill="#6FD39B" fill-opacity="0.16"/><path d="M57.4 334 l2.3 2.6 l4.4 -4.8" fill="none" stroke="#6FD39B" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="286" y="338" text-anchor="end" font-size="11" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#A6A39B">12.4s</text>
+<text x="46" y="383" font-size="11.5" fill="#A6A39B">网页 · 微信 · 后台任务状态实时同步</text>
+<rect x="328" y="66" width="644" height="326" rx="16" fill="#1E1E1C" stroke="#464640" filter="url(#g-shadow)"/>
+
+      <rect x="344" y="84" width="612" height="54" rx="11" fill="#252523" stroke="#343430"/>
+      <rect x="356" y="97" width="28" height="28" rx="8" fill="rgba(240,100,43,0.13)"/>
+      <g transform="translate(362,103) scale(0.6667)"><rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="#F0642B" stroke-width="1.9"/><path d="M3 9h18" stroke="#F0642B" stroke-width="1.8"/><circle cx="6.5" cy="6.5" r=".9" fill="#F0642B"/><circle cx="9.3" cy="6.5" r=".9" fill="#F0642B"/></g>
+      <text x="396" y="115" font-size="14" font-weight="700" fill="#F4F3EF">打开网页</text>
+      <text x="484" y="114" font-size="12" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#A6A39B">https://example.com/docs</text>
+      <text x="842" y="114" text-anchor="end" font-size="11.5" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#A6A39B">1.24s</text>
+      <rect x="854" y="97" width="68" height="28" rx="14" fill="rgba(111,211,155,0.12)"/>
+      <text x="888" y="115" text-anchor="middle" font-size="11.5" font-weight="600" fill="#6FD39B">✓ 成功</text>
+      <path d="M932 109 l5 5 l5 -5" fill="none" stroke="#A6A39B" stroke-width="1.8" stroke-linecap="round"/>
+    
+
+      <rect x="344" y="148" width="612" height="54" rx="11" fill="#252523" stroke="#343430"/>
+      <rect x="356" y="161" width="28" height="28" rx="8" fill="rgba(240,100,43,0.13)"/>
+      <g transform="translate(362,167) scale(0.6667)"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="#F0642B" stroke-width="2"/><path d="M15.5 15.5L20.5 20.5" stroke="#F0642B" stroke-width="2.2" stroke-linecap="round"/></g>
+      <text x="396" y="179" font-size="14" font-weight="700" fill="#F4F3EF">搜索内容</text>
+      <text x="484" y="178" font-size="12" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#A6A39B">timeout · src/</text>
+      <g opacity="1">
+        <animate attributeName="opacity" values="1;1;0;0;1;1" keyTimes="0;0.4375;0.4542;0.9792;0.9958;1" dur="12s" repeatCount="indefinite" />
+        <rect x="770" y="161" width="78" height="28" rx="8" fill="none" stroke="#F48781" stroke-opacity="0.6"/>
+        <text x="809" y="179" text-anchor="middle" font-size="11.5" font-weight="600" fill="#F48781">■ 终止</text>
+        <text x="880" y="178" font-size="11.5" font-weight="600" fill="#F0642B">执行中</text>
+        <g><animateTransform attributeName="transform" type="rotate" from="0 866 175" to="360 866 175" dur="1s" repeatCount="indefinite"/><circle cx="866" cy="175" r="5.5" fill="none" stroke="#F0642B" stroke-opacity="0.2" stroke-width="1.8"/><circle cx="866" cy="175" r="5.5" fill="none" stroke="#F0642B" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="24.88 9.68"/></g>
+      </g>
+      <g opacity="0">
+        <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.4583;0.475;0.9542;0.9708;1" dur="12s" repeatCount="indefinite" />
+        <text x="842" y="178" text-anchor="end" font-size="11.5" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#A6A39B">0.38s</text>
+        <rect x="854" y="161" width="68" height="28" rx="14" fill="rgba(111,211,155,0.12)"/>
+        <text x="888" y="179" text-anchor="middle" font-size="11.5" font-weight="600" fill="#6FD39B">✓ 成功</text>
+      </g>
+      <path d="M932 173 l5 5 l5 -5" fill="none" stroke="#A6A39B" stroke-width="1.8" stroke-linecap="round"/>
+    
+
+      <rect x="344" y="212" width="612" height="56" rx="11" fill="#252523" stroke="#343430">
+        <animate attributeName="height" values="56;56;166;166;56;56" keyTimes="0;0.2;0.2667;0.9333;0.9875;1" dur="12s" repeatCount="indefinite" />
+      </rect>
+      <rect x="356" y="226" width="28" height="28" rx="8" fill="rgba(240,100,43,0.13)"/>
+      <g transform="translate(362,232) scale(0.6667)"><path d="M4 20l4.2-1L19.5 7.7a1.8 1.8 0 0 0 0-2.5l-.7-.7a1.8 1.8 0 0 0-2.5 0L5 15.8 4 20z" fill="none" stroke="#F0642B" stroke-width="1.8" stroke-linejoin="round"/></g>
+      <text x="396" y="243" font-size="14" font-weight="700" fill="#F4F3EF">编辑文件</text>
+      <text x="484" y="242" font-size="12" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#A6A39B">web/scripts/build.ts</text>
+      <text x="766" y="242" font-size="12" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" font-weight="700" text-anchor="end" fill="#6FD39B">+8</text>
+      <text x="786" y="242" font-size="12" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" font-weight="700" text-anchor="end" fill="#F48781">-2</text>
+      <text x="842" y="242" text-anchor="end" font-size="11.5" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#A6A39B">1.06s</text>
+      <rect x="854" y="226" width="68" height="28" rx="14" fill="rgba(111,211,155,0.12)"/>
+      <text x="888" y="244" text-anchor="middle" font-size="11.5" font-weight="600" fill="#6FD39B">✓ 成功</text>
+      <g>
+        <animateTransform attributeName="transform" type="rotate" values="0 937 240;0 937 240;180 937 240;180 937 240;0 937 240" keyTimes="0;0.2;0.2667;0.95;1" dur="12s" repeatCount="indefinite"/>
+        <path d="M932 235 l5 5 l5 -5" fill="none" stroke="#A6A39B" stroke-width="1.8" stroke-linecap="round"/>
+      </g>
+      <g opacity="0">
+        <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.2417;0.2833;0.9042;0.9292;1" dur="12s" repeatCount="indefinite" />
+        <line x1="356" y1="267" x2="944" y2="267" stroke="#343430"/>
+        <text x="358" y="289" font-size="11" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#A6A39B">fs.edit · 真实输出</text>
+        <text x="486" y="289" font-size="11" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#76736C">@@ -12,3 +12,4 @@</text>
+        <rect x="356" y="298" width="588" height="30" rx="5" fill="rgba(244,135,129,0.11)"/>
+        <text x="368" y="318" font-size="12.5" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#F48781">- const timeout = 3000;</text>
+        <rect x="356" y="332" width="588" height="30" rx="5" fill="rgba(111,211,155,0.12)"/>
+        <text x="368" y="352" font-size="12.5" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" fill="#6FD39B">+ const timeout = 15000;</text>
+      </g>
+    </svg>

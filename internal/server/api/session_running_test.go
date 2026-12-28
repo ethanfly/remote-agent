@@ -343,8 +343,13 @@ func TestSessionRunningStatus(t *testing.T) {
 		if code, raw = doJSON(t, hc, http.MethodDelete, ts.URL+"/api/v1/sessions/"+bobSession.ID, aliceTok, nil); code != http.StatusConflict {
 			t.Fatalf("delete during run: %d %s", code, raw)
 		}
-		if code, raw = doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/sessions/"+bobSession.ID+"/messages", aliceTok, map[string]string{"content": "again"}); code != http.StatusConflict {
-			t.Fatalf("duplicate send: %d %s", code, raw)
+		// Live send during a web turn is accepted into pending queue/steer (not a duplicate lock),
+		// and stopping the turn clears it without emitting a second session_running cycle.
+		if code, raw = doJSON(t, hc, http.MethodPost, ts.URL+"/api/v1/sessions/"+bobSession.ID+"/messages", aliceTok, map[string]string{"content": "again", "mode": "queue"}); code != http.StatusAccepted || !strings.Contains(string(raw), `"mode":"queue"`) {
+			t.Fatalf("live queue send: %d %s", code, raw)
+		}
+		if code, raw = doJSON(t, hc, http.MethodGet, ts.URL+"/api/v1/sessions/"+bobSession.ID, bobTok, nil); code != http.StatusOK || !strings.Contains(string(raw), "again") {
+			t.Fatalf("pending input missing from detail: %d %s", code, raw)
 		}
 		assertNoEvent(t, bobEvents)
 		assertNoEvent(t, aliceEvents)
@@ -367,6 +372,9 @@ func TestSessionRunningStatus(t *testing.T) {
 		code, detail = doJSON(t, hc, http.MethodGet, ts.URL+"/api/v1/sessions/"+bobSession.ID, bobTok, nil)
 		if code != http.StatusOK || !strings.Contains(string(detail), `"turn_active":false`) {
 			t.Fatalf("detail after stop: %d %s", code, detail)
+		}
+		if strings.Contains(string(detail), `"content":"again"`) || !strings.Contains(string(detail), `"pending_inputs":[]`) {
+			t.Fatalf("queued item must be cleared on stop: %s", detail)
 		}
 	})
 

@@ -82,12 +82,13 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		d.Status = "offline"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"session":     cs,
-		"device":      d,
-		"turn_active": s.coord.TurnActive(cs.ID),
-		"next_cursor": next,
-		"messages":    msgs,
-		"tool_calls":  calls,
+		"session":        cs,
+		"device":         d,
+		"turn_active":    s.coord.TurnActive(cs.ID),
+		"pending_inputs": s.coord.PendingInputs(cs.ID),
+		"next_cursor":    next,
+		"messages":       msgs,
+		"tool_calls":     calls,
 	})
 }
 

@@ -72,6 +72,13 @@ import { saveBlobDownload } from './toolRunner'
 import { describeToolCall, extractToolDiff, formatToolDuration } from './toolDisplay'
 import { ToolIcon } from './ToolIcon'
 import { nextClientVersion } from './releaseVersion'
+import {
+  attachmentCountOf,
+  isSlashCommandPrompt,
+  normalizeLiveInputMode,
+  pendingInputModeLabel,
+  pendingInputStatusLabel,
+} from './liveInput'
 import type {
   AgentRelease,
   AgentReleases,
@@ -84,6 +91,7 @@ import type {
   DevicePolicy,
   DeviceRole,
   InputGrant,
+  LiveInputMode,
   Message,
   Meta,
   ModelProfile,
@@ -275,6 +283,31 @@ export default function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [calls, setCalls] = useState<ToolCallRecord[]>([])
   const [agentBusy, setAgentBusy] = useState<{ active: boolean; label: string }>({ active: false, label: '' })
+  const [inputMode, setInputModeState] = useState<LiveInputMode>('steer')
+  useEffect(() => {
+    if (!user?.id) return
+    const uid = user.id
+    let cancelled = false
+    const local = readUiPrefs(uid).inputMode
+    if (local) setInputModeState(local)
+    api.getChatInputPrefs().then((r) => {
+      if (cancelled) return
+      const m = normalizeLiveInputMode(r.input_mode)
+      setInputModeState(m)
+      writeUiPrefs(uid, { inputMode: m })
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [user?.id])
+  const changeInputMode = useCallback(async (next: LiveInputMode): Promise<LiveInputMode> => {
+    const m = normalizeLiveInputMode(next)
+    setInputModeState(m)
+    if (user?.id) writeUiPrefs(user.id, { inputMode: m })
+    const r = await api.updateChatInputPrefs(m)
+    const confirmed = normalizeLiveInputMode(r.input_mode)
+    setInputModeState(confirmed)
+    writeUiPrefs(user?.id || '', { inputMode: confirmed })
+    return confirmed
+  }, [user?.id])
   const [memoryHint, setMemoryHint] = useState<string>('')
   const [approvals, setApprovals] = useState<Approval[]>([])
   const [audit, setAudit] = useState<ToolCallRecord[]>([])
@@ -741,6 +774,8 @@ export default function App() {
             messages={messages}
             calls={calls}
             agentBusy={agentBusy}
+            inputMode={inputMode}
+            onInputModeChange={changeInputMode}
             setAgentBusy={setAgentBusy}
             setMessages={setMessages}
             memoryHint={memoryHint}
@@ -808,6 +843,8 @@ export default function App() {
                 <SettingsView
                   user={user}
                   theme={theme}
+                  inputMode={inputMode}
+                  onInputModeChange={changeInputMode}
                   onToggleTheme={toggleTheme}
                   onUserChange={setUser}
                   onLogout={async () => { await api.logout(); setUser(null) }}
@@ -1105,6 +1142,8 @@ function ConsoleView({
   messages,
   calls,
   agentBusy,
+  inputMode,
+  onInputModeChange,
   setAgentBusy,
   setMessages,
   memoryHint,
@@ -1129,6 +1168,8 @@ function ConsoleView({
   messages: Message[]
   calls: ToolCallRecord[]
   agentBusy: { active: boolean; label: string }
+  inputMode: LiveInputMode
+  onInputModeChange: (mode: LiveInputMode) => Promise<LiveInputMode>
   setAgentBusy: React.Dispatch<React.SetStateAction<{ active: boolean; label: string }>>
   setMessages: React.Dispatch<React.SetStateAction<Message[]>>
   memoryHint: string
@@ -1216,6 +1257,10 @@ function ConsoleView({
   const [backupId, setBackupId] = useState('')
   useEffect(() => setBackupId(''), [activeSessionId, selectedModelId])
   const [sending, setSending] = useState(false)
+  const [pendingBusyIds, setPendingBusyIds] = useState<string[]>([])
+  const [clearingPending, setClearingPending] = useState(false)
+  const [stoppingTurn, setStoppingTurn] = useState(false)
+  const [modeSaving, setModeSaving] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [previewAtt, setPreviewAtt] = useState<Attachment | null>(null)
   const [showMobileSessions, setShowMobileSessions] = useState(false)
@@ -1490,9 +1535,71 @@ function ConsoleView({
     })
   }
 
+  const pendingInputs = history.pendingInputs || []
+
+  const changeLiveInputMode = async (next: LiveInputMode) => {
+    const target = normalizeLiveInputMode(next)
+    if (target === inputMode) return
+    setModeSaving(true)
+    try {
+      await onInputModeChange(target)
+    } catch (err) {
+      flash('保存运行中发送方式失败：' + (err as Error).message, 'err')
+    } finally {
+      setModeSaving(false)
+    }
+  }
+
+  const cancelOnePending = async (inputId: string) => {
+    if (!activeSessionId || pendingBusyIds.includes(inputId)) return
+    setPendingBusyIds(prev => [...prev, inputId])
+    try {
+      const r = await api.cancelPendingInput(activeSessionId, inputId)
+      if (!r.removed && r.delivered) {
+        flash('该条引导已被模型读取，无法撤回', 'info')
+      }
+    } catch (err) {
+      flash('撤回失败：' + (err as Error).message, 'err')
+    } finally {
+      setPendingBusyIds(prev => prev.filter(id => id !== inputId))
+    }
+  }
+
+  const clearAllPending = async () => {
+    if (!activeSessionId || clearingPending || pendingInputs.length === 0) return
+    setClearingPending(true)
+    try {
+      const r = await api.clearPendingInputs(activeSessionId)
+      if (r.cleared > 0) flash(`已清空 ${r.cleared} 条待发消息`, 'ok')
+    } catch (err) {
+      flash('清空待发失败：' + (err as Error).message, 'err')
+    } finally {
+      setClearingPending(false)
+    }
+  }
+
+  const handleStopTurn = async () => {
+    if (!activeSessionId || stoppingTurn) return
+    setStoppingTurn(true)
+    try {
+      const { cancelled } = await api.stopTurn(activeSessionId)
+      if (!cancelled) setAgentBusy({ active: false, label: '' })
+      else flash('已请求停止：当前轮结束并清空待发消息', 'info')
+    } catch (err) {
+      flash((err as Error).message, 'err')
+    } finally {
+      setStoppingTurn(false)
+    }
+  }
+
   const submitChat = async (text: string) => {
     const clean = text.trim()
-    if (sending || configLocked || !targetReady) return
+    const liveSend = agentBusy.active && Boolean(activeSessionId)
+    // Config locks only block starting a new turn, never appending live steer/queue input.
+    const blocked = liveSend
+      ? (device?.my_role === 'viewer' || Boolean(activeSessionId && !activeSession))
+      : configLocked
+    if (sending || blocked || !targetReady) return
     if (uploadingCount > 0) {
       flash('附件仍在上传中，请稍候...', 'info')
       return
@@ -1512,6 +1619,33 @@ function ConsoleView({
     const attMeta: Attachment[] = readyAtts.map((p) => p.attachment!)
     const optimisticId = `opt-${Date.now()}`
     const displayText = clean || (attMeta.some((a) => a.kind === 'image') ? '请查看我上传的图片。' : '请查看我上传的文件。')
+    if (liveSend && activeSessionId) {
+      const effectiveMode: LiveInputMode = isSlashCommandPrompt(displayText) ? 'queue' : inputMode
+      try {
+        const res = await api.postMessage(activeSessionId, displayText, selectedModelId || undefined, attIds, undefined, undefined, {
+          agent_engine: engineChoice,
+          bash_target: targetChoice,
+          mode: effectiveMode,
+        })
+        pendingAtts.forEach((p) => { if (p.previewUrl) URL.revokeObjectURL(p.previewUrl) })
+        setPendingAtts([])
+        rawFilesRef.current.clear()
+        setPrompt('')
+        if (res.queued) {
+          if (res.mode === 'queue') {
+            flash(effectiveMode === 'queue' && effectiveMode !== inputMode ? '斜杠指令已自动转为排队，将在本轮结束后执行' : '已加入排队，本轮结束后自动执行', 'ok')
+          } else {
+            flash('已发送引导，将在当前步骤结束后注入对话', 'ok')
+          }
+        }
+      } catch (err) {
+        // Keep draft, attachments and running busy indicator intact on enqueue failure.
+        flash((err as Error).message, 'err')
+      } finally {
+        setSending(false)
+      }
+      return
+    }
     try {
       const sid = await ensureSession()
       const optMsg: Message = {
@@ -1592,7 +1726,8 @@ function ConsoleView({
     : !device.capabilities?.includes('terminal.v1') ? '设备不支持交互终端' : ''
   const modelItems = models.map(m => ({ value: m.id, label: m.name, hint: [m.endpoint_name || m.provider, m.model].join(' · '), badge: m.is_default ? '默认' : undefined }))
   const targetReady = device.status !== 'revoked' && (sandboxSelected || (device.status === 'online' && !device.paused))
-  const canSend = !configLocked && !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && targetReady
+  const canSend = !(agentBusy.active ? (device?.my_role === 'viewer' || Boolean(activeSessionId && !activeSession)) : configLocked)
+    && !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && targetReady
 
   return (
     <div
@@ -2028,6 +2163,53 @@ function ConsoleView({
             }}
           />
 
+          {pendingInputs.length > 0 && (
+            <div className="pending-inputs" role="region" aria-label="待发与排队消息">
+              <div className="pending-inputs-head">
+                <span className="pending-inputs-title">
+                  <IconList size={13} /> 待发消息 <b>{pendingInputs.length}</b>
+                  <span className="pending-inputs-hint">（尚未写入历史，撤回后不再执行）</span>
+                </span>
+                <button
+                  type="button"
+                  className="pending-clear-btn"
+                  disabled={clearingPending || !activeSessionId}
+                  onClick={() => void clearAllPending()}
+                >
+                  {clearingPending ? '清空中…' : '清空待发'}
+                </button>
+              </div>
+              <ul className="pending-inputs-list">
+                {pendingInputs.map((it) => {
+                  const attCount = attachmentCountOf(it)
+                  const busy = pendingBusyIds.includes(it.id)
+                  return (
+                    <li key={it.id} className={`pending-input-item is-${it.mode}`}>
+                      <span className={`pill ${it.mode === 'steer' ? 'pill-accent' : 'pill-low'}`}>{pendingInputModeLabel(it.mode)}</span>
+                      <span className={`pending-status st-${it.status}`}>{pendingInputStatusLabel(it)}</span>
+                      <span className="pending-text" title={it.content}>{it.content}</span>
+                      {attCount > 0 && (
+                        <span className="pending-att" title={`${attCount} 个附件`}>
+                          <IconPaperclip size={11} />{attCount}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="pending-cancel-btn"
+                        title={it.status === 'steering' ? '撤回（若模型已读取则无法撤回）' : '撤回此条待发消息'}
+                        aria-label={`撤回待发消息：${it.content.slice(0, 30)}`}
+                        disabled={busy || !activeSessionId}
+                        onClick={() => void cancelOnePending(it.id)}
+                      >
+                        <IconX size={13} />
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+          )}
+
           {mode === 'chat' ? (
             <form
               className="composer-box"
@@ -2050,11 +2232,15 @@ function ConsoleView({
                 className="composer-input"
                 rows={1}
                 placeholder={
-                  sandboxSelected
-                    ? `在服务端隔离沙箱中执行任务，或输入 /context、/compact、/clear`
-                    : device.status !== 'online'
-                      ? `${device.name} 当前离线，请先启动电脑端 agentd...`
-                      : `给 ${device.name} 下达任务或输入 /context、/compact、/clear`
+                  agentBusy.active
+                    ? (inputMode === 'queue'
+                      ? '当前任务执行中 · 继续输入将排队，本轮结束后自动执行…'
+                      : '当前任务执行中 · 继续输入引导，当前步骤结束后注入对话…')
+                    : sandboxSelected
+                      ? `在服务端隔离沙箱中执行任务，或输入 /context、/compact、/clear`
+                      : device.status !== 'online'
+                        ? `${device.name} 当前离线，请先启动电脑端 agentd...`
+                        : `给 ${device.name} 下达任务或输入 /context、/compact、/clear`
                 }
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
@@ -2118,25 +2304,51 @@ function ConsoleView({
                       disabled={configLocked || sending} onChange={setBackupId} title="主模型失败时使用备用模型重试，发送时确认"
                       items={[{value:'', label:'不启用', hint:'本次只使用主模型'}, ...modelItems.filter(m => m.value !== selectedModelId)]} />
                   )}
+
+                  <Choice
+                    label="运行中发送方式"
+                    above
+                    className={`live-mode-choice ${inputMode === 'steer' ? 'live-steer' : 'live-queue'}`}
+                    icon={<IconSend size={13} />}
+                    value={inputMode}
+                    disabled={modeSaving || device?.my_role === 'viewer'}
+                    onChange={(v) => void changeLiveInputMode(v as LiveInputMode)}
+                    title="AI 执行中继续发送的行为（自动保存到账号设置）：引导 = 当前步骤结束后注入；排队 = 本轮结束后依次执行"
+                    items={[
+                      { value: 'steer', label: '引导对话', hint: '当前步骤结束后注入正在进行的对话', badge: inputMode === 'steer' ? '当前' : undefined },
+                      { value: 'queue', label: '排队执行', hint: '本轮结束后按顺序作为下一轮执行', badge: inputMode === 'queue' ? '当前' : undefined },
+                    ]}
+                  />
                 </div>
 
-                {agentBusy.active ? (
-                  <button type="button" className="btn btn-danger" disabled={sending || !activeSessionId}
-                    onClick={() => api.stopTurn(activeSessionId).then(({ cancelled }) => {
-                      if (!cancelled) setAgentBusy({ active: false, label: '' })
-                    }).catch(err => flash(err.message, 'err'))}>
-                    停止
+                <div className="composer-actions">
+                  {agentBusy.active && (
+                    <button
+                      type="button"
+                      className="btn btn-danger composer-stop-btn"
+                      disabled={stoppingTurn || !activeSessionId}
+                      title="停止当前轮并清空所有待发消息"
+                      onClick={() => void handleStopTurn()}
+                    >
+                      <IconStop size={13} />
+                      <span>{stoppingTurn ? '停止中' : '停止'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    className={`send-btn ${canSend ? 'ready' : ''}`}
+                    disabled={!canSend}
+                    title={
+                      uploadingCount > 0
+                        ? '附件上传中...'
+                        : agentBusy.active
+                          ? `发送（${isSlashCommandPrompt(prompt) ? '斜杠指令自动排队' : inputMode === 'steer' ? '引导当前对话' : '排队执行'}，Enter）`
+                          : '发送 (Enter)'
+                    }
+                  >
+                    {uploadingCount > 0 || sending ? <IconRefresh size={17} className="spin" /> : <IconArrowUp size={19} />}
                   </button>
-                ) : (
-                <button
-                  type="submit"
-                  className={`send-btn ${canSend ? 'ready' : ''}`}
-                  disabled={!canSend}
-                  title={uploadingCount > 0 ? '附件上传中...' : '发送 (Enter)'}
-                >
-                  {uploadingCount > 0 ? <IconRefresh size={17} className="spin" /> : <IconArrowUp size={19} />}
-                </button>
-                )}
+                </div>
               </div>
             </form>
           ) : (
@@ -2185,7 +2397,9 @@ function ConsoleView({
             </form>
           )}
           <div className="composer-footnote hide-mobile">
-            Enter 发送 · Shift+Enter 换行 · 支持 Ctrl+V 粘贴截图、拖拽文件上传（单文件最大 20MB）
+            {agentBusy.active
+              ? `执行中可继续发送（当前：${isSlashCommandPrompt(prompt) ? '斜杠指令自动排队' : inputMode === 'steer' ? '引导当前对话' : '排队模式'}）· 「停止」会终止当前轮并清空待发 · Enter 发送`
+              : 'Enter 发送 · Shift+Enter 换行 · 支持 Ctrl+V 粘贴截图、拖拽文件上传（单文件最大 20MB）'}
           </div>
         </div>
 
@@ -3731,6 +3945,8 @@ function AuditView({ devices, audit, setAudit }: { devices: Device[]; audit: Too
 function SettingsView({
   user,
   theme,
+  inputMode,
+  onInputModeChange,
   onToggleTheme,
   onUserChange,
   onLogout,
@@ -3738,6 +3954,8 @@ function SettingsView({
 }: {
   user: User
   theme: Theme
+  inputMode: LiveInputMode
+  onInputModeChange: (mode: LiveInputMode) => Promise<LiveInputMode>
   onToggleTheme: () => void
   onUserChange: (u: User) => void
   onLogout: () => void
@@ -3746,6 +3964,7 @@ function SettingsView({
   const [secret, setSecret] = useState('')
   const [uri, setUri] = useState('')
   const [code, setCode] = useState('')
+  const [inputModeSaving, setInputModeSaving] = useState(false)
   const [users, setUsers] = useState<User[]>([])
   const [newUser, setNewUser] = useState({ username: '', display_name: '', password: '', role: 'user' as 'user' | 'admin' })
 
@@ -3777,6 +3996,49 @@ function SettingsView({
             {theme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />} 切换为{theme === 'dark' ? '浅色' : '深色'}
           </button>
         </label>
+      </div>
+
+      <div className="card settings-live-input-card">
+        <div className="row-between" style={{ marginBottom: 6, flexWrap: 'wrap', gap: 8 }}>
+          <div className="card-title">运行中发送方式</div>
+          <span className={`pill ${inputMode === 'steer' ? 'pill-accent' : 'pill-low'}`}>
+            当前：{inputMode === 'steer' ? '引导当前对话' : '排队模式'}
+          </span>
+        </div>
+        <div className="muted">AI 正在执行任务时，允许继续发送消息补充要求或安排后续步骤。偏好按账号保存在服务器上，输入框工具栏也可直接切换。</div>
+        <div className="settings-mode-row">
+          <Choice
+            label="运行中发送方式"
+            value={inputMode}
+            disabled={inputModeSaving}
+            onChange={(v) => {
+              const next = normalizeLiveInputMode(v)
+              if (next === inputMode || inputModeSaving) return
+              setInputModeSaving(true)
+              onInputModeChange(next)
+                .then(() => flash(next === 'steer' ? '已切换为「引导当前对话」' : '已切换为「排队模式」'))
+                .catch((err) => flash('保存失败：' + (err as Error).message, 'err'))
+                .finally(() => setInputModeSaving(false))
+            }}
+            items={[
+              { value: 'steer', label: '引导当前对话（steer）', hint: '不打断正在执行的工具，当前步骤结束、下次模型调用前注入' },
+              { value: 'queue', label: '排队模式（queue）', hint: '消息排队等待，当前轮次结束后自动作为下一轮依次执行' },
+            ]}
+          />
+        </div>
+        <div className="settings-mode-grid">
+          <div className={`settings-mode-option ${inputMode === 'steer' ? 'active' : ''}`}>
+            <div className="settings-mode-head"><IconSend size={14} /> 引导当前对话</div>
+            <p>适合临时补充约束、纠正方向或追加小要求。不会打断正在运行的工具；引导消息在下一步模型调用前进入上下文，最多保留 20 条待发。</p>
+          </div>
+          <div className={`settings-mode-option ${inputMode === 'queue' ? 'active' : ''}`}>
+            <div className="settings-mode-head"><IconList size={14} /> 排队模式</div>
+            <p>适合安排连贯的多步任务。每轮完整回答结束后再自动执行下一条；`/compact`、`/context`、`/clear` 与大段文本会自动按排队处理。</p>
+          </div>
+        </div>
+        <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+          提示：运行中点击「停止」会终止当前轮并清空全部待发消息；微信、定时任务等非网页入口仍保持单轮锁，不会进入网页排队。
+        </div>
       </div>
 
       {user.role === 'admin' && <ExecutionSettings flash={flash} />}

@@ -359,9 +359,13 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 	if code != http.StatusForbidden {
 		t.Fatalf("unrelated user stop %d", code)
 	}
-	code, _ = doJSON(t, hc, http.MethodPost, endpoint+"/messages", tok, map[string]any{"content": "duplicate"})
-	if code != http.StatusConflict {
-		t.Fatalf("concurrent turn %d", code)
+	code, body = doJSON(t, hc, http.MethodPost, endpoint+"/messages", tok, map[string]any{"content": "duplicate", "mode": "steer"})
+	if code != http.StatusAccepted || !strings.Contains(string(body), `"queued":true`) {
+		t.Fatalf("live steer turn %d %s", code, string(body))
+	}
+	code, detail = doJSON(t, hc, http.MethodGet, endpoint, tok, nil)
+	if code != http.StatusOK || !strings.Contains(string(detail), "duplicate") || !strings.Contains(string(detail), "pending_inputs") {
+		t.Fatalf("pending input not visible in detail: %d %s", code, detail)
 	}
 	code, _ = doJSON(t, hc, http.MethodPost, endpoint+"/stop", tok, nil)
 	if code != http.StatusOK {
@@ -376,6 +380,10 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 	_, detail = doJSON(t, hc, http.MethodGet, endpoint, tok, nil)
 	if bytes.Count(detail, []byte("已生成部分")) != 1 || !containsAll(string(detail), "已停止") {
 		t.Fatal(string(detail))
+	}
+	// The steer message was still pending when stopped, so it must never be persisted.
+	if strings.Contains(string(detail), `"content":"duplicate"`) {
+		t.Fatalf("stopped pending steer leaked into history: %s", detail)
 	}
 	code, _ = doJSON(t, hc, http.MethodPost, endpoint+"/stop", tok, nil)
 	if code != http.StatusOK {

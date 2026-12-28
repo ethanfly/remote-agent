@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
-import type { Message, ToolCallRecord } from './types'
+import type { Message, PendingInput, ToolCallRecord } from './types'
 import { api } from './api'
 import { connectEvents } from './events'
 import { batchChunks, combineRows, mergeAssistant } from './stream'
+import { parseAgentDoneContinued, parsePendingInputs, parsePendingInputsEvent } from './liveInput'
 
 type Setter<T> = Dispatch<SetStateAction<T>>
 export function useHistory(activeSessionId: string, activeDeviceId: string,
@@ -13,10 +14,12 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
   const [before, setBefore] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [pendingInputs, setPendingInputs] = useState<PendingInput[]>([])
   const [generation, restart] = useState(0)
   const load = useRef<() => void>(() => {})
   useEffect(() => {
     setBefore('')
+    setPendingInputs([])
     setError('')
     setLoading(false)
     if (!activeSessionId) return
@@ -44,6 +47,7 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
         const detail = await api.getSession(activeSessionId, cursor, controller.signal)
         if (controller.signal.aborted) return
         if (!cursor && current === revision) setAgentBusy({ active: !!detail.turn_active, label: 'Agent' })
+        if (!cursor) setPendingInputs(parsePendingInputs(detail.pending_inputs))
         setBefore(detail.next_cursor)
         load.current = () => void refresh(detail.next_cursor)
         setMessages(prev => {
@@ -89,12 +93,22 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
       const d = JSON.parse((e as MessageEvent).data) as { count?: number }
       if (d.count) setMemoryHint(`已召回 ${d.count} 条 OpenViking 记忆`)
     })
-    es.addEventListener('agent_done', () => {
+    es.addEventListener('agent_done', (e) => {
       revision++
       parts.flush()
       chunks.flush()
-      setAgentBusy({ active: false, label: '' })
+      const continued = parseAgentDoneContinued((e as MessageEvent).data || '')
+      if (!continued) {
+        setAgentBusy({ active: false, label: '' })
+      } else {
+        // Chain turn continues with queued follow-ups: keep busy indicator steady.
+        setAgentBusy(cur => cur.active ? cur : { active: true, label: 'Agent' })
+      }
       refreshSessions(activeDeviceId).catch(() => {})
+    })
+    es.addEventListener('pending_inputs', (e) => {
+      const items = parsePendingInputsEvent((e as MessageEvent).data)
+      if (items !== null) setPendingInputs(items)
     })
     es.addEventListener('session_updated', () => {
       refreshSessions(activeDeviceId).catch(() => {})
@@ -142,5 +156,5 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
       parts.cancel()
     }
   }, [activeSessionId, activeDeviceId, refreshSessions, generation, setMessages, setCalls, setAgentBusy, setMemoryHint])
-  return { generation, status, before, loading, error, older: () => load.current(), latest: () => restart(n => n + 1) }
+  return { generation, status, before, loading, error, pendingInputs, older: () => load.current(), latest: () => restart(n => n + 1) }
 }

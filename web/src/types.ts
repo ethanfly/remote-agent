@@ -333,6 +333,22 @@ export interface Attachment {
   thumb_url?: string
 }
 
+export type LiveInputMode = 'steer' | 'queue'
+
+export interface PendingInput {
+  id: string
+  session_id: string
+  mode: LiveInputMode
+  status: string
+  content: string
+  model_id?: string
+  user_id: string
+  username?: string
+  attachment_ids?: string[]
+  attachments?: Attachment[]
+  enqueued_at: number
+}
+
 export interface ModelUsage {
   prompt_tokens?: number
   completion_tokens?: number

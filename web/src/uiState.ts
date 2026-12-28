@@ -2,6 +2,7 @@ export interface UiPrefs {
   deviceId?: string
   sessionId?: string
   modelId?: string
+  inputMode?: 'steer' | 'queue'
 }
 
 interface PrefsStorage {
@@ -34,6 +35,7 @@ export function readUiPrefs(userId: string, storage: PrefsStorage | null = fallb
     if (typeof value?.deviceId === 'string' && value.deviceId) prefs.deviceId = value.deviceId
     if (typeof value?.sessionId === 'string' && value.sessionId) prefs.sessionId = value.sessionId
     if (typeof value?.modelId === 'string' && value.modelId) prefs.modelId = value.modelId
+    if (value?.inputMode === 'steer' || value?.inputMode === 'queue') prefs.inputMode = value.inputMode
     return prefs
   } catch {
     return {}
@@ -51,6 +53,10 @@ export function writeUiPrefs(
     const value = patch[key]
     if (typeof value === 'string' && value) next[key] = value
     else delete next[key]
+  }
+  if ('inputMode' in patch) {
+    if (patch.inputMode === 'steer' || patch.inputMode === 'queue') next.inputMode = patch.inputMode
+    else delete next.inputMode
   }
   if (!userId || !storage) return next
   try {
