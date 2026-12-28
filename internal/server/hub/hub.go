@@ -78,6 +78,7 @@ type agentConn struct {
 // Hub maintains active WSS connections from remote execution daemons and routes
 // tool calls, cancellations, approvals, and policy updates by device_id.
 type Hub struct {
+	terminals    map[string]*TerminalBridge
 	store        *store.Store
 	version      string
 	logger       *slog.Logger
@@ -251,6 +252,15 @@ func (h *Hub) ServeConn(ctx context.Context, device *store.Device, conn *websock
 
 	defer func() {
 		h.mu.Lock()
+		for _, bridge := range h.terminals {
+			if bridge.agent == ac {
+				select {
+				case <-bridge.done:
+				default:
+					close(bridge.done)
+				}
+			}
+		}
 		if cur, ok := h.conns[device.ID]; ok && cur.connID == cid {
 			delete(h.conns, device.ID)
 			// 15-second grace period: cancel immediately if the daemon reconnects.
@@ -341,6 +351,8 @@ func (h *Hub) deviceSnapshotLocked(deviceID string) *store.Device {
 
 func (h *Hub) handleFrame(ctx context.Context, ac *agentConn, f proto.Frame) {
 	switch f.Type {
+	case proto.FrameTerminalEvent:
+		h.terminalEvent(ac, f)
 	case proto.FrameRegister:
 		var reg proto.RegisterPayload
 		if err := json.Unmarshal(f.Payload, &reg); err != nil {

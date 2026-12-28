@@ -54,6 +54,7 @@ export interface DevicePolicy {
   screen_capture_approval?: boolean
   screen_capture_owner_only?: boolean
   agent_center_owner?: string
+  terminal_owner?: string
   allow_remote_input?: boolean
 }
 

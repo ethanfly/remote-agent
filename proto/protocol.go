@@ -163,6 +163,8 @@ type DevicePolicy struct {
 	ScreenCaptureOwnerOnly bool `json:"screen_capture_owner_only"`
 	// AgentCenterOwner binds opt-in to the current device owner. Empty disables probing.
 	AgentCenterOwner string `json:"agent_center_owner,omitempty"`
+	// TerminalOwner allows requests only. Each session still needs local approval.
+	TerminalOwner string `json:"terminal_owner,omitempty"`
 
 	// AllowRemoteInput allows time-boxed remote mouse/keyboard sessions on this
 	// device. Even when true, every input.control call requires an active local

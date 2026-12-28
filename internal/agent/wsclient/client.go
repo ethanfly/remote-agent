@@ -58,14 +58,15 @@ type activeCall struct {
 }
 
 type Client struct {
-	cfg     *config.Config
-	token   string
-	version string
-	guard   *guard.Guard
-	exec    *executor.Executor
-	hooks   Hooks
-	logger  *slog.Logger
-	startAt time.Time
+	terminals terminalSessions
+	cfg       *config.Config
+	token     string
+	version   string
+	guard     *guard.Guard
+	exec      *executor.Executor
+	hooks     Hooks
+	logger    *slog.Logger
+	startAt   time.Time
 
 	paused  atomic.Bool
 	revoked atomic.Bool
@@ -97,16 +98,17 @@ func New(cfg *config.Config, token, version string, g *guard.Guard, ex *executor
 		logger = slog.Default()
 	}
 	return &Client{
-		cfg:     cfg,
-		token:   token,
-		version: version,
-		guard:   g,
-		exec:    ex,
-		hooks:   hooks,
-		logger:  logger,
-		startAt: time.Now(),
-		active:  make(map[string]*activeCall),
-		buffers: make(map[string]*RingBuffer),
+		terminals: terminalSessions{localAll: g != nil && g.AllowAll()},
+		cfg:       cfg,
+		token:     token,
+		version:   version,
+		guard:     g,
+		exec:      ex,
+		hooks:     hooks,
+		logger:    logger,
+		startAt:   time.Now(),
+		active:    make(map[string]*activeCall),
+		buffers:   make(map[string]*RingBuffer),
 	}
 }
 
@@ -136,6 +138,7 @@ func (c *Client) currentStatus() string {
 }
 
 func (c *Client) CancelAll(reason string) {
+	c.terminals.stopAll()
 	c.mu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(c.active))
 	for _, ac := range c.active {
@@ -242,6 +245,10 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	}()
 
 	hostname, _ := os.Hostname()
+	capabilities := c.exec.Capabilities()
+	if c.terminals.localAll && c.hooks.ConfirmLocal != nil && (runtime.GOOS == "windows" || runtime.GOOS == "linux") {
+		capabilities = append(capabilities, proto.TerminalCapability)
+	}
 	regFrame, err := proto.NewFrame(proto.FrameRegister, "", "", 0, proto.RegisterPayload{
 		ProtocolVersion: proto.ProtocolVersion,
 		AgentVersion:    c.version,
@@ -250,7 +257,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		Arch:            runtime.GOARCH,
 		Shell:           c.exec.Shell().Name,
 		AllowedRoots:    c.guard.Roots(),
-		Capabilities:    c.exec.Capabilities(),
+		Capabilities:    capabilities,
 		Paused:          c.paused.Load(),
 	})
 	if err != nil {
@@ -266,6 +273,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	}
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
+	defer c.terminals.stopAll()
 	defer hbCancel()
 	go c.heartbeatLoop(hbCtx, conn)
 
@@ -280,6 +288,10 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		var frame proto.Frame
 		if err := json.Unmarshal(data, &frame); err != nil {
 			c.logger.Warn("invalid frame json", "err", err)
+			continue
+		}
+		if frame.Type == proto.FrameTerminal {
+			c.handleTerminal(hbCtx, frame)
 			continue
 		}
 		c.handleFrame(ctx, frame)
@@ -349,6 +361,7 @@ func (c *Client) handleFrame(ctx context.Context, f proto.Frame) {
 		var reg proto.RegisteredPayload
 		if err := json.Unmarshal(f.Payload, &reg); err == nil {
 			c.guard.SetPolicy(reg.Policy)
+			c.terminals.stopAll()
 			// Only narrow or adopt server roots if local config had none; never let
 			// a compromised server silently expand empty roots to "/" or "C:\".
 			if len(c.guard.Roots()) == 0 && len(reg.AllowedRoots) > 0 {
@@ -389,6 +402,7 @@ func (c *Client) handleFrame(ctx context.Context, f proto.Frame) {
 			c.guard.SetRoots(upd.AllowedRoots)
 			c.logger.Info("updated allowed roots from server", "roots", upd.AllowedRoots)
 		}
+		c.terminals.stopAll()
 		ack, _ := proto.NewFrame(proto.FramePolicyAck, f.ID, "", 0, map[string]bool{"ok": true})
 		_ = c.writeFrame(ctx, ack)
 

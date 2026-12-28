@@ -425,10 +425,12 @@ func scanDevice(sc scanner) (*Device, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(rootsJSON), &d.AllowedRoots)
+	d.storedRoots = rootsJSON
 	if d.AllowedRoots == nil {
 		d.AllowedRoots = []string{}
 	}
 	d.Policy = proto.DefaultDevicePolicy()
+	d.storedPolicy = policyJSON
 	if policyJSON != "" && policyJSON != "{}" {
 		_ = json.Unmarshal([]byte(policyJSON), &d.Policy)
 	}
@@ -538,7 +540,7 @@ func (s *Store) MarkAllDevicesOffline(ctx context.Context) error {
 	return err
 }
 
-func (s *Store) UpdateDeviceConfig(ctx context.Context, id, name string, allowedRoots []string, policy proto.DevicePolicy) error {
+func (s *Store) UpdateDeviceConfig(ctx context.Context, device *Device, name string, allowedRoots []string, policy proto.DevicePolicy, audit *ToolCallRecord) error {
 	if allowedRoots == nil {
 		allowedRoots = []string{}
 	}
@@ -550,11 +552,34 @@ func (s *Store) UpdateDeviceConfig(ctx context.Context, id, name string, allowed
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, s.q(`
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, s.q(`
 		UPDATE devices SET name = ?, allowed_roots_json = ?, policy_json = ?
-		WHERE id = ? AND revoked_at = 0
-	`), name, string(rootsJSON), string(policyJSON), id)
-	return err
+		WHERE id = ? AND owner_id = ? AND policy_json = ? AND allowed_roots_json = ? AND revoked_at = 0
+	`), name, string(rootsJSON), string(policyJSON), device.ID, device.OwnerID, device.storedPolicy, device.storedRoots)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return ErrConflict
+	}
+	if policy.TerminalOwner != device.Policy.TerminalOwner {
+		if audit == nil || audit.DeviceID != device.ID || audit.UserID != device.OwnerID {
+			return ErrConflict
+		}
+		if err := s.insertToolCall(ctx, tx, audit); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RevokeDevice(ctx context.Context, id string, nowMS int64) error {
@@ -858,6 +883,12 @@ func (s *Store) UpdateAttachmentText(ctx context.Context, id, text string) error
 // ---------- Tool Calls (Audit) ----------
 
 func (s *Store) CreateToolCall(ctx context.Context, tc *ToolCallRecord) error {
+	return s.insertToolCall(ctx, s.db, tc)
+}
+
+func (s *Store) insertToolCall(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, tc *ToolCallRecord) error {
 	if tc.CreatedAt == 0 {
 		tc.CreatedAt = time.Now().UnixMilli()
 	}
@@ -865,7 +896,7 @@ func (s *Store) CreateToolCall(ctx context.Context, tc *ToolCallRecord) error {
 	if len(tc.Args) > 0 {
 		argsStr = string(tc.Args)
 	}
-	_, err := s.db.ExecContext(ctx, s.q(`
+	_, err := db.ExecContext(ctx, s.q(`
 		INSERT INTO tool_calls (id, session_id, device_id, user_id, tool, args_json, args_hash, risk_level, status, approval_id, output_text, exit_code, error_text, started_at, finished_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`), tc.ID, tc.SessionID, tc.DeviceID, tc.UserID, tc.Tool, argsStr, tc.ArgsHash, string(tc.RiskLevel), tc.Status, tc.ApprovalID, tc.OutputText, tc.ExitCode, tc.ErrorText, tc.StartedAt, tc.FinishedAt, tc.CreatedAt)

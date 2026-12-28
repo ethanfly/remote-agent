@@ -455,7 +455,7 @@ func runCmd(args []string) {
 			tr.Notify("Remote Agent 屏幕预览", fmt.Sprintf("%s 正在查看此设备的屏幕画面。", by), false)
 		},
 		ConfirmLocal: func(call proto.ToolCallPayload, risk proto.RiskLevel, reason string) bool {
-			if runtime.GOOS == "linux" && call.Tool == proto.AgentInstall {
+			if runtime.GOOS == "linux" && (call.Tool == proto.AgentInstall || call.Tool == proto.TerminalCapability) {
 				return confirmPackage(ctx, reason, call.Args)
 			}
 			if tr == nil || *noTray {

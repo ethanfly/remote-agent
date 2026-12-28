@@ -357,3 +357,18 @@ npm.cmd --prefix web run build、node --test web/*.test.mjs（10 项，含授权
 | Valimart | valimart | valimart.exe / valimart | 待企业管理员核验并签名独立包 |
 
 本地 npm.cmd --prefix web run build、node --test web/*.test.mjs（12 项）、go vet ./... 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录 Go 版本缓存写入被拒。go test ./... 仅 TestScreenCapturePrimary 与 TestEndToEndControlPlaneAndDaemon 因 BitBlt 截屏及 HTTP 502 失败（bin/install-all.log）。仅排除这两项后通过（bin/install-rest.log）。沿用现有策略与审计表，无 DDL，版本元数据留至里程碑。六家真实发行物、真实登录、手机浏览器、Windows 托盘、Linux 桌面、ARM64、PostgreSQL 待验。未内置未经验证的官方版本或下载地址。
+
+## 1.7a 授权交互终端 · 2026-12-28
+
+| 条目 | 实现与验收 | 本地证据及边界 |
+| --- | --- | --- |
+| 所有者授权、策略审计 | 设备设置 → 允许本人申请交互终端，默认关闭。仅支持已授权全目录且开启完全控制的设备。internal/server/api/server.go、internal/store/store.go、proto/protocol.go 保存 terminal_owner。收紧目录或关闭全控清除授权。审计筛选 terminal.policy | TestTerminalPolicyAudit 使用 SQLite 和 HTTP 处理器，覆盖旧配置、管理员代授权拒绝、受限路径、重复保存、策略与目录并发冲突、审计失败回滚。无新表，旧策略缺字段时禁用。沿用当前 1.6.0 版本号，里程碑再更新 |
+| 本机确认、过期、撤销、急停 | cmd/agentd/main.go、internal/agent/wsclient/terminal*.go 要求启动时和当前目录均无限制、全控、所有者匹配。每次新建仍需本机确认，Windows 托盘或 Linux 图形会话 /usr/bin/zenity。远程键鼠授权有效时拒绝申请。最长 5 分钟，另受命令时限限制。暂停、策略变更、设备撤销、守护进程掉线均终止授权 | TestTerminalGrant、TestTerminalEmergencyStop 验证过期、迟到确认、急停及旧进程隔离。TestTerminalDaemon 模拟本机拒绝后允许，再撤销并验证拒绝续连。已启动的独立外部服务不保证随终端退出 |
+| 独立 WS、鉴权、会话审计 | GET /api/v1/devices/{id}/terminal，internal/server/api/terminal.go、internal/server/hub/terminal.go、proto/terminal.go。浏览器同源 Cookie、所有者和策略复核，绑定当前设备连接，设备侧复用已认证通道。每秒及输入输出时复查登录。审计筛选 terminal.session，记录操作与会话 ID，不记录输入输出 | TestTerminalWebSocket 用本地 SQLite、HTTP 和 WS 模拟执行端，覆盖跨站、非所有者、登录过期、游标、数据转发及审计脱敏。TestTerminalDaemon 使用真实 wsclient、Hub、Windows 原生控制台，设备注册使用本地夹具，未连接生产环境 |
+| xterm.js、多标签、resize、Ctrl+C、手机快捷键 | web/src/App.tsx、TerminalPanel.tsx、terminalWire.ts、terminal.css，锁定 @xterm/xterm 5.5.0，从已有缓存离线安装。非受限会话 → 申请交互终端 → 新建，最多四标签。旋转屏幕触发 resize，快捷键含 Ctrl+C、Tab、Esc、方向键和回车。收起保留连接，关闭标签请求撤销 | TestTerminalNativeConsole、TestTerminalLocalProcess 实测 Windows ConPTY 创建、调整尺寸、命令回显、撤销释放，系统 cmd.exe 使用 Job Object。Linux /dev/ptmx 和 /bin/sh 仅交叉编译。web/terminalWire.test.mjs 验证快捷键字节、尺寸及同源地址。Ctrl+C 已测发送，实际长任务中断效果待验 |
+| 重连、有界回放、人工接管 | 浏览器断开后按序号重连，最多 6 次退避，不重放输入。设备每会话保留 64 帧，每帧最多 4096 字节，缺口提示，撤销释放。另一同所有者页面 → 人工接管 → 选择在线会话，旧控制端失效。设备离线后须重新申请 | TestTerminalReplayTakeover 覆盖溢出、旧连接、重复授权和跨用户拒绝。TestTerminalDaemon 实测接管列表鉴权、接管、断开后重连、连续执行两次回显并检查序号、撤销及拒绝复用。web/terminalWire.test.mjs 测去重和缺口 |
+| 选中输出交给 AI | 桌面选择 xterm 文字，手机用「长按选取」选择最近 100 行，加入草稿后人工检查发送。直连 shell.exec 的当前与历史输出也支持。web/src/terminalSelection.ts 限 4096 字，按行识别常见密钥、过滤控制字符 | web/terminal.test.mjs 覆盖同名选区、部分密钥、跨行、越界和私钥头。未知格式、跨屏或分行的秘密可能漏检。未向真实模型发送 |
+
+外部待验包括 Linux PTY 实机与子进程清理、Windows 托盘与 Linux 桌面确认、手机浏览器软键盘及选区、跨网络代理、PostgreSQL 和真实模型。受限设备、旧执行端和无确认能力的环境不得使用原始终端。断网时页面无法保证即时撤销，请在设备端急停。
+
+本地验证使用工作树 bin/go-cache 与 bin/tmp16c，测试进程 PATH 排除不可访问的 WindowsApps。go test ./internal/server/api ./internal/agent/wsclient -run Terminal -count=3 通过（bin/term-repeat4.log）。npm.cmd --prefix web run build、node --test web/*.test.mjs（17/17）、go vet ./...、git diff --check 通过。Linux amd64、CGO_ENABLED=0 的 go build ./... 和 API 测试包交叉编译退出 0，用户目录 Go 模块版本缓存提示拒写。完整 go test ./... 在 TestScreenCapturePrimary 与 TestEndToEndControlPlaneAndDaemon 两项因 BitBlt 截屏失败及关联 HTTP 502 未通过（bin/terminal-final.log），只排除这两项复跑通过（bin/terminal-rest.log）。未更改两项原测试。

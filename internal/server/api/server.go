@@ -220,6 +220,8 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Post("/devices/{id}/grants", s.handleUpsertGrant)
 			pr.Delete("/devices/{id}/grants/{userID}", s.handleDeleteGrant)
 			pr.Post("/devices/{id}/agents/install", s.handleAgentInstall)
+			pr.Get("/devices/{id}/terminal", s.handleTerminal)
+			pr.Get("/devices/{id}/terminal/sessions", s.handleTerminalSessions)
 			pr.Post("/devices/{id}/agents/probe", s.handleAgentProbe)
 			pr.Post("/devices/{id}/agents/history", s.handleAgentHistory)
 			pr.Post("/devices/{id}/agents/chat", s.handleNative)
@@ -987,7 +989,31 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.store.UpdateDeviceConfig(r.Context(), d.ID, name, roots, policy); err != nil {
+	if policy.TerminalOwner != "" && (!policy.FullControl || len(roots) != 1 || roots[0] != "*") {
+		if d.Policy.TerminalOwner == "" {
+			writeError(w, http.StatusForbidden, "受限设备无法授权原始终端")
+			return
+		}
+		policy.TerminalOwner = ""
+	}
+	var audit *store.ToolCallRecord
+	if policy.TerminalOwner != d.Policy.TerminalOwner {
+		if currentUser(r).ID != d.OwnerID || policy.TerminalOwner != "" && policy.TerminalOwner != d.OwnerID {
+			writeError(w, http.StatusForbidden, "仅设备所有者可变更终端授权")
+			return
+		}
+		now := time.Now().UnixMilli()
+		args, _ := json.Marshal(map[string]bool{"enabled": policy.TerminalOwner != ""})
+		audit = &store.ToolCallRecord{ID: auth.NewID("call"), DeviceID: d.ID, UserID: d.OwnerID,
+			Tool: "terminal.policy", RiskLevel: proto.RiskCritical, Args: args, Status: proto.CallStatusSucceeded,
+			StartedAt: now, FinishedAt: now, CreatedAt: now}
+		audit.ArgsHash, _ = proto.ComputeArgsHash(audit.ID, d.ID, audit.Tool, args)
+	}
+	if err := s.store.UpdateDeviceConfig(r.Context(), d, name, roots, policy, audit); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "设备策略已变化，请刷新后重试")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

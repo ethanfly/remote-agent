@@ -1,3 +1,4 @@
+import { analysisDraft } from './terminalSelection'
 import { AgentCenter } from './AgentCenter'
 import { Projects } from './Projects'
 import { TaskCenter } from './TaskCenter'
@@ -714,6 +715,7 @@ export default function App() {
 
         {tab === 'console' ? (
           <ConsoleView
+            userId={user.id}
             meta={meta}
             device={activeDevice}
             models={models}
@@ -1078,7 +1080,10 @@ type TimelineItem =
   | { kind: 'msg'; ts: number; data: Message }
   | { kind: 'call'; ts: number; data: ToolCallRecord }
 
+const TerminalPanel = React.lazy(() => import('./TerminalPanel'))
+
 function ConsoleView({
+  userId,
   meta,
   device,
   models,
@@ -1101,6 +1106,7 @@ function ConsoleView({
   onJumpModels,
   flash,
 }: {
+  userId: string
   meta: Meta | null
   device: Device | null
   models: ModelProfile[]
@@ -1129,6 +1135,35 @@ function ConsoleView({
   const selectedModelId = project?.Model || defaultModel
   const [mode, setMode] = useState<'chat' | 'tool'>(hasLLM ? 'chat' : 'tool')
   const [prompt, setPrompt] = useState('')
+  const [terminalDevice, setTerminalDevice] = useState('')
+  useEffect(() => setTerminalDevice(''), [device?.id])
+  function renderAnalyzableOutput(toolName: string, text: string) {
+    const output = renderOutputPretty(toolName, text)
+    if (toolName !== 'shell.exec' || !hasLLM) return output
+    return <div>
+      {output}
+      <button type="button" className="btn btn-sm"
+        onMouseDown={event => event.preventDefault()}
+        onClick={event => {
+          const selection = window.getSelection()
+          const pre = event.currentTarget.parentElement?.querySelector('pre')
+          if (!selection || !pre || !pre.contains(selection.anchorNode) || !pre.contains(selection.focusNode)) {
+            flash('请先选中本条命令的输出', 'info')
+            return
+          }
+          const range = selection.getRangeAt(0)
+          const prefix = range.cloneRange()
+          prefix.selectNodeContents(pre)
+          prefix.setEnd(range.startContainer, range.startOffset)
+          const draft = analysisDraft(pre.textContent ?? '', range.toString(), prefix.toString().length)
+          if (!draft) return flash('请选择 1 至 4096 字且不含私钥的输出', 'info')
+          setPrompt(previous => previous ? previous + '\n' + draft : draft)
+          setMode('chat')
+          requestAnimationFrame(() => textareaRef.current?.focus())
+          flash('已加入草稿，请检查敏感信息后发送', 'info')
+        }}>选中输出交给 AI 分析</button>
+    </div>
+  }
   const [tool, setTool] = useState('shell.exec')
   const [cmd, setCmd] = useState('git status')
   const [pathArg, setPathArg] = useState('')
@@ -1548,6 +1583,22 @@ function ConsoleView({
       </aside>
 
       <div className="console-main">
+        {device.owner_id === userId && device.policy.terminal_owner === userId && (
+          <div className="row">
+            {project || !device.policy.full_control || device.allowed_roots?.length !== 1 || device.allowed_roots[0] !== '*' ?
+              <span className="muted">受限工作区已禁用交互终端</span> :
+              device.paused || device.status !== 'online' || !device.capabilities?.includes('terminal.v1') ?
+                <span className="muted">设备离线、暂停或不支持交互终端</span> :
+                terminalDevice === device.id ? <React.Suspense fallback="加载终端…">
+                  <TerminalPanel key={device.id} device={device.id} dismiss={() => setTerminalDevice('')} analyze={draft => {
+                    setMode('chat')
+                    setPrompt(previous => previous ? previous + '\n' + draft : draft)
+                    flash('已加入草稿，请检查敏感信息后发送', 'info')
+                  }} />
+                </React.Suspense> :
+                <button className="btn btn-sm" onClick={() => setTerminalDevice(device.id)}>申请交互终端</button>}
+          </div>
+        )}
         {/* Subbar */}
         <div className="console-subbar">
           <div className="row" style={{ flexWrap: 'nowrap', minWidth: 0 }}>
@@ -1832,14 +1883,14 @@ function ConsoleView({
                           <pre className="tool-args-pre">{argsDetail}</pre>
                         </>
                       )}
-                      {c.output_pending && <ToolOutput call={c} render={renderOutputPretty} />}
+                      {c.output_pending && <ToolOutput call={c} render={renderAnalyzableOutput} />}
                       {c.error_text && (
                         <div className="alert alert-err" style={{ marginTop: 8, marginBottom: 0 }}>{c.error_text}</div>
                       )}
                       {c.output_text && (
                         <>
                           <div className="tool-label-sm"><span>输出结果</span></div>
-                          {renderOutputPretty(c.tool, c.output_text)}
+                          {renderAnalyzableOutput(c.tool, c.output_text)}
                         </>
                       )}
                     </>
@@ -3034,6 +3085,14 @@ function DeviceSettingsModal({
           </label>
         </div>
 
+        {isOwner && <label className="toggle">
+          <div>允许本人申请交互终端
+            <div className="muted">每个会话需本机单独确认，最长 5 分钟。受限目录和不支持终端的设备无法连接。</div>
+          </div>
+          <input type="checkbox" checked={policy.terminal_owner === device.owner_id}
+            disabled={!policy.terminal_owner && (!policy.full_control || rootsText.trim() !== '*')}
+            onChange={e => setPolicy({ ...policy, terminal_owner: e.target.checked ? device.owner_id : '' })} />
+        </label>}
         <div className={`card ${policy.full_control ? 'dimmed' : ''}`} style={{ padding: '6px 14px' }}>
           <label className="toggle">
             <span>自动放行只读操作（read / list / grep / glob / 截屏，可被下方截屏策略单独约束）</span>

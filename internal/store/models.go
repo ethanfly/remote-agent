@@ -27,6 +27,8 @@ type UserSession struct {
 }
 
 type Device struct {
+	storedRoots  string
+	storedPolicy string             // Original JSON for conditional policy updates, including legacy rows.
 	ID           string             `json:"id"`
 	OwnerID      string             `json:"owner_id"`
 	Name         string             `json:"name"`
