@@ -1,10 +1,10 @@
-# Build & release script for Remote Agent (v1.6.0+)
+# Build & release script for Remote Agent (v1.7.0+)
 # Examples:
-#   .\scripts\release.ps1 -Version 1.6.0 -BuildServer
-#   .\scripts\release.ps1 -Version 1.6.0 -BuildServer -Publish -Username ethan -Password '...'
-#   .\scripts\release.ps1 -Version 1.6.0 -Publish -Cookie "ra_session=..." -PushAll
+#   .\scripts\release.ps1 -Version 1.7.0 -BuildServer
+#   .\scripts\release.ps1 -Version 1.7.0 -BuildServer -Publish -Username ethan -Password '...'
+#   .\scripts\release.ps1 -Version 1.7.0 -Publish -Cookie "ra_session=..." -PushAll
 param(
-    [string]$Version = "1.6.0",
+    [string]$Version = "1.7.0",
     [switch]$SkipTests,
     [string[]]$Platforms = @("windows/amd64", "linux/amd64"),
     [switch]$BuildServer,

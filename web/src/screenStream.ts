@@ -23,6 +23,7 @@ export function moveGate(){
 }
 export async function drawFrame(canvas:HTMLCanvasElement,url:string,base:string,signal:AbortSignal,expected?:string){
   const response=await fetch(url+'&delta=1',{signal,cache:'no-store',headers:{'X-Frame-Base':base}})
+  signal.throwIfAborted()
   const id=response.headers.get('X-Frame-ID')||''
   if(!response.ok)throw Error('无法读取屏幕帧 '+response.status)
   if(expected && expected!==id)throw Error('画面已被替换，请刷新')
@@ -30,11 +31,12 @@ export async function drawFrame(canvas:HTMLCanvasElement,url:string,base:string,
     if(!base || id!==base)throw Error('基帧失效')
     return {id,bytes:0,kind:'复用'}
   }
+  const offset=response.headers.get('X-Frame-Offset')
+  if(offset!==null && (!base || !id || !/^[0-9]+,[0-9]+$/.test(offset)))throw Error('局部帧信息无效')
   const blob=await response.blob()
   const bitmap=await createImageBitmap(blob)
   try{
     signal.throwIfAborted()
-    const offset=response.headers.get('X-Frame-Offset')
     const [x,y]=(offset||'0,0').split(',').map(Number)
     if(offset){
       if(!base || ![x,y].every(n=>Number.isInteger(n)&&n>=0) || x+bitmap.width>canvas.width || y+bitmap.height>canvas.height)throw Error('局部帧越界')

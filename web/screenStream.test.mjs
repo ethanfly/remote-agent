@@ -49,6 +49,23 @@ test('canvas draws patch, refuses wrong frame, aborts and reconnects',async t=>{
   assert.deepEqual(draws,[[10,20],[0,0]])
 })
 
+test('reject malformed patches before decoding and cancel cached reuse',async t=>{
+  const controller=new AbortController()
+  let response
+  t.mock.method(globalThis,'fetch',async()=>response)
+  for(const offset of ['',',2','1,','1,2,3','0x10,1','1,2']){
+    const headers={'X-Frame-Offset':offset}
+    if(offset!=='1,2')headers['X-Frame-ID']='next'
+    response=new Response('img',{headers})
+    await assert.rejects(drawFrame({},'test','base',controller.signal),/局部帧信息无效/)
+    assert.equal(response.bodyUsed,false)
+  }
+  response=new Response(null,{status:204,headers:{'X-Frame-ID':'base'}})
+  assert.equal((await drawFrame({},'test','base',controller.signal)).bytes,0)
+  controller.abort()
+  await assert.rejects(drawFrame({},'test','base',controller.signal),{name:'AbortError'})
+})
+
 test('hidden tabs pause and outstanding frames cannot overlap',async()=>{
   const {beginFrame}=await import('./src/screenStream.ts')
   const slot={current:null}

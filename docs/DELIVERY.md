@@ -1,5 +1,21 @@
 # Remote Agent 交付记录
 
+## 1.7-review · 2026-12-28
+
+本轮按下方各单元操作步骤核对 App.tsx 入口、设备协议和测试。版本更新至 1.7.0，覆盖 cmd/server、cmd/agentd、Makefile、scripts/build.ps1、scripts/release.ps1、Web 包及锁文件、版本输入提示。README 补充升级与入口。本轮无新增迁移，未发布。
+
+| 项目 | 复验路径与结果（Windows amd64，专项 -count=1） |
+| --- | --- |
+| 1.7a | TerminalPanel → 独立 WS → wsclient。TestTerminalNativeConsole、LocalProcess、ReplayTakeover、Grant、EmergencyStop、PolicyAudit、WebSocket、Daemon 均通过。Linux PTY、手机选区、实际 Ctrl+C 中断与托盘确认待验 |
+| 1.7b | ProjectFiles → 项目工具 → executor/project.go。TestProjectJournal、TestV14FeaturesEndToEnd 通过，覆盖非 Git 历史与冲突。任务批量操作沿用前端测试，跨文件部分成功限制仍在 |
+| 1.7c | ProjectGit → confirmedGit → 项目 Git 工具。TestProjectGit 临时仓库与本地远端通过，前端确认与草稿测试通过。未接真实模型或外部远端 |
+| 1.7d | ScreenControlModal → screenStream.ts → screen_api.go。修复异常偏移、缺 ID 的局部帧被接受及取消后仍复用 204 的问题。screenStream.test.mjs 新增拒绝与取消用例。TestFrameRecovery、TestScreenCaptureDedupAndPolicyGates、TestScreenAuditPrivacy、TestHubInputGrantLifecycleOverWS 通过，实机截屏失败见下 |
+| 1.7agents、history | AgentCenter → 设备 localagents。TestProbeLayouts、TestCatalogIsolation、TestHistory、TestAgentCenter 通过。按 AGENT-MATRIX.md 核对六家，agy 仅摘要，Valimart 独立库，管理标记共用逻辑 |
+| 1.7chat、connect | TestChat、TestACP、TestAgentCenter/NativeWeixin 通过。Codex、Claude、Pi 使用假 CLI，OpenCode、agy、Valimart 使用模拟 ACP，微信为本地模拟。新建、指定 ID 续聊、取消、撤权的覆盖范围见矩阵与 channels-review |
+| 1.7install、accept | TestSignedInstall 通过，六家签名夹具，Codex 另有设备链路。真实渠道需预置，Pi 多文件 npm 包不可用。未安装真实 Agent，未验真实登录、审批、微信和 Linux 运行 |
+
+本地日志在 bin/review17*.log。target 专项通过，node --test web/*.test.mjs 28/28，npm.cmd --prefix web run build 通过（大包提示），go vet ./...、Linux amd64 CGO_ENABLED=0 go build ./... 退出 0（模块版本缓存拒写提示），git diff --check 通过。go test ./... 退出 1，TestScreenCapturePrimary 的 BitBlt 失败，TestEndToEndControlPlaneAndDaemon 截屏同因返回 502，后续步骤未覆盖。需在有可捕获交互桌面的 Windows 环境复跑两项，未确认具体桌面状态。手机浏览器手势、剪贴板、跨机传输、PostgreSQL 未实测。
+
 ## 1.7d 授权屏幕预览 · 2026-12-28
 
 | 验收项 | 实现与范围 | 本地证据 |
