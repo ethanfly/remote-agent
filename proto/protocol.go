@@ -161,6 +161,9 @@ type DevicePolicy struct {
 	ScreenCaptureApproval bool `json:"screen_capture_approval"`
 	// ScreenCaptureOwnerOnly restricts screen.capture to the device owner (server-side).
 	ScreenCaptureOwnerOnly bool `json:"screen_capture_owner_only"`
+	// AgentCenterOwner binds opt-in to the current device owner. Empty disables probing.
+	AgentCenterOwner string `json:"agent_center_owner,omitempty"`
+
 	// AllowRemoteInput allows time-boxed remote mouse/keyboard sessions on this
 	// device. Even when true, every input.control call requires an active local
 	// input-control grant on the daemon (revoked by emergency stop or TTL expiry).
@@ -228,6 +231,7 @@ type HeartbeatPayload struct {
 
 // ToolCallPayload instructs agentd to run one validated tool call.
 type ToolCallPayload struct {
+	RequesterID   string          `json:"requester_id,omitempty"`
 	CallID        string          `json:"call_id"`
 	Tool          string          `json:"tool"`
 	Args          json.RawMessage `json:"args"`

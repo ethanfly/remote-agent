@@ -396,6 +396,8 @@ func ClassifyRisk(tool string, args json.RawMessage) (proto.RiskLevel, string) {
 		}
 		return proto.RiskMedium, "executes shell command"
 
+	case proto.AgentProbe:
+		return proto.RiskMedium, "checks installed agent versions"
 	case proto.ToolScreenCapture:
 		return proto.RiskMedium, "captures the device screen contents"
 
@@ -421,6 +423,8 @@ func NeedsApproval(tool string, risk proto.RiskLevel, policy proto.DevicePolicy)
 		return true, policy.RequireLocalHighRisk
 	}
 	switch tool {
+	case proto.AgentProbe:
+		return !policy.AutoApproveRead, false
 	case proto.ToolFSRead, proto.ToolFSList, proto.ToolSearchGlob, proto.ToolSearchGrep, proto.ToolFSReadBase64:
 		return !policy.AutoApproveRead, false
 	case proto.ToolFSWrite, proto.ToolFSEdit, proto.ToolFSWriteBase64, proto.ToolFSMkdir, proto.ToolFSRename:

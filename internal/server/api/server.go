@@ -218,6 +218,7 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Get("/devices/{id}/grants", s.handleListGrants)
 			pr.Post("/devices/{id}/grants", s.handleUpsertGrant)
 			pr.Delete("/devices/{id}/grants/{userID}", s.handleDeleteGrant)
+			pr.Post("/devices/{id}/agents/probe", s.handleAgentProbe)
 			pr.Post("/devices/{id}/screen-capture", s.handleScreenCapture)
 			pr.Get("/devices/{id}/screen-preview", s.handleGetScreenPreview)
 			pr.Get("/devices/{id}/screen-preview/image", s.handleScreenPreviewImage)
@@ -977,6 +978,10 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 	policy := d.Policy
 	if req.Policy != nil {
 		policy = req.Policy.Normalize()
+		if policy.AgentCenterOwner != d.Policy.AgentCenterOwner && (currentUser(r).ID != d.OwnerID || policy.AgentCenterOwner != "" && policy.AgentCenterOwner != d.OwnerID) {
+			writeError(w, http.StatusForbidden, "仅设备所有者可授权 Agent 中心")
+			return
+		}
 	}
 	if err := s.store.UpdateDeviceConfig(r.Context(), d.ID, name, roots, policy); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

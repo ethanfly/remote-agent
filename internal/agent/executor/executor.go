@@ -23,6 +23,7 @@ import (
 
 	"github.com/ethanfly/remote-agent/internal/agent/encoding"
 	"github.com/ethanfly/remote-agent/internal/agent/guard"
+	"github.com/ethanfly/remote-agent/internal/agent/localagents"
 	"github.com/ethanfly/remote-agent/proto"
 )
 
@@ -77,6 +78,16 @@ func (te *ToolError) Error() string { return te.Message }
 
 func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk ChunkCallback) (json.RawMessage, *int, bool, error) {
 	switch call.Tool {
+	case proto.AgentProbe:
+		if call.RequesterID == "" || call.RequesterID != e.guard.Policy().AgentCenterOwner || string(call.Args) != "{}" {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "agent center disabled"}
+		}
+		cards, err := localagents.Probe(ctx)
+		if err != nil || e.guard.Policy().AgentCenterOwner != call.RequesterID {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "probe interrupted"}
+		}
+		raw, err := json.Marshal(cards)
+		return raw, nil, false, err
 	case proto.ToolFSRead:
 		var a proto.FSReadArgs
 		if err := json.Unmarshal(call.Args, &a); err != nil {

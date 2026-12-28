@@ -242,3 +242,18 @@ node --test web/stream.test.mjs web/performance.test.mjs
 | 补充指令 | 在运行中点补充指令，当前步结束后按提交顺序独立执行，暂停时等继续。每个任务含补充最多 20 步 | 阻塞模型验证补充先于修改后步骤，跳过项无调用，旧版本重复提交 409。沿用任务权限、审批与中断确认 |
 
 专项 go test ./internal/server/api -run TestAttachmentUploadAndMultimodalTurn/BackgroundTasks -count=2、npm.cmd --prefix web run build、node --test web/taskPlan.test.mjs web/stream.test.mjs web/performance.test.mjs（8 项）、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入被拒。Go 缓存及临时目录使用 bin/go-cache 和 bin/tmp16c，测试进程 PATH 排除不可访问的 WindowsApps。go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 BitBlt 与截屏 502 失败（bin/test16c-all.log）。排除上述两项的结果见 bin/test16c-rest.log。交互桌面、手机浏览器、真实模型、PostgreSQL 和 Linux 实机待验。沿用现有表，无 DDL，版本号留至 1.6 里程碑。
+
+## 1.7agents 设备 Agent 中心 · 2026-12-28
+
+| 验收项 | 实现与操作 | 本地证据 |
+| --- | --- | --- |
+| 所有者授权 | 设备管理 → 策略与共享 → 启用 Agent 中心 → 保存。旧策略缺省关闭。proto/protocol.go 复用设备策略 JSON，无 DDL。internal/server/api/server.go 限定启用人和授权 ID，设备端 executor.Run 比对策略所有者与请求者 | TestAgentCenter 在 SQLite、HTTP、WS、Windows 执行端验证默认关闭、共享操作者 403、错误请求人本地拒绝、撤权 403、拒绝携带路径。完全控制下仍检查授权 |
+| 六卡片与刷新 | 展开该设备的 Agent 中心，刷新 Pi、Codex、Claude Code、OpenCode、Antigravity CLI、Valimart Harness。web/src/AgentCenter.tsx 采用自适应网格，按设备、所有者、版本及可用状态隔离组件内存，取消请求或失效后清理。登录显示未知，读取与写入当前未开放，分别由 history、chat、connect 单元接入 | web/inventoryState.test.mjs 验证切设备、撤权、暂停、旧端、离线。TestAgentCenter 连续刷新两次、断开返回 409、重连恢复。旧端能力缺失分支仅前端自动验证 |
+| 可信探测 | internal/agent/localagents/probe.go 复用 Catalog。固定位置及白名单 PATH，拒绝软链和相对路径。桌面标记独立检测，CLI 固定 --version，隔离临时 HOME 和工作目录，输出限长、单次 3 秒，只回传数字版本。支持指定 npm JS 入口，跳过通用命令包装脚本 | TestProbeLayouts 用临时目录模拟两系统六家布局、Valimart 旧版与 5 版、桌面独装、npm 入口、项目 PATH、取消和响应校验。TestAgentCenter 编译并启动假 codex.exe，确认版本和输出过滤 |
+| API、审批和审计 | POST /api/v1/devices/{id}/agents/probe 无请求体。internal/server/api/agent_center.go 校验在线能力与返回时授权。internal/server/agent/runner.go 复用审批、超时、取消、工具审计。agents.probe 排除在通用工具列表外，探测结果只走瞬时 RawOutput | TestAgentCenter 验证关闭自动读审批后需审批、通用工具校验拒绝、两次成功审计仅保留摘要。未做人工审批点击实测 |
+
+前端 npm.cmd --prefix web run build、五个 web/*.test.mjs 共 10 项通过。go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 Windows BitBlt 截屏失败及其 HTTP 502 未通过，见 bin/agents-tests.log。版本元数据留至里程碑。
+
+外部待验包括 Windows/Linux 六家真实安装、不同发行渠道及重定向用户目录、Linux 实机权限、手机浏览器、交互桌面、PostgreSQL。检测局限于已知安装位置，纯软链、非标准目录或缺少受信 Node 的安装可能无法确认就绪。未安装或运行真实 Agent，未读取真实会话和登录文件。
+
+仅排除上述两项后 go test ./... 通过，见 bin/agents-rest.log。go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入提示拒绝访问。

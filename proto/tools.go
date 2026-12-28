@@ -1,5 +1,7 @@
 package proto
 
+const AgentProbe = "agents.probe" // private, excluded from AllTools
+
 // Supported local execution tools.
 const (
 	ToolFSRead        = "fs.read"

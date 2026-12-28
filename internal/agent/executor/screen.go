@@ -50,7 +50,11 @@ var ScreenCaptureHook func(a proto.ScreenCaptureArgs) (img image.Image, monitors
 // platform; it is advertised in the register frame so the server never
 // dispatches screen.capture or input.control to an unsupported daemon.
 func (e *Executor) Capabilities() []string {
-	return proto.ToolsForPlatform(runtime.GOOS)
+	caps := proto.ToolsForPlatform(runtime.GOOS)
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
+		caps = append(caps, proto.AgentProbe)
+	}
+	return caps
 }
 
 func (e *Executor) screenCapture(a proto.ScreenCaptureArgs) (*proto.ScreenCaptureResult, error) {

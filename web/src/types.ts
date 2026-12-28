@@ -53,6 +53,7 @@ export interface DevicePolicy {
   block_screen_capture?: boolean
   screen_capture_approval?: boolean
   screen_capture_owner_only?: boolean
+  agent_center_owner?: string
   allow_remote_input?: boolean
 }
 

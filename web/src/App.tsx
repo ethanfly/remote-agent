@@ -1,3 +1,4 @@
+import { AgentCenter } from './AgentCenter'
 import { Projects } from './Projects'
 import { TaskCenter } from './TaskCenter'
 import { connectEvents } from './events'
@@ -739,6 +740,7 @@ export default function App() {
           <main className="scroll-body">
             {tab === 'devices' && (
               <DevicesView
+                userId={user.id}
                 devices={devices}
                 refreshDevices={refreshDevices}
                 onSelectDevice={(id) => { handleSwitchDevice(id); setTab('console') }}
@@ -2085,6 +2087,7 @@ function ConsoleView({
 }
 
 function DevicesView({
+  userId,
   devices,
   refreshDevices,
   onSelectDevice,
@@ -2099,6 +2102,7 @@ function DevicesView({
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
   userRole: string
   serverVersion: string
+  userId: string
   inputGrants?: Record<string, InputGrant | null>
 }) {
   const [showPair, setShowPair] = useState(false)
@@ -2558,6 +2562,7 @@ function DevicesView({
                 </div>
               )}
 
+              {d.owner_id === userId && <AgentCenter key={d.id} device={d} />}
               {d.policy?.full_control && (
                 <div style={{ marginTop: 10 }}>
                   <span className="pill pill-critical">完全控制已开启 · 危险操作免授权</span>
@@ -2723,6 +2728,7 @@ function DevicesView({
 
       {editing && (
         <DeviceSettingsModal
+          isOwner={editing.owner_id === userId}
           device={editing}
           groups={allGroups}
           onClose={() => setEditing(null)}
@@ -2916,6 +2922,7 @@ function PublishAgentModal({
 }
 
 function DeviceSettingsModal({
+  isOwner,
   device,
   groups = [],
   onClose,
@@ -2924,6 +2931,7 @@ function DeviceSettingsModal({
 }: {
   device: Device
   groups?: string[]
+  isOwner: boolean
   onClose: () => void
   onSaved: () => void
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
@@ -3068,6 +3076,10 @@ function DeviceSettingsModal({
             </div>
             <input type="checkbox" checked={Boolean(policy.screen_capture_owner_only)} onChange={(e) => setPolicy({ ...policy, screen_capture_owner_only: e.target.checked })} />
           </label>
+          {isOwner && <label className="toggle">
+            <div>启用 Agent 中心<div className="muted">仅设备所有者可刷新本机安装状态和 CLI 版本</div></div>
+            <input type="checkbox" checked={policy.agent_center_owner === device.owner_id} onChange={e => setPolicy({ ...policy, agent_center_owner: e.target.checked ? device.owner_id : '' })} />
+          </label>}
           <label className="toggle">
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}><IconMouse size={14} /> 允许远程键鼠控制（allow_remote_input）</div>
