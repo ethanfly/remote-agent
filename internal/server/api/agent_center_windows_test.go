@@ -148,6 +148,62 @@ func TestAgentCenter(t *testing.T) {
 	}
 	t.Setenv("USERPROFILE", workDir)
 	t.Setenv("HOME", workDir)
+	historyURL := base + "/agents/history"
+	query := map[string]any{"Provider": "pi", "Root": workDir}
+	history := func(token string, want int) string {
+		code, b := doJSON(t, hc, "POST", historyURL, token, query)
+		if code != want {
+			t.Fatalf("history %d want %d %s", code, want, b)
+		}
+		return string(b)
+	}
+	history(opAuth.Token, 403)
+	query["Root"] = workDir + "/../other"
+	history(ownerAuth.Token, 400)
+	query["Root"] = workDir
+	dir := filepath.Join(workDir, ".pi", "agent", "sessions")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cwd, _ := json.Marshal(workDir)
+	lines := `{"type":"session","id":"abc","cwd":` + string(cwd) + "}\n" + strings.Repeat(`{"type":"message","message":{"role":"user","content":"fixture-content token=private"}}`+"\n", 21)
+	if err := os.WriteFile(filepath.Join(dir, "abc.jsonl"), []byte(lines), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var page struct {
+		Items    []struct{ ID string }
+		Messages []any
+		More     bool
+	}
+	raw := history(ownerAuth.Token, 200)
+	if json.Unmarshal([]byte(raw), &page) != nil || len(page.Items) != 1 || strings.Contains(raw, "private") {
+		t.Fatal(raw)
+	}
+	query["ID"] = page.Items[0].ID
+	query["Meta"] = map[string]any{"Alias": "custom", "Archived": true, "Pinned": true}
+	raw = history(ownerAuth.Token, 200)
+	if json.Unmarshal([]byte(raw), &page) != nil || len(page.Messages) != 20 || !page.More {
+		t.Fatal(raw)
+	}
+	history(ownerAuth.Token, 200) // replaying the same metadata is idempotent
+	delete(query, "Meta")
+	query["Offset"] = 20
+	raw = history(ownerAuth.Token, 200)
+	if json.Unmarshal([]byte(raw), &page) != nil || len(page.Messages) != 1 || page.More {
+		t.Fatal(raw)
+	}
+	delete(query, "ID")
+	delete(query, "Offset")
+	query["Filter"] = "archived"
+	query["Search"] = "custom"
+	if raw = history(ownerAuth.Token, 200); !strings.Contains(raw, `"Pinned":true`) {
+		t.Fatal(raw)
+	}
+	_, logData := doJSON(t, hc, "GET", ts.URL+"/api/v1/audit?device_id="+paired.DeviceID+"&tool=agents.history", ownerAuth.Token, nil)
+	if strings.Contains(string(logData), "fixture-content") || !strings.Contains(string(logData), "agent history checked") {
+		t.Fatal(string(logData))
+	}
+
 	for i := 0; i < 2; i++ {
 		result := probe(ownerAuth.Token, 200)
 		if strings.Count(result, "version") != 6 || !strings.Contains(result, "9.8.7") || strings.Contains(result, "private") {
@@ -161,13 +217,16 @@ func TestAgentCenter(t *testing.T) {
 	agentCancel()
 	waitOnline(t, h, paired.DeviceID, false)
 	probe(ownerAuth.Token, 409)
+	history(ownerAuth.Token, 409)
 	reconnectCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	reconnected := wsclient.New(&agentcfg.Config{ServerURL: ts.URL, DeviceID: paired.DeviceID, DeviceName: "AgentPC", AllowedRoots: []string{workDir}}, paired.DeviceToken, "1.4.0", g, ex, wsclient.Hooks{}, nil)
 	go func() { _ = reconnected.Run(reconnectCtx) }()
 	waitOnline(t, h, paired.DeviceID, true)
 	probe(ownerAuth.Token, 200)
+	history(ownerAuth.Token, 200)
 	pol.AgentCenterOwner = ""
 	update()
+	history(ownerAuth.Token, 403)
 	probe(ownerAuth.Token, 403)
 }

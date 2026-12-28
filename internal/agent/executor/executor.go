@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,6 +79,18 @@ func (te *ToolError) Error() string { return te.Message }
 
 func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk ChunkCallback) (json.RawMessage, *int, bool, error) {
 	switch call.Tool {
+	case proto.AgentHistory:
+		var q localagents.HistoryQuery
+		if call.RequesterID == "" || call.RequesterID != e.guard.Policy().AgentCenterOwner || json.Unmarshal(call.Args, &q) != nil {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "history disabled"}
+		}
+		roots := e.guard.Roots()
+		result, err := localagents.ReadHistory(ctx, q, roots)
+		if err != nil || call.RequesterID != e.guard.Policy().AgentCenterOwner || !slices.Equal(roots, e.guard.Roots()) {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "history unavailable"}
+		}
+		raw, err := json.Marshal(result)
+		return raw, nil, false, err
 	case proto.AgentProbe:
 		if call.RequesterID == "" || call.RequesterID != e.guard.Policy().AgentCenterOwner || string(call.Args) != "{}" {
 			return nil, nil, false, &ToolError{Code: "denied", Message: "agent center disabled"}

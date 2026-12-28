@@ -497,6 +497,13 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 		return
 	}
 
+	if call.Tool == proto.AgentHistory {
+		var scope struct{ Device string }
+		if json.Unmarshal(call.Args, &scope) != nil || scope.Device != c.cfg.DeviceID {
+			sendErr("denied", "wrong device", nil)
+			return
+		}
+	}
 	localRisk, reason := guard.ClassifyRisk(call.Tool, call.Args)
 	needsApproval, requireLocal := guard.NeedsApproval(call.Tool, localRisk, c.guard.Policy())
 	if call.Tool == proto.ToolInputControl {

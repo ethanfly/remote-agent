@@ -12,5 +12,7 @@ test('Agent 中心按设备隔离，离线、暂停、撤权、旧端清空状�
     assert.ok(blocked.reason)
     assert.notEqual(state.key, blocked.key)
   }
+  assert.notEqual(state.key, inventoryState({ ...device, allowed_roots: ['/project'] }).key)
+  assert.notEqual(state.key, inventoryState({ ...device, capabilities: ['agents.probe', 'agents.history'] }).key)
   assert.deepEqual(inventoryState({ ...device }), state)
 })

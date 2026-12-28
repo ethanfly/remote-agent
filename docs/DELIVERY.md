@@ -257,3 +257,16 @@ node --test web/stream.test.mjs web/performance.test.mjs
 外部待验包括 Windows/Linux 六家真实安装、不同发行渠道及重定向用户目录、Linux 实机权限、手机浏览器、交互桌面、PostgreSQL。检测局限于已知安装位置，纯软链、非标准目录或缺少受信 Node 的安装可能无法确认就绪。未安装或运行真实 Agent，未读取真实会话和登录文件。
 
 仅排除上述两项后 go test ./... 通过，见 bin/agents-rest.log。go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入提示拒绝访问。
+
+
+## 1.7history 本地 Agent 历史 · 2026-12-28（本地专项通过）
+
+| 能力 | 实现与验收 | 证据与边界 |
+| --- | --- | --- |
+| 设备与授权项目 | 设备本人启用 Agent 中心，在设备详情选择卡片 → 历史会话，选择授权目录或填写绝对子目录。internal/server/api/agent_history.go 的 POST /api/v1/devices/{id}/agents/history 经 runner、WS、executor 复核设备、所有者及目录。agents.history 使用读取审批，审计仅留调用参数和结果摘要 | TestAgentCenter 本地 HTTP、WS、SQLite 覆盖共享操作者 403、越界 400、离线 409、重连及撤权、审计无正文。TestHistory 覆盖跨设备 ID、混合项目、路径穿越、取消，软链断言仅在能创建软链时执行 |
+| Pi、Claude Code、Codex | internal/agent/localagents/history_json.go 逐行读取固定目录，含 archived_sessions。查看摘要后打开详情，核对用户和助手文本，检查超长行提示 | TestHistory 三套 JSONL 临时 HOME 夹具含超长行、推理过滤和文本脱敏。单行上限 1 MiB，每目录扫描最多 2 万项。无法验证目录、跨目录或缺少标识的记录跳过 |
+| OpenCode、Valimart Harness | history_sql.go 使用只读 SQLite、查询事务和 1200ms 忙超时，按 session 或 session_v2 选结构。Valimart 同时读取 opencode.db 和 opencode-local.db，库名参与会话标识 | TestHistory 验证标准三表、新版三表、双库同 ID、跨会话 part 和工具过滤。更多厂商结构变体待实机确认 |
+| Antigravity CLI | conversation_summaries.db 逐项核验 workspace_uris，详情仅展示官方摘要 | TestHistory 验证含越界工作区的摘要被过滤、无推测正文 |
+| 浏览与管理 | web/src/AgentHistory.tsx 按时间和置顶排序，搜索标题、别名、目录或摘要，筛选归档状态。选择详情后置顶、重命名或归档，再查询核对。标记写入现有 system_settings，按用户、设备、Agent、会话隔离，无 DDL，厂商数据只读 | TestAgentCenter 验证 21 条消息分两页、标记重复保存、归档和别名检索。列表和详情每页 20 条，单条文本截至约 16 KiB。每请求最多汇总 1000 个会话，SQLite 每库先取最新 1000 条，达到上限有提示。规则脱敏无法识别所有自然语言中的秘密 |
+
+npm.cmd --prefix web run build、node --test web/*.test.mjs（10 项，含授权目录和能力变化清理状态）、go vet ./... 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块缓存写入提示拒绝访问。go test ./... 仅 TestScreenCapturePrimary 与 TestEndToEndControlPlaneAndDaemon 因 Windows BitBlt 截屏失败和 HTTP 502 失败，见 bin/history-all.log。仅排除这两项后通过，见 bin/history-rest.log。版本号沿用当前里程碑。真实六家安装和历史、Linux 实机、手机浏览器、交互桌面、PostgreSQL、超大历史性能及手工审批待验。

@@ -223,6 +223,10 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 	return c.executeValidated(parentCtx, user, device, sessionID, tool, args, callID)
 }
 
+func (c *Coordinator) AgentHistory(ctx context.Context, user *store.User, device *store.Device, args json.RawMessage) (*store.ToolCallRecord, error) {
+	return c.executeValidated(ctx, user, device, "", proto.AgentHistory, args, "")
+}
+
 func (c *Coordinator) ProbeAgents(ctx context.Context, user *store.User, device *store.Device) (*store.ToolCallRecord, error) {
 	return c.executeValidated(ctx, user, device, "", proto.AgentProbe, json.RawMessage("{}"), "")
 }
@@ -231,7 +235,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	// Refresh device policy from store so live changes (e.g. full_control) apply mid-turn.
 	if latest, err := c.store.GetDeviceByID(parentCtx, device.ID); err == nil && latest != nil {
 		device = latest
-	} else if tool == proto.AgentProbe {
+	} else if tool == proto.AgentProbe || tool == proto.AgentHistory {
 		return nil, errors.New("cannot verify device")
 	} else if parentCtx.Value(wechatApproval{}) != nil {
 		return nil, errors.New("无法核验微信设备权限")
@@ -272,7 +276,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	// Hard policy gates (cannot be bypassed by FullControl or approval tokens).
 	policyDeny := ""
 	switch tool {
-	case proto.AgentProbe:
+	case proto.AgentProbe, proto.AgentHistory:
 		if device.OwnerID != user.ID || device.Policy.AgentCenterOwner != user.ID || device.RevokedAt != 0 || device.Paused {
 			policyDeny = "agent center disabled"
 		}
@@ -462,7 +466,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	var chunkMu sync.Mutex
 	var liveOut strings.Builder
 	onChunk := func(ch proto.ToolChunkPayload) {
-		if tool == proto.AgentProbe {
+		if tool == proto.AgentProbe || tool == proto.AgentHistory {
 			return
 		}
 		chunkMu.Lock()
@@ -481,7 +485,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		timeoutMS = 25000
 	}
 	var requesterID string
-	if tool == proto.AgentProbe {
+	if tool == proto.AgentProbe || tool == proto.AgentHistory {
 		requesterID = user.ID
 	}
 	outcome, err := c.hub.CallTool(callCtx, device.ID, proto.ToolCallPayload{
@@ -526,7 +530,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		rec.OutputText = liveOut.String()
 		rec.ExitCode = outcome.Error.ExitCode
 		rec.ErrorText = outcome.Error.Message
-		if tool == proto.AgentProbe {
+		if tool == proto.AgentProbe || tool == proto.AgentHistory {
 			rec.ErrorText = "agent probe failed"
 		}
 		rec.FinishedAt = finishedAt
@@ -537,8 +541,11 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 
 	rec.RawOutput = outcome.Result.Output
 	outputStr := string(outcome.Result.Output)
-	if tool == proto.AgentProbe {
+	if tool == proto.AgentProbe || tool == proto.AgentHistory {
 		outputStr = "agent inventory checked"
+		if tool == proto.AgentHistory {
+			outputStr = "agent history checked"
+		}
 	} else if c.OutputSink != nil {
 		if summary, sinkErr := c.OutputSink(user, device, sessionID, tool, outcome.Result.Output); sinkErr == nil && summary != "" {
 			outputStr = summary

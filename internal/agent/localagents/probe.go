@@ -204,6 +204,13 @@ func scan(ctx context.Context, platform, home string, system []string, check fun
 		}
 		paths = append(paths, npmEntries(d.ID, platform, home, system)...)
 		card := Card{ID: d.ID}
+		for _, source := range storage(d) {
+			p := filepath.Join(home, source)
+			if plainDir(p) || trustedFile(p, false) {
+				card.Read = true
+				break
+			}
+		}
 		for _, path := range desktop {
 			if trustedFile(path, false) {
 				card.Desktop = true
