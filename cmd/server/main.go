@@ -23,7 +23,7 @@ import (
 	"github.com/ethanfly/remote-agent/web"
 )
 
-var Version = "1.14.0"
+var Version = "1.15.0"
 
 func main() {
 	envFile := flag.String("env", "", "Path to .env config file (optional)")
@@ -69,6 +69,8 @@ func main() {
 	broker := sse.NewBroker()
 	agentHub := hub.New(st, Version, logger)
 	coord := agent.NewCoordinator(cfg, st, agentHub, broker)
+	coord.EnsureExperienceSkill(ctx)
+	go coord.SyncExperienceSkillToOpenViking(ctx)
 	coord.PrewarmFreeHand(ctx)
 	defer coord.StopFreeHand()
 

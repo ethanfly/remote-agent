@@ -539,4 +539,9 @@ export const api = {
     req<{ ok: boolean; synced: number; skills: AgentSkill[]; errors?: string[] }>('/api/v1/memory/sync-skills', {
       method: 'POST',
     }),
+  installExperienceSkill: () =>
+    req<{ ok: boolean; openviking_installed: boolean; skill: AgentSkill; warning?: string }>(
+      '/api/v1/memory/install-experience-skill',
+      { method: 'POST' }
+    ),
 }

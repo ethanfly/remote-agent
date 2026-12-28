@@ -2191,6 +2191,10 @@ class Agent:
                         elif name == "request_user_input" and interactive and self.user_input is not None:
                             result = self.user_input(args, self._check_cancel)
                             self.journal("tool_result", tool=name, result=result)
+                        elif hasattr(self, f"tool_{name}"):
+                            # Bridge extension hook: subclasses may expose extra tool_<name> handlers.
+                            result = getattr(self, f"tool_{name}")(args, k)
+                            self.journal("tool_result", tool=name, result=result)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:

@@ -307,7 +307,7 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 	t.Run("FreeHand access and session configuration", func(t *testing.T) {
 		url := ts.URL + "/api/v1/sessions/" + sess.ID + "/agent-config"
 		cfg := map[string]string{"agent_engine": "freehand", "bash_target": "sandbox"}
-		for _, path := range []string{"exec", "cancel-exec"} {
+		for _, path := range []string{"exec", "ov-tool", "cancel-exec"} {
 			if status, _ := doJSON(t, hc, "POST", ts.URL+"/api/v1/internal/freehand/"+path, aliceAuth.Token, cfg); status != 401 {
 				t.Fatalf("bridge endpoint %s: %d", path, status)
 			}

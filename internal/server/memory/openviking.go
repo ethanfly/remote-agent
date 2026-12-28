@@ -206,12 +206,21 @@ type SearchHit struct {
 }
 
 func (c *Client) Search(ctx context.Context, query, contextType string, limit int) ([]SearchHit, error) {
+	return c.Find(ctx, query, "", contextType, limit)
+}
+
+// Find searches OpenViking via /api/v1/search/find, optionally scoped to targetURI
+// (for example viking://~/memories/experiences for Experience memory).
+func (c *Client) Find(ctx context.Context, query, targetURI, contextType string, limit int) ([]SearchHit, error) {
 	if limit <= 0 {
 		limit = 8
 	}
 	body := map[string]any{
 		"query": query,
 		"limit": limit,
+	}
+	if strings.TrimSpace(targetURI) != "" {
+		body["target_uri"] = strings.TrimSpace(targetURI)
 	}
 	if contextType != "" {
 		body["context_type"] = contextType
@@ -253,6 +262,17 @@ func (c *Client) ListSkills(ctx context.Context) ([]RemoteSkill, error) {
 		return nil, err
 	}
 	return out.Skills, nil
+}
+
+// AddSkill installs a skill into OpenViking from inline SKILL.md content or a Git URL
+// (POST /api/v1/skills), equivalent to adding a skill package to OpenViking's skill library.
+// Ingestion is queued by OpenViking (wait=false) so it never blocks on embedding models.
+func (c *Client) AddSkill(ctx context.Context, data string) error {
+	_, err := c.doJSON(ctx, http.MethodPost, "/api/v1/skills", map[string]any{
+		"data": data,
+		"wait": false,
+	})
+	return err
 }
 
 func (c *Client) ReadContent(ctx context.Context, uri string) (string, error) {

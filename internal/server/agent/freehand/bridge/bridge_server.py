@@ -75,6 +75,11 @@ def _exec_urls(payload: dict[str, Any]) -> tuple[str, str]:
     return base + "/api/v1/internal/freehand/exec", base + "/api/v1/internal/freehand/cancel-exec"
 
 
+def _ov_tool_url(payload: dict[str, Any]) -> str:
+    base = str(payload.get("callback_base") or "http://127.0.0.1:8080").rstrip("/")
+    return base + "/api/v1/internal/freehand/ov-tool"
+
+
 def _compaction(enabled: bool, window: int) -> dict[str, Any]:
     # The runtime needs an explicit threshold when the provider window is unknown.
     threshold = max(1, (window or 32768) * 3 // 4)
@@ -379,6 +384,8 @@ class Handler(BaseHTTPRequestHandler):
             context_url=str(body.get("context_url") or ""),
             device_os=str(body.get("device_os") or ""),
             containerized=containerized,
+            openviking_tools=bool(body.get("openviking_tools")),
+            ov_tool_url=_ov_tool_url(body),
         )
         ag._api_key = str(model_cfg.get("api_key") or "")  # noqa: SLF001
         ag._bridge_run_id = run_id  # noqa: SLF001

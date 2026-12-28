@@ -85,6 +85,7 @@ function SkillsPanel({
   const [showModal, setShowModal] = useState(false)
   const [editing, setEditing] = useState<AgentSkill | null>(null)
   const [syncing, setSyncing] = useState(false)
+  const [installingExp, setInstallingExp] = useState(false)
 
   const load = useCallback(async () => {
     try {
@@ -124,12 +125,35 @@ function SkillsPanel({
     }
   }
 
+  const installExperience = async () => {
+    setInstallingExp(true)
+    try {
+      const res = await api.installExperienceSkill()
+      await load()
+      onMetaChanged?.()
+      if (res.warning) {
+        flash(`已启用服务端 ${res.skill.name}（${res.warning}）`, 'info')
+      } else {
+        flash(res.openviking_installed
+          ? `已安装并启用 ${res.skill.name}，同时已加入 OpenViking 技能库`
+          : `已安装并启用 ${res.skill.name}（配置 OpenViking 后还会自动同步到远端技能库）`)
+      }
+    } catch (err) {
+      flash((err as Error).message, 'err')
+    } finally {
+      setInstallingExp(false)
+    }
+  }
+
   return (
     <div>
-      <div className="row-between" style={{ marginBottom: 12 }}>
-        <span className="muted">启用的技能会自动注入服务端 Agent 的系统提示词中</span>
+      <div className="row-between" style={{ marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+        <span className="muted">启用的技能会自动注入服务端 Agent 的系统提示词中（ov-experience-memory 会在 OpenViking 已启用时挂载专用检索/读取工具）</span>
         {isAdmin && (
-          <div className="row">
+          <div className="row" style={{ flexWrap: 'wrap' }}>
+            <button className="btn btn-sm" disabled={installingExp || syncing} onClick={installExperience} title="安装 OpenViking ov-experience-memory 经验检索技能到服务端 Skills，并同步到 OpenViking 技能库">
+              <IconBrain size={14} /> {installingExp ? '安装中...' : '安装经验记忆 Skill'}
+            </button>
             <button className="btn btn-sm" disabled={syncing} onClick={syncFromOV}>
               <IconRefresh size={14} /> {syncing ? '同步中...' : '从 OpenViking 同步'}
             </button>

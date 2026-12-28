@@ -8,7 +8,7 @@
 
 自托管多设备控制平面 · FreeHand 与经典双引擎 · Computer Use 桌面助手 · 运行中实时引导与排队 · 个人微信协同
 
-[![Release](https://img.shields.io/badge/release-v1.14.0-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
+[![Release](https://img.shields.io/badge/release-v1.15.0-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
 [![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![React](https://img.shields.io/badge/React-19-20232a?style=flat-square&logo=react&logoColor=61dafb)](web/package.json)
 [![Node](https://img.shields.io/badge/Node.js-22+-43853d?style=flat-square&logo=nodedotjs&logoColor=white)](Dockerfile)
@@ -90,7 +90,7 @@
 使用与边界规则：
 
 - **切换入口**：
-  - 对话输入框工具栏右侧的「运行中发送方式」下拉（`引导对话` / `排队执行`）可随时切换并立即保存到账号。
+  - 对话输入框下方点击「选项」（工具栏按钮上直接显示当前是 `引导` 还是 `排队`），在弹出面板里切换「运行中发送方式」，立即保存到账号。
   - **系统设置 → 运行中发送方式** 卡片（所有登录成员可见，不限管理员）也可切换，附两种模式说明。
   - 偏好按用户隔离持久化在服务端（`system_settings` 表键 `chat_input_prefs:<userID>`），同时在本机浏览器缓存一份以加快首屏显示。
 - **待发面板**：消息在被真正消费前不会写入聊天历史，而是集中显示在输入框上方的待发卡片中，带模式徽章（引导/排队）、状态（待注入/注入中/待模型读取/排队中）、内容摘要和附件数。每个会话最多保留 **20 条**待发项，超出返回 `429`。
@@ -155,7 +155,7 @@
 
 - **一个端点配置多个模型**：管理员进入 **模型中心 → 添加端点**，填写供应商（OpenAI 兼容、DeepSeek、Ollama、vLLM、自定义）、Base URL 与 API Key，点击 **拉取模型列表** 批量勾选保存。重新拉取会保留已有勾选，上游未开放 `/models` 时可手动添加模型 ID。修改地址后需重新输入密钥或显式清除。
 - **思考等级与输出参数**：每个模型可设置别名、思考等级（自动 / 高 / 中 / 低 / 沿用上游）和最大输出 Token。自动模式优先采用上游公布的推荐值，其次按模型 ID 识别；遇到不支持推理参数的兼容接口可选「沿用上游」。保存后可逐个测试连通性。
-- **备用模型**：对话工具栏可指定「本次备用模型」。主模型连接失败或限流时自动切换重试（带熔断保护）；启用备用模型需每次确认上下文共享范围。备用授权仅限单次用户轮次。
+- **备用模型**：在对话工具栏「选项」面板中指定「本次备用模型」。主模型连接失败或限流时自动切换重试（带熔断保护）；启用备用模型需每次确认上下文共享范围。备用授权仅限单次用户轮次。
 
 ### Agent 执行设置（管理员）
 
@@ -182,6 +182,17 @@ FREEHAND_SANDBOX_NETWORK=none
 - **纯远程设备用法**：如果只在设备上执行、不需要服务端沙箱，可设置 `FREEHAND_LOCAL_PYTHON=python3`（指向服务端本机 Python 3.9+ 解释器）以本地子进程方式运行桥接，避免构建/拉取沙箱容器。
 - **沙箱隔离与限额**：沙箱网络默认 `none`（无外网，可改为 `bridge` 开启出站网络）；每个容器限制 1 核 CPU、768 MiB 内存、512 个进程。**切换执行位置不会自动同步项目文件。**
 - **Docker 安全**：Docker 管理权限基本等同宿主机 root 权限。不要将 Docker daemon socket 或 FreeHand 桥接端口（默认 `18097`）暴露到公网。Docker Compose 部署若未挂载 `/var/run/docker.sock`，建议显式设 `FREEHAND_ENABLED=false`。
+
+### OpenViking 记忆与经验技能（`ov-experience-memory`）
+
+在 **Agent 中心 → 记忆** 配置并启用 OpenViking 后，服务端内置 OpenViking 官方 [`ov-experience-memory`](https://github.com/volcengine/OpenViking/tree/main/examples/skills/ov-experience-memory) 经验检索技能的服务端适配版：
+
+- **自动写入服务端 Skills**：服务端启动时自动将 `ov-experience-memory` 种子写入 `agent_skills`（来源 `openviking`），默认启用；已存在同名技能时不覆盖管理员的停用或修改。管理员也可在 **Agent 中心 → 技能** 点击 **「安装经验记忆 Skill」**（接口 `POST /api/v1/memory/install-experience-skill`）一键重新安装并启用。
+- **同步进 OpenViking 技能库**：种子流程会在远端技能库尚无 `ov-experience-memory` 时，通过 `POST /api/v1/skills` 以内联 SKILL.md 方式自动推送（等效于 `npx skills add`，无需远端主机访问 GitHub），绝不覆盖远端同名技能；点击「安装经验记忆 Skill」按钮也会主动推送。
+- **真正可调用的两个运行时工具**：该技能不只注入提示词，还会在 OpenViking 已启用时向经典引擎和 FreeHand 同时挂载原生工具 **`openviking_find`**（支持 `query`、`target_uri`、`limit`、`context_type`，默认 `limit=5`）与 **`openviking_read`**（精确读取 `viking://` 文件 URI 正文）。
+- **密钥不出控制平面**：两个工具都在 Go 服务端通过 `memory.Client` 调用 OpenViking HTTP API，OpenViking API Key 永远不会下发到远程设备、沙箱或 shell 命令中。FreeHand 通过桥接扩展钩子 `tool_<name>` 回调服务端内部接口 `/api/v1/internal/freehand/ov-tool`（Bridge Key + 活跃 `run_id` + 会话/用户权限三重校验）执行。
+- **审计与卡片展示**：每次调用都会写入 `tool_calls` 记录（`DeviceName: "OpenViking"`、低风险级别）并推送 `tool_created` / `tool_start` / `tool_done` SSE 事件，前端显示为普通工具卡片。
+- **作用域与隔离**：仅在 OpenViking 已启用时注入技能提示词与工具；普通对话可用，项目会话、微信上下文、`resume` 断点续传和斜杠指令不会挂载该工具，也不会注入该技能提示词。既有「自动召回/自动保存」「同步远端 Skills」与手动搜索行为保持不变。
 
 ---
 
@@ -546,9 +557,10 @@ docker compose up -d server
 
 ### 对话工具栏与附件
 
-- **主模型**：选择本次对话使用的模型配置；项目会话模型跟随项目设置。
-- **Agent 引擎 / bash 执行位置**：仅未运行的空闲会话可修改（运行中禁用切换，防止半轮换引擎导致上下文不一致）。
-- **附件**：点击回形针添加文件或点击图片按钮上传，也可以直接在输入框 `Ctrl+V` 粘贴截图，或拖拽文件到窗口。单文件最大 **20 MB**，单张图片最大 **12 MB**。文本类文件会在服务端提取预览文本注入模型上下文；图片按多模态内容发送给支持视觉的模型。
+- **单行精简工具栏（桌面端与手机端统一）**：工具栏固定为一行，不再平铺多个下拉框导致换行拥挤——左侧依次是「附件（回形针）」「选项（含当前 `引导` / `排队` 模式徽章）」与一行省略的当前配置只读摘要（模型、引擎·执行位置、备用模型），右侧是「停止」（仅 AI 忙碌时出现）与「发送」。
+- **集中「选项」面板**：点击「选项」弹出设置面板。桌面端浮在输入框正上方，手机端（≤680px）变为带遮罩与安全区留白的底部抽屉；点击遮罩、按 `Escape` 或点「完成」关闭。所有下拉仍使用项目自带 `Choice` 组件（禁用原生 `<select>`）。
+  - 面板内集中了：**主模型**（项目会话模型跟随项目设置）、**运行中发送方式**（`引导对话` / `排队执行`，自动保存到账号）、**Agent 引擎**、**bash 执行位置**（仅未运行的空闲会话可修改，运行中禁用切换）、**本次备用模型**（启用后发送时需确认上下文共享）以及 **文件 / 图片上传** 入口。
+- **附件**：点击工具栏回形针或选项面板内的「文件 / 图片」按钮上传，也可以直接在输入框 `Ctrl+V` 粘贴截图，或拖拽文件到窗口。单文件最大 **20 MB**，单张图片最大 **12 MB**。文本类文件会在服务端提取预览文本注入模型上下文；图片按多模态内容发送给支持视觉的模型。
 - **运行中切换会话**：切换会话不会中断后台正在运行的轮次；切回时 `GET /sessions/{id}` 的 `turn_active` 与 `pending_inputs` 会完整恢复 Loading、停止按钮和待发面板。
 
 ### 斜杠指令
@@ -664,6 +676,7 @@ TOKEN=$(curl -fsS -X POST "$BASE/api/v1/auth/login" \
 | 自动化与扩展 | `GET/POST /api/v1/schedules` · `GET/POST /api/v1/tasks` | 定时任务与多步后台任务 |
 | | `GET/POST /api/v1/skills` · `GET/POST /api/v1/mcp` | Skills 与 MCP 服务器管理 |
 | | `GET/PUT /api/v1/memory` · `POST /api/v1/memory/search` | 记忆配置与检索 |
+| | `POST /api/v1/memory/install-experience-skill` | 安装/启用 `ov-experience-memory` 到服务端 Skills 并推送到 OpenViking 技能库（管理员） |
 | | `GET/POST /api/v1/weixin` · `GET /api/v1/weixin/projects` | 个人微信机器人配置与授权项目管理 |
 | 系统维护（管理员） | `GET/PUT/DELETE /api/v1/system/execution` | Agent 执行设置读取 / 保存 / 恢复默认 |
 | | `GET/PUT /api/v1/system/maintenance` · `POST /api/v1/system/backup` | 维护策略与立即备份数据库 |
@@ -814,7 +827,7 @@ data: {"items":[{"id":"in_abc","session_id":"chat_xxx","mode":"queue","status":"
 ### 设备端实时通道与内部接口
 
 - **执行端 WebSocket**：`agentd` 连接 `/ws/agent`（协议 `v1.0`），使用配对时签发的 `device_token` 鉴权，双向传输工具调用、流式输出分片、审批回执、截屏帧、心跳与更新指令。反向代理必须允许 WebSocket Upgrade。
-- **内部回调**：`/api/v1/internal/freehand/exec`、`cancel-exec` 与 `/api/v1/internal/freehand/context/{token}` 仅供同机 FreeHand 桥接进程通过回环地址调用，**必须按 Nginx 示例在公网入口返回 404**。
+- **内部回调**：`/api/v1/internal/freehand/exec`、`ov-tool`、`cancel-exec` 与 `/api/v1/internal/freehand/context/{token}` 仅供同机 FreeHand 桥接进程通过回环地址调用（带 `X-FreeHand-Bridge-Key` 鉴权），**必须按 Nginx 示例在公网入口返回 404**。
 
 ---
 
@@ -895,13 +908,13 @@ go test -p 2 ./... -count=1
 测试说明：
 
 - 后端测试覆盖存储层（SQLite/PostgreSQL 方言）、设备 Guard 白名单、审批与风险策略、SSE 断线重连游标、FreeHand 桥接与经典引擎循环、会话运行状态互斥，以及运行中引导/排队的并发不丢消息、停止清空、撤回墓碑和 HTTP 权限隔离。
-- 本机安装了 Python 3.9+（命令名 `python3` 或 `python` 可执行）时，`TestPythonBridgeSteerEndToEnd` 会拉起**真实的 Python 桥接服务器与上游 `run_turn` 循环**，配合脚本化 OpenAI SSE 模型端做端到端引导消费/撤回/未消费交回验证；没有 Python 的环境会自动跳过该用例。
+- 本机安装了 Python 3.9+（命令名 `python3` 或 `python` 可执行）时，`TestPythonBridgeSteerEndToEnd` 与 `TestPythonBridgeOpenVikingToolsEndToEnd` 会拉起**真实的 Python 桥接服务器与上游 `run_turn` 循环**，配合脚本化 OpenAI SSE 模型端做端到端引导消费/撤回/未消费交回，以及 `openviking_find`/`openviking_read` 注册、回调鉴权与不落 shell 验证；没有 Python 的环境会自动跳过这些用例。
 - 前端测试使用 `node:test` + `assert`，直接 import `web/src/*.ts` 纯函数模块，无需额外测试框架依赖。
 - CI 配置示例见 [deploy/ci.yml.example](deploy/ci.yml.example)（包含 `-race` 竞态检测）。
 
 ### Make 与 Windows 构建脚本
 
-仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.14.0`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
+仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.15.0`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
 
 ```bash
 make web            # 安装前端依赖并构建 web/dist

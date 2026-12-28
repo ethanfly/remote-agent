@@ -28,6 +28,23 @@ func (s *Server) handleFreeHandInternalExec(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, res)
 }
 
+// handleFreeHandInternalOpenVikingTool is called by the Python bridge sidecar to run
+// openviking_find / openviking_read on the control plane (bridge-key authenticated).
+func (s *Server) handleFreeHandInternalOpenVikingTool(w http.ResponseWriter, r *http.Request) {
+	if !s.coord.BridgeKeyForInternalHandler(r.Header.Get("X-FreeHand-Bridge-Key")) {
+		writeError(w, http.StatusUnauthorized, "unauthorized bridge request")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "exit_code": 1, "output": "read body failed: " + err.Error()})
+		return
+	}
+	res := s.coord.HandleFreeHandOpenVikingTool(r.Context(), body)
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleFreeHandInternalCancelExec(w http.ResponseWriter, r *http.Request) {
 	if !s.coord.BridgeKeyForInternalHandler(r.Header.Get("X-FreeHand-Bridge-Key")) {
 		writeError(w, http.StatusUnauthorized, "unauthorized bridge request")

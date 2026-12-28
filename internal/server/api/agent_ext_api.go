@@ -746,6 +746,30 @@ func (s *Server) handleSyncMemorySkills(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// handleInstallExperienceSkill installs the OpenViking ov-experience-memory skill
+// into server skills and (when configured) into OpenViking's own skill library.
+func (s *Server) handleInstallExperienceSkill(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	if u == nil || u.Role != "admin" {
+		writeError(w, http.StatusForbidden, "admin role required to install skills")
+		return
+	}
+	sk, ovInstalled, ovErr := s.coord.InstallExperienceSkill(r.Context(), u.ID)
+	if sk == nil {
+		writeError(w, http.StatusInternalServerError, "安装经验技能失败: "+ovErr.Error())
+		return
+	}
+	resp := map[string]any{
+		"ok":                   true,
+		"skill":                sk,
+		"openviking_installed": ovInstalled,
+	}
+	if ovErr != nil {
+		resp["warning"] = "已写入服务端 Skills，但同步到 OpenViking 远端技能库时返回错误：" + ovErr.Error()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func decodeJSONAllowEmpty(r *http.Request, dst any) error {
 	if r.Body == nil {
 		return nil

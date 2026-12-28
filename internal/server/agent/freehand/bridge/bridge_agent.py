@@ -8,12 +8,16 @@ The bridge customizes these methods of the upstream Agent:
      policy, risk classification, the approval center and audit logging, and runs the
       command on the target device or inside the Docker sandbox container.
   4. compact_context(): respects the administrator's opt-out even on overflow.
+  5. When enabled for a turn, registers openviking_find / openviking_read tools that
+     call back to the Go control plane (bridge-key authenticated), so OpenViking
+     credentials never enter the sandbox container or the remote device.
 
 The FreeHand loop, transcript.json context self-management, status meter and
 multi-turn submit()/start() state handling are all unmodified upstream code.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import sys
@@ -40,6 +44,60 @@ def _reject_host_image(*args: Any, **kwargs: Any) -> bytes:
 
 imagefiles.local_data = _reject_host_image
 
+OV_TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "openviking_find",
+        "description": (
+            "Semantic search in OpenViking without session context. For prior operational Experience, "
+            'pass target_uri="viking://~/memories/experiences". Returns hit URIs, scores and abstracts; '
+            "call openviking_read on a chosen URI to read its full body."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Concise search query: task goal, domain object, intended operation and key constraints (include error signature after a failure).",
+                },
+                "target_uri": {
+                    "type": "string",
+                    "description": 'Optional viking:// scope URI such as viking://~/memories/experiences. Leave empty to search across your space.',
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max results to return (default 5, max 20).",
+                },
+                "context_type": {
+                    "type": "string",
+                    "description": "Optional context type filter such as memory (usually omit for Experience).",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "openviking_read",
+        "description": (
+            "Read the exact text content of one OpenViking viking:// file URI (typically an Experience file URI "
+            "from openviking_find). Directories and non-viking paths are rejected."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "uri": {
+                    "type": "string",
+                    "description": "Exact canonical viking:// file URI without query or fragment (skip .abstract.md and .overview.md sidecars).",
+                }
+            },
+            "required": ["uri"],
+            "additionalProperties": False,
+        },
+    },
+]
+
 
 class BridgeAgent(_fh.Agent):
     def __init__(
@@ -57,6 +115,8 @@ class BridgeAgent(_fh.Agent):
         context_url: str = "",
         device_os: str = "",
         containerized: bool = True,
+        openviking_tools: bool = False,
+        ov_tool_url: str = "",
     ) -> None:
         super().__init__(root=root)
         self.log_to_stderr = False
@@ -72,6 +132,10 @@ class BridgeAgent(_fh.Agent):
         self._context_url = context_url
         self._device_os = (device_os or "").lower()
         self._containerized = containerized
+        self._ov_tools = bool(openviking_tools)
+        self._ov_tool_url = ov_tool_url or (
+            self._exec_url[: -len("/exec")] + "/ov-tool" if self._exec_url.endswith("/exec") else ""
+        )
         self.tool_outcome: tuple[Any, ...] | None = None
 
         # Live steering ("guide current turn") support. Bridge mode never installs upstream's
@@ -241,7 +305,97 @@ class BridgeAgent(_fh.Agent):
                 "seconds. The working directory persists across calls when you use cd. "
                 "For jobs that should keep running, start them detached and redirect output to a log file."
             )
+        if self._ov_tools:
+            specs.extend(copy.deepcopy(OV_TOOL_SPECS))
         return specs
+
+    def tool_openviking_find(self, args: dict[str, Any], k: int) -> str:
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return "openviking_find: query is required; nothing was searched"
+        clean: dict[str, Any] = {"query": query}
+        target_uri = str(args.get("target_uri") or "").strip()
+        if target_uri:
+            clean["target_uri"] = target_uri
+        context_type = str(args.get("context_type") or "").strip()
+        if context_type:
+            clean["context_type"] = context_type
+        try:
+            limit = int(args.get("limit") or 5)
+        except (TypeError, ValueError):
+            limit = 5
+        clean["limit"] = max(1, min(20, limit))
+        return self._call_ov_tool("openviking_find", clean, k)
+
+    def tool_openviking_read(self, args: dict[str, Any], k: int) -> str:
+        uri = str(args.get("uri") or "").strip()
+        if not uri.startswith("viking://") or "?" in uri or "#" in uri:
+            return "openviking_read: uri must be an exact canonical viking:// file URI without query or fragment"
+        return self._call_ov_tool("openviking_read", {"uri": uri}, k)
+
+    def _call_ov_tool(self, name: str, clean_args: dict[str, Any], k: int) -> str:
+        self._check_cancel()
+        if not self._ov_tool_url:
+            return f"{name}: OpenViking tool callback URL is not configured"
+        done = threading.Event()
+        box: dict[str, Any] = {}
+
+        def worker() -> None:
+            try:
+                payload = {
+                    "run_id": self._bridge_run_id,
+                    "session_id": self.h.name,
+                    "name": name,
+                    "args": clean_args,
+                }
+                req = urllib.request.Request(
+                    self._ov_tool_url,
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-FreeHand-Bridge-Key": self._bridge_key,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    box["data"] = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                box["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                done.set()
+
+        t1 = time.monotonic()
+        w = threading.Thread(target=worker, name=f"ov-tool-{k}", daemon=True)
+        w.start()
+        while not done.wait(0.2):
+            if self._cancel.is_set():
+                raise _fh.Cancelled()
+        self._check_cancel()
+        dur = time.monotonic() - t1
+
+        out_file = self.out_path(k)
+        if "error" in box:
+            text = f"{name}: bridge callback failed ({box['error']})"
+            self.tool_outcome = ("error", text)
+            self.journal("tool_error", tool=name, error=text[:2000])
+            try:
+                out_file.write_text(text, encoding="utf-8")
+            except Exception:
+                pass
+            return text
+
+        data = box.get("data") or {}
+        ok = bool(data.get("ok"))
+        text = str(data.get("output") or data.get("error") or "")
+        self.tool_outcome = ("ov-ok" if ok else "ov-err", hashlib.sha256(text.encode("utf-8")).digest())
+        try:
+            out_file.write_text(text, encoding="utf-8")
+        except Exception:
+            pass
+        self.journal("tool_result", tool=name, ok=ok, duration_s=round(dur, 1), chars=len(text), output=str(out_file))
+        max_chars = int(self.cfg.get("tool_output_max_chars") or 40000)
+        shown = _fh.truncate_middle(text, max_chars, str(out_file))
+        return shown.rstrip("\n") if shown.strip() else text
 
     def _cancel_remote_exec(self, req_id: str) -> None:
         try:

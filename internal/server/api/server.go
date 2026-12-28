@@ -179,6 +179,7 @@ func (s *Server) buildRouter() chi.Router {
 
 		// Internal callbacks from the FreeHand bridge sidecar / one-time context tokens.
 		api.Post("/internal/freehand/exec", s.handleFreeHandInternalExec)
+		api.Post("/internal/freehand/ov-tool", s.handleFreeHandInternalOpenVikingTool)
 		api.Post("/internal/freehand/cancel-exec", s.handleFreeHandInternalCancelExec)
 		api.Get("/internal/freehand/context/{token}", s.handleFreeHandContext)
 		api.Put("/internal/freehand/context/{token}", s.handleFreeHandContext)
@@ -220,6 +221,7 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Post("/memory/test", s.handleTestMemory)
 			pr.Post("/memory/search", s.handleSearchMemory)
 			pr.Post("/memory/sync-skills", s.handleSyncMemorySkills)
+			pr.Post("/memory/install-experience-skill", s.handleInstallExperienceSkill)
 
 			pr.Get("/events", s.handleUserSSE)
 

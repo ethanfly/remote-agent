@@ -6,8 +6,11 @@
 
 ## Layout
 
-- `runtime/`: unmodified upstream `src/freehand/runtime/*.py` (stdlib-only ReAct loop:
-  single `bash` tool, model-managed `transcript.json`, per-turn context/cost meter).
+- `runtime/`: upstream `src/freehand/runtime/*.py` (stdlib-only ReAct loop:
+  `bash` tool, model-managed `transcript.json`, per-turn context/cost meter), with one
+  bridge extension hook in `agent.py` (`run_turn` tool dispatch falls back to a
+  `tool_<name>` method when the subclass defines one) so `bridge_agent.py` can add
+  control-plane OpenViking tools without copying the upstream loop.
 - `prompt.md`: unmodified upstream `src/freehand/prompt.md` system prompt.
 - `bridge/bridge_agent.py` & `bridge/bridge_server.py` (this project, MIT-compatible):
   thin embedding bridge used by the Go server. Subclasses `runtime.agent.Agent`,

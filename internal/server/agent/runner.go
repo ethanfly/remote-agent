@@ -1078,7 +1078,17 @@ func (c *Coordinator) buildSkillsPrompt(ctx context.Context, scope string, statu
 		*status = "Skills 读取失败"
 		return ""
 	}
-	key := fingerprint(skills)
+	ovAllowed := c.openVikingSkillPromptAllowed(ctx)
+	if !ovAllowed && len(skills) > 0 {
+		filtered := make([]store.AgentSkill, 0, len(skills))
+		for _, sk := range skills {
+			if sk.Name != ExperienceSkillName {
+				filtered = append(filtered, sk)
+			}
+		}
+		skills = filtered
+	}
+	key := fmt.Sprintf("%t:%s", ovAllowed, fingerprint(skills))
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(skills) == 0 {
@@ -1387,6 +1397,7 @@ func (c *Coordinator) runSingleTurn(ctx context.Context, user *store.User, devic
 
 	tools := openAIToolsSchema()
 	var mcpDispatch map[string]mcpToolTarget
+	ovToolsOn := c.openVikingToolsAllowedForTurn(ctx, session, route, command) && memClient != nil
 	if route.Resume {
 		tools = nil
 		msgs = append(msgs, chatMsg{Role: "user", Content: "根据已有结果和部分回答继续作答。仅输出文字，不执行任何操作。"})
@@ -1395,6 +1406,9 @@ func (c *Coordinator) runSingleTurn(ctx context.Context, user *store.User, devic
 		mcpSchemas, mcpDispatch = c.discoverMCPTools(ctx, scope, &mcpStatus)
 		if len(mcpSchemas) > 0 {
 			tools = append(tools, mcpSchemas...)
+		}
+		if ovToolsOn {
+			tools = append(tools, openVikingToolSchemas()...)
 		}
 
 	}
@@ -1584,6 +1598,8 @@ func (c *Coordinator) runSingleTurn(ctx context.Context, user *store.User, devic
 				execErr = errStopped
 			} else if builtin, ok := builtinToolMap[tc.Function.Name]; ok {
 				rec, execErr = c.ExecuteTool(ctx, user, device, session.ID, builtin, argsRaw)
+			} else if ovToolsOn && isOpenVikingToolName(tc.Function.Name) {
+				rec, execErr = c.executeOpenVikingTool(ctx, user, device, session.ID, tc.Function.Name, argsRaw, memClient)
 			} else if target, ok := mcpDispatch[tc.Function.Name]; ok {
 				rec, execErr = c.executeMCPTool(ctx, user, device, session.ID, target, argsRaw)
 			} else {

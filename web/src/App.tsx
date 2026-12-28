@@ -10,6 +10,7 @@ import { useHistory } from './useHistory'
 import { VirtualList, ToolOutput } from './VirtualList'
 import { usageText } from './stream'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { api, ApiError } from './api'
 import {
   IconAlert,
@@ -1261,6 +1262,50 @@ function ConsoleView({
   const [clearingPending, setClearingPending] = useState(false)
   const [stoppingTurn, setStoppingTurn] = useState(false)
   const [modeSaving, setModeSaving] = useState(false)
+  const [optionsOpen, setOptionsOpen] = useState(false)
+  const [optionsPos, setOptionsPos] = useState<{ left: number; bottom: number; width: number } | null>(null)
+  const optionsTriggerRef = useRef<HTMLButtonElement>(null)
+  const composerFormRef = useRef<HTMLFormElement>(null)
+  useEffect(() => {
+    setOptionsOpen(false)
+  }, [activeSessionId, device?.id])
+  useEffect(() => {
+    if (!optionsOpen) return
+    const position = () => {
+      if (window.innerWidth <= 680) {
+        setOptionsPos(null)
+        return
+      }
+      const r = composerFormRef.current?.getBoundingClientRect()
+      if (!r) {
+        setOptionsPos(null)
+        return
+      }
+      const maxW = Math.max(320, window.innerWidth - 24)
+      const width = Math.min(Math.max(r.width, 500), 660, maxW)
+      const left = Math.max(12, Math.min(r.left + (r.width - width) / 2, window.innerWidth - width - 12))
+      const bottom = Math.max(8, window.innerHeight - r.top + 10)
+      setOptionsPos({ left, bottom, width })
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOptionsOpen(false)
+        optionsTriggerRef.current?.focus({ preventScroll: true })
+      }
+    }
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    position()
+    window.addEventListener('resize', position)
+    window.visualViewport?.addEventListener('resize', position)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.body.style.overflow = prevOverflow
+      window.removeEventListener('resize', position)
+      window.visualViewport?.removeEventListener('resize', position)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [optionsOpen])
   const [dragging, setDragging] = useState(false)
   const [previewAtt, setPreviewAtt] = useState<Attachment | null>(null)
   const [showMobileSessions, setShowMobileSessions] = useState(false)
@@ -1725,6 +1770,12 @@ function ConsoleView({
     ? '受限工作区已禁用交互终端' : device.paused ? '设备已暂停' : device.status !== 'online' ? '设备离线'
     : !device.capabilities?.includes('terminal.v1') ? '设备不支持交互终端' : ''
   const modelItems = models.map(m => ({ value: m.id, label: m.name, hint: [m.endpoint_name || m.provider, m.model].join(' · '), badge: m.is_default ? '默认' : undefined }))
+  const selectedModelLabel = models.find(m => m.id === selectedModelId)?.name || meta?.llm_model || (models.length ? models[0].name : '默认模型')
+  const composerSummaryText = [
+    selectedModelLabel,
+    freehandEnabled ? `${engineChoice === 'freehand' ? 'FreeHand' : '经典'} · ${engineChoice === 'freehand' && sandboxSelected ? '沙箱' : '设备'}` : '',
+    backupId ? '含备用模型' : '',
+  ].filter(Boolean).join(' ｜ ')
   const targetReady = device.status !== 'revoked' && (sandboxSelected || (device.status === 'online' && !device.paused))
   const canSend = !(agentBusy.active ? (device?.my_role === 'viewer' || Boolean(activeSessionId && !activeSession)) : configLocked)
     && !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && targetReady
@@ -2212,6 +2263,7 @@ function ConsoleView({
 
           {mode === 'chat' ? (
             <form
+              ref={composerFormRef}
               className="composer-box"
               onSubmit={(e) => { e.preventDefault(); void submitChat(prompt) }}
             >
@@ -2258,67 +2310,29 @@ function ConsoleView({
                   <button
                     type="button"
                     className="composer-tool-btn"
-                    title="添加文件（或拖拽文件到此处）"
+                    title="添加文件或图片（也可 Ctrl+V 粘贴截图、拖拽到窗口）"
+                    aria-label="添加附件"
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <IconPaperclip size={17} />
                   </button>
                   <button
                     type="button"
-                    className="composer-tool-btn"
-                    title="上传图片（也可直接 Ctrl+V 粘贴截图）"
-                    onClick={() => imageInputRef.current?.click()}
+                    ref={optionsTriggerRef}
+                    className={`composer-options-trigger ${optionsOpen ? 'is-open' : ''}`}
+                    aria-haspopup="dialog"
+                    aria-expanded={optionsOpen}
+                    aria-label="对话功能选项"
+                    title={`集中设置模型、引擎、执行位置与运行中发送方式 · 当前：${composerSummaryText}`}
+                    onClick={() => setOptionsOpen((o) => !o)}
                   >
-                    <IconImage size={17} />
-                    <span className="hide-mobile">图片</span>
+                    <IconSettings size={14} />
+                    <span className="composer-options-word">选项</span>
+                    <span className={`composer-mode-badge ${inputMode === 'queue' ? 'is-queue' : ''}`}>
+                      {inputMode === 'queue' ? '排队' : '引导'}
+                    </span>
                   </button>
-
-                  {models.length > 0 ? (
-                    <Choice label="主模型" above icon={<IconCpu size={14} />} items={modelItems} value={selectedModelId}
-                      disabled={!!project || configLocked || sending} onChange={setSelectedModelId} />
-                  ) : (
-                    meta?.llm_configured && <span className="pill pill-low mono">{meta.llm_model}</span>
-                  )}
-
-                  {freehandEnabled && (
-                    <Choice label="Agent 引擎" above icon={<IconBrain size={14} />} value={engineChoice}
-                      disabled={configLocked || sending} onChange={changeEngine} items={[
-                        {value:'freehand', label:'FreeHand', hint:'通过 bash 在设备或沙箱执行', badge:!project && defaultEngine === 'freehand' ? '默认' : undefined},
-                        {value:'classic', label:'经典多工具', hint:'使用设备上的命令、文件与搜索工具', badge:project || defaultEngine === 'classic' ? '默认' : undefined},
-                      ]} />
-                  )}
-
-                  {freehandEnabled && (
-                    <Choice label="bash 执行位置" above className={sandboxSelected ? 'sandbox-choice' : 'target-choice'}
-                      disabled={engineChoice !== 'freehand' || configLocked || sending} value={sandboxSelected ? 'sandbox' : 'device'}
-                      title={engineChoice !== 'freehand' ? '经典多工具始终在当前远程设备执行' : undefined}
-                      onChange={changeTarget} items={[
-                        {value:'device', label:'远程设备', icon:<IconMonitor size={15} />, hint:`直接在 ${device.name} 上执行`,
-                          badge:device.paused ? '已暂停' : device.status === 'online' ? '在线' : '离线'},
-                        {value:'sandbox', label:'服务端沙箱', icon:<IconShield size={15} />, hint:'在隔离容器执行，设备离线也可用'},
-                      ]} />
-                  )}
-
-                  {models.length > 1 && (
-                    <Choice label="本次备用模型" prefix="备用" above className="backup-choice" icon={<IconRefresh size={13} />} value={backupId}
-                      disabled={configLocked || sending} onChange={setBackupId} title="主模型失败时使用备用模型重试，发送时确认"
-                      items={[{value:'', label:'不启用', hint:'本次只使用主模型'}, ...modelItems.filter(m => m.value !== selectedModelId)]} />
-                  )}
-
-                  <Choice
-                    label="运行中发送方式"
-                    above
-                    className={`live-mode-choice ${inputMode === 'steer' ? 'live-steer' : 'live-queue'}`}
-                    icon={<IconSend size={13} />}
-                    value={inputMode}
-                    disabled={modeSaving || device?.my_role === 'viewer'}
-                    onChange={(v) => void changeLiveInputMode(v as LiveInputMode)}
-                    title="AI 执行中继续发送的行为（自动保存到账号设置）：引导 = 当前步骤结束后注入；排队 = 本轮结束后依次执行"
-                    items={[
-                      { value: 'steer', label: '引导对话', hint: '当前步骤结束后注入正在进行的对话', badge: inputMode === 'steer' ? '当前' : undefined },
-                      { value: 'queue', label: '排队执行', hint: '本轮结束后按顺序作为下一轮执行', badge: inputMode === 'queue' ? '当前' : undefined },
-                    ]}
-                  />
+                  <span className="composer-summary" title={composerSummaryText}>{composerSummaryText}</span>
                 </div>
 
                 <div className="composer-actions">
@@ -2456,6 +2470,154 @@ function ConsoleView({
           </div>
         )}
       </div>
+
+      {optionsOpen && createPortal(
+        <div
+          className="composer-options-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setOptionsOpen(false)
+              optionsTriggerRef.current?.focus({ preventScroll: true })
+            }
+          }}
+        >
+          <div
+            className={`composer-options-panel ${optionsPos ? 'is-floating' : ''}`}
+            role="dialog"
+            aria-modal="true"
+            aria-label="对话功能选项"
+            style={optionsPos ? { left: optionsPos.left, bottom: optionsPos.bottom, width: optionsPos.width } : undefined}
+          >
+            <div className="composer-options-head">
+              <div className="composer-options-title">
+                <IconSettings size={15} />
+                <strong>对话功能选项</strong>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭选项面板"
+                onClick={() => {
+                  setOptionsOpen(false)
+                  optionsTriggerRef.current?.focus({ preventScroll: true })
+                }}
+              >
+                <IconX size={16} />
+              </button>
+            </div>
+
+            <div className="composer-options-body">
+              <div className="composer-options-grid">
+                <div className="composer-option-card">
+                  <div className="composer-option-label">
+                    <span>主模型</span>
+                    <small>{project ? '项目固定模型' : '本轮对话使用'}</small>
+                  </div>
+                  {models.length > 0 ? (
+                    <Choice label="主模型" icon={<IconCpu size={14} />} items={modelItems} value={selectedModelId}
+                      disabled={!!project || configLocked || sending} onChange={setSelectedModelId} />
+                  ) : (
+                    <div className="composer-option-fallback">
+                      {meta?.llm_configured ? <span className="mono">{meta.llm_model}</span> : <span>未配置模型，请前往模型中心</span>}
+                    </div>
+                  )}
+                </div>
+
+                <div className="composer-option-card">
+                  <div className="composer-option-label">
+                    <span>运行中发送方式</span>
+                    <small>自动保存到账号</small>
+                  </div>
+                  <Choice
+                    label="运行中发送方式"
+                    className={inputMode === 'steer' ? 'live-steer' : 'live-queue'}
+                    icon={<IconSend size={13} />}
+                    value={inputMode}
+                    disabled={modeSaving || device?.my_role === 'viewer'}
+                    onChange={(v) => void changeLiveInputMode(v as LiveInputMode)}
+                    items={[
+                      { value: 'steer', label: '引导对话', hint: '当前步骤结束后注入正在进行的对话', badge: inputMode === 'steer' ? '当前' : undefined },
+                      { value: 'queue', label: '排队执行', hint: '本轮结束后按顺序作为下一轮执行', badge: inputMode === 'queue' ? '当前' : undefined },
+                    ]}
+                  />
+                </div>
+
+                {freehandEnabled && (
+                  <div className="composer-option-card">
+                    <div className="composer-option-label">
+                      <span>Agent 引擎</span>
+                      <small>{project ? '项目会话' : activeSessionId ? '当前会话' : '下次新建会话'}</small>
+                    </div>
+                    <Choice label="Agent 引擎" icon={<IconBrain size={14} />} value={engineChoice}
+                      disabled={configLocked || sending} onChange={changeEngine} items={[
+                        { value: 'freehand', label: 'FreeHand', hint: '通过 bash 在设备或沙箱执行', badge: !project && defaultEngine === 'freehand' ? '默认' : undefined },
+                        { value: 'classic', label: '经典多工具', hint: '使用设备上的命令、文件与搜索工具', badge: project || defaultEngine === 'classic' ? '默认' : undefined },
+                      ]} />
+                  </div>
+                )}
+
+                {freehandEnabled && (
+                  <div className="composer-option-card">
+                    <div className="composer-option-label">
+                      <span>bash 执行位置</span>
+                      <small>{engineChoice !== 'freehand' ? '经典引擎固定远程设备' : sandboxSelected ? '隔离容器执行' : `直接在 ${device.name} 执行`}</small>
+                    </div>
+                    <Choice label="bash 执行位置" className={sandboxSelected ? 'sandbox-choice' : 'target-choice'}
+                      disabled={engineChoice !== 'freehand' || configLocked || sending} value={sandboxSelected ? 'sandbox' : 'device'}
+                      title={engineChoice !== 'freehand' ? '经典多工具始终在当前远程设备执行' : undefined}
+                      onChange={changeTarget} items={[
+                        { value: 'device', label: '远程设备', icon: <IconMonitor size={15} />, hint: `直接在 ${device.name} 上执行`, badge: device.paused ? '已暂停' : device.status === 'online' ? '在线' : '离线' },
+                        { value: 'sandbox', label: '服务端沙箱', icon: <IconShield size={15} />, hint: '在隔离容器执行，设备离线也可用' },
+                      ]} />
+                  </div>
+                )}
+
+                {models.length > 1 && (
+                  <div className="composer-option-card composer-option-card-wide">
+                    <div className="composer-option-label">
+                      <span>本次备用模型</span>
+                      <small>主模型失败时使用备用模型重试，发送时确认</small>
+                    </div>
+                    <Choice label="本次备用模型" prefix="备用" className="backup-choice" icon={<IconRefresh size={13} />} value={backupId}
+                      disabled={configLocked || sending} onChange={setBackupId}
+                      items={[{ value: '', label: '不启用备用模型', hint: '本次只使用主模型' }, ...modelItems.filter(m => m.value !== selectedModelId)]} />
+                  </div>
+                )}
+              </div>
+
+              <div className="composer-options-attach">
+                <span className="composer-options-attach-label">附件上传</span>
+                <div className="composer-options-attach-btns">
+                  <button type="button" className="btn btn-sm" onClick={() => { setOptionsOpen(false); fileInputRef.current?.click() }}>
+                    <IconPaperclip size={14} /> 文件
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => { setOptionsOpen(false); imageInputRef.current?.click() }}>
+                    <IconImage size={14} /> 图片
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="composer-options-foot">
+              <span className="composer-options-status">
+                {savingConfig || modeSaving ? '正在保存选项…' : inputMode === 'queue' ? '执行中发送将排队到下一轮' : '执行中发送将在当前步骤后注入'}
+              </span>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setOptionsOpen(false)
+                  optionsTriggerRef.current?.focus({ preventScroll: true })
+                  textareaRef.current?.focus({ preventScroll: true })
+                }}
+              >
+                完成
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
 
       <ImageLightbox att={previewAtt} onClose={() => setPreviewAtt(null)} />
     </div>

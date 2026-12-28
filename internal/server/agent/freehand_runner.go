@@ -556,6 +556,7 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 		"seed_history":           seedHistory,
 		"reset":                  resetHistory,
 		"stream_idle_timeout_ms": int(timeoutOr(c.cfg.LLMIdleTimeout, 180).Milliseconds()) + 60000,
+		"openviking_tools":       memClient != nil && c.openVikingToolsAllowedForTurn(ctx, session, route, false),
 	}
 
 	finishedCh := make(chan struct{})
