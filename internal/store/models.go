@@ -78,13 +78,15 @@ type DeviceGrant struct {
 }
 
 type ChatSession struct {
-	Project   *Project `json:"project,omitempty"`
-	ID        string   `json:"id"`
-	UserID    string   `json:"user_id"`
-	DeviceID  string   `json:"device_id"`
-	Title     string   `json:"title"`
-	CreatedAt int64    `json:"created_at"`
-	UpdatedAt int64    `json:"updated_at"`
+	Project     *Project `json:"project,omitempty"`
+	ID          string   `json:"id"`
+	UserID      string   `json:"user_id"`
+	DeviceID    string   `json:"device_id"`
+	Title       string   `json:"title"`
+	AgentEngine string   `json:"agent_engine,omitempty"` // "" | "freehand" (default) | "classic"
+	BashTarget  string   `json:"bash_target,omitempty"`  // "" | "device" (default) | "sandbox"
+	CreatedAt   int64    `json:"created_at"`
+	UpdatedAt   int64    `json:"updated_at"`
 }
 
 type Message struct {

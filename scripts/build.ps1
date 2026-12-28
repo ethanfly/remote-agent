@@ -1,8 +1,14 @@
 # Build script for Windows (produces Windows agentd.exe + Linux/Windows server binaries)
 param(
-    [string]$Version = "1.8.0"
+    [string]$Version = "1.9.1",
+    [string]$ServerVersion = ""
 )
 $ErrorActionPreference = "Stop"
+$serverFlags = "-s -w"
+if ($ServerVersion) {
+    if ($ServerVersion -notmatch '^[0-9A-Za-z.\-]{1,32}$') { throw "Invalid server version" }
+    $serverFlags += " -X main.Version=$ServerVersion"
+}
 
 $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
@@ -24,12 +30,12 @@ try {
     go build -trimpath -ldflags="-s -w -H=windowsgui -X main.Version=$Version" -o "bin/agentd.exe" ./cmd/agentd
 
     Write-Host "==> Building Windows server (bin/remote-agent-server.exe)..." -ForegroundColor Cyan
-    go build -trimpath -ldflags="-s -w -X main.Version=$Version" -o "bin/remote-agent-server.exe" ./cmd/server
+    go build -trimpath -ldflags $serverFlags -o "bin/remote-agent-server.exe" ./cmd/server
 
-    Write-Host "==> Cross-compiling Linux amd64 server for Baota Panel (bin/remote-agent-server-linux-amd64)..." -ForegroundColor Cyan
+    Write-Host "==> Cross-compiling Linux amd64 server (bin/remote-agent-server-linux-amd64)..." -ForegroundColor Cyan
     $env:GOOS = "linux"
     $env:GOARCH = "amd64"
-    go build -trimpath -ldflags="-s -w -X main.Version=$Version" -o "bin/remote-agent-server-linux-amd64" ./cmd/server
+    go build -trimpath -ldflags $serverFlags -o "bin/remote-agent-server-linux-amd64" ./cmd/server
 
     Write-Host "==> Done! Artifacts in ./bin:" -ForegroundColor Green
     Get-ChildItem "bin" | Select-Object Name, Length

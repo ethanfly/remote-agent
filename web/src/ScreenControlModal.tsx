@@ -2,6 +2,7 @@ import { bytesToBase64, joinChildPath, runDeviceToolTracked } from './toolRunner
 import { beginFrame, canControl, profile, transfer, moveGate, drawFrame, frameResume, screenPoint, captureNeedsRetry } from './screenStream'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
+import { Choice } from './Choice'
 import { IconExternal, IconMouse, IconRefresh, IconSend, IconShield, IconStop, IconTerminal, IconX } from './Icons'
 import { formatBytes } from './Attachments'
 import type { Device, InputControlArgsPayload, InputGrant, ScreenPreview } from './types'
@@ -486,34 +487,15 @@ export function ScreenControlModal({
             )}
           </div>
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-            <select
-              className="select"
-              style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
-              disabled={loading} value={monitorSel}
-              onChange={(e) => {
-                setMonitorSel(e.target.value)
-                void capture({ skipUnchanged: false, monitorOverride: e.target.value })
-              }}
-              title="选择要查看的显示器"
-            >
-              <option value="1">主屏（显示器 1）</option>
-              {Array.from({ length: Math.max(0, monitorCount - 1) }, (_, idx) => idx + 2).map((n) => (
-                <option key={n} value={String(n)}>显示器 {n}</option>
-              ))}
-              <option value="-1">全部屏幕（完整桌面）</option>
-            </select>
-            <select
-              className="select mono"
-              style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
-              disabled={loading} value={maxWidth}
-              onChange={(e) => {maxWidthRef.current=e.target.value; setMaxWidth(e.target.value); void capture()}}
-              title="截图最大输出宽度"
-            >
-              <option value="auto">自适应</option><option value="hd">高清 4K</option><option value="1280">1280px</option>
-              <option value="1600">1600px</option>
-              <option value="1920">1920px</option>
-              <option value="2560">2560px</option>
-            </select>
+            <Choice label="选择显示器" className="compact" disabled={loading} value={monitorSel}
+              onChange={v => { setMonitorSel(v); void capture({ skipUnchanged: false, monitorOverride: v }) }}
+              items={[{value:'1',label:'主屏（显示器 1）'},
+                ...Array.from({length:Math.max(0, monitorCount - 1)}, (_, i) => ({value:String(i+2),label:`显示器 ${i+2}`})),
+                {value:'-1',label:'全部屏幕（完整桌面）'}]} />
+            <Choice label="截图最大输出宽度" className="compact mono" disabled={loading} value={maxWidth}
+              onChange={v => { maxWidthRef.current=v; setMaxWidth(v); void capture() }}
+              items={[{value:'auto',label:'自适应'},{value:'hd',label:'高清 4K'},
+                ...['1280','1600','1920','2560'].map(value => ({value,label:value+'px'}))]} />
             <label className="toggle-inline" title="每 1.5 秒自动截屏；画面未变化时客户端直接复用缓存、不重复传输也不产生审计记录">
               <input type="checkbox" checked={auto} onChange={(e) => {
                 if (e.target.checked) resumeFrame.allow()

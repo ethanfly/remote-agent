@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Choice } from './Choice'
 import {
   IconAlert,
   IconArrowUp,
@@ -458,23 +459,9 @@ export function FilesView({
           <div className="page-desc">直接浏览、上传、下载与维护远端执行端工作目录文件（受目录白名单、审批与审计策略约束）</div>
         </div>
         <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-          <select
-            className="select"
-            style={{ minWidth: 200 }}
-            value={deviceId}
-            onChange={(e) => {
-              setDeviceId(e.target.value)
-              setCwd('')
-              setListing(null)
-            }}
-          >
-            {operable.length === 0 && <option value="">无可操作设备（viewer 只读角色不可浏览文件）</option>}
-            {operable.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}（{d.status === 'online' ? '在线' : '离线'}）
-              </option>
-            ))}
-          </select>
+          <Choice label="文件管理设备" className="compact" value={deviceId} placeholder="无可操作设备（viewer 只读角色不可浏览文件）"
+            onChange={v => { setDeviceId(v); setCwd(''); setListing(null) }}
+            items={operable.map(d => ({value:d.id,label:`${d.name}（${d.status === 'online' ? '在线' : '离线'}）`}))} />
           <button className="btn" onClick={() => loadDir(cwd)} disabled={!deviceId || loading || !cwd}>
             <IconRefresh size={14} className={loading ? 'spin' : undefined} /> 刷新目录
           </button>

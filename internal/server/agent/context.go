@@ -15,19 +15,28 @@ func fingerprint(v any) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%#v", v))))
 }
 
-func inputBudget(route Route) int {
+func classicLimits(model *ResolvedLLM) (window, output int) {
 	var windows map[string]int
 	_ = json.Unmarshal([]byte(os.Getenv("AGENT_CONTEXT_WINDOWS")), &windows)
+	window, output = windows[model.Model], model.MaxTokens
+	if window <= 0 {
+		window = 32768
+		// A profile may allow more output than our conservative default window.
+		// Keep the request and the input budget consistent until a window is configured.
+		if output >= window {
+			output = 4096
+		}
+	}
+	return window, output
+}
+
+func inputBudget(route Route) int {
 	limit := 2000000
 	for _, model := range []*ResolvedLLM{route.Primary, route.Backup} {
 		if model == nil {
 			continue
 		}
-		window := windows[model.Model]
-		if window <= 0 {
-			window = 32768
-		}
-		reserve := model.MaxTokens
+		window, reserve := classicLimits(model)
 		if reserve <= 0 {
 			reserve = 4096
 		}

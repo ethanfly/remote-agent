@@ -73,6 +73,8 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 		SessionTTL:        time.Hour,
 		PairingTTLSec:     300,
 		AgentUpdateDir:    t.TempDir(),
+		FreeHandEnabled:   true,
+		FreeHandDir:       t.TempDir(),
 	}
 	broker := sse.NewBroker()
 	h := hub.New(st, "test-1.0", nil)
@@ -302,6 +304,37 @@ func TestEndToEndControlPlaneAndDaemon(t *testing.T) {
 	}
 	var sess store.ChatSession
 	_ = json.Unmarshal(data, &sess)
+	t.Run("FreeHand access and session configuration", func(t *testing.T) {
+		url := ts.URL + "/api/v1/sessions/" + sess.ID + "/agent-config"
+		cfg := map[string]string{"agent_engine": "freehand", "bash_target": "sandbox"}
+		for _, path := range []string{"exec", "cancel-exec"} {
+			if status, _ := doJSON(t, hc, "POST", ts.URL+"/api/v1/internal/freehand/"+path, aliceAuth.Token, cfg); status != 401 {
+				t.Fatalf("bridge endpoint %s: %d", path, status)
+			}
+		}
+		if status, _ := doJSON(t, hc, "GET", ts.URL+"/api/v1/internal/freehand/context/"+strings.Repeat("0", 64), aliceAuth.Token, nil); status != 403 {
+			t.Fatalf("bad context token: %d", status)
+		}
+		if status, _ := doJSON(t, hc, "PATCH", url, bobAuth.Token, cfg); status != 403 {
+			t.Fatalf("viewer changed configuration: %d", status)
+		}
+		if status, _ := doJSON(t, hc, "PATCH", url, aliceAuth.Token, map[string]string{"bash_target": "host"}); status != 400 {
+			t.Fatalf("invalid target: %d", status)
+		}
+		_, finish := coord.BeginTurn(sess.ID)
+		status, _ := doJSON(t, hc, "PATCH", url, aliceAuth.Token, cfg)
+		finish()
+		if status != 409 {
+			t.Fatalf("concurrent patch: %d", status)
+		}
+		if status, _ := doJSON(t, hc, "PATCH", url, aliceAuth.Token, cfg); status != 200 {
+			t.Fatalf("update failed: %d", status)
+		}
+		stored, err := st.GetChatSession(ctx, sess.ID)
+		if err != nil || stored.AgentEngine != "freehand" || stored.BashTarget != "sandbox" {
+			t.Fatal("settings not saved")
+		}
+	})
 
 	// 7. Bob (viewer) tries to create a session & execute tool -> forbidden!
 	code, data = doJSON(t, hc, "POST", ts.URL+"/api/v1/sessions", bobAuth.Token, map[string]string{

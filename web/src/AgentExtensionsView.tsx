@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { api } from './api'
+import { Choice, choiceItems } from './Choice'
 import {
   IconBook,
   IconBrain,
@@ -549,11 +550,8 @@ function MCPModal({
           </div>
           <div className="field">
             <label>传输方式</label>
-            <select className="select" value={transport} onChange={(e) => setTransport(e.target.value)}>
-              <option value="http">Streamable HTTP</option>
-              <option value="sse">HTTP + SSE (旧版)</option>
-              <option value="stdio">stdio（服务端本地命令）</option>
-            </select>
+            <Choice label="传输方式" value={transport} onChange={setTransport}
+              items={choiceItems({http:'Streamable HTTP',sse:'HTTP + SSE (旧版)',stdio:'stdio（服务端本地命令）'})} />
           </div>
         </div>
 
@@ -741,7 +739,7 @@ function MemoryPanel({
               disabled={!isAdmin}
               value={cfg.base_url}
               onChange={(e) => setCfg({ ...cfg, base_url: e.target.value })}
-              placeholder="https://openviking.ethan.team"
+              placeholder="https://memory.example.com"
             />
           </div>
           <div className="field">
@@ -751,7 +749,7 @@ function MemoryPanel({
               disabled={!isAdmin}
               value={cfg.account}
               onChange={(e) => setCfg({ ...cfg, account: e.target.value })}
-              placeholder="ethan"
+              placeholder="demo"
             />
           </div>
         </div>

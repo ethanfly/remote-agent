@@ -1,24 +1,33 @@
-# Build & release script for Remote Agent (v1.8.0+)
+# Build & release script for Remote Agent (v1.9.1+)
 # Examples:
-#   .\scripts\release.ps1 -Version 1.8.0 -BuildServer
-#   .\scripts\release.ps1 -Version 1.8.0 -BuildServer -Publish -Username ethan -Password '...'
-#   .\scripts\release.ps1 -Version 1.8.0 -Publish -Cookie "ra_session=..." -PushAll
+#   .\scripts\release.ps1 -Version 1.9.1 -BuildServer
+#   .\scripts\release.ps1 -Version 1.9.1 -Publish -ServerUrl https://agent.example.com
+#   .\scripts\release.ps1 -Version 1.9.1 -Publish -ServerUrl $env:RA_SERVER_URL -Cookie $env:RA_SESSION -PushAll
 param(
-    [string]$Version = "1.8.0",
+    [string]$Version = "1.9.1",
     [switch]$SkipTests,
     [string[]]$Platforms = @("windows/amd64", "linux/amd64"),
     [switch]$BuildServer,
     [switch]$Publish,
-    [string]$ServerUrl = "https://agent.ethan.team",
+    [string]$ServerUrl = $env:RA_SERVER_URL,
     [string]$Username = "",
     [string]$Password = "",
     [string]$MfaCode = "",
     [string]$Cookie = "",
     [string]$Notes = "",
-    [switch]$PushAll
+    [switch]$PushAll,
+    [string]$ServerVersion = ""
 )
 
 $ErrorActionPreference = "Stop"
+$serverFlags = "-s -w"
+if ($ServerVersion) {
+    if ($ServerVersion -notmatch '^[0-9A-Za-z.\-]{1,32}$') { throw "Invalid server version" }
+    $serverFlags += " -X main.Version=$ServerVersion"
+}
+if ($Publish -and [string]::IsNullOrWhiteSpace($ServerUrl)) {
+    throw "Set -ServerUrl or RA_SERVER_URL before publishing."
+}
 $Version = $Version.Trim().TrimStart('v')
 if ($Version -notmatch '^[0-9A-Za-z.\-]{1,32}$') {
     throw "Invalid version format: $Version"
@@ -77,13 +86,13 @@ try {
         Write-Host "==> Building Windows server (bin/remote-agent-server.exe)..." -ForegroundColor Cyan
         $env:GOOS = "windows"
         $env:GOARCH = "amd64"
-        go build -trimpath -ldflags "-s -w -X main.Version=$Version" -o "bin/remote-agent-server.exe" ./cmd/server
+        go build -trimpath -ldflags $serverFlags -o "bin/remote-agent-server.exe" ./cmd/server
         if ($LASTEXITCODE -ne 0) { throw "Windows server build failed" }
 
-        Write-Host "==> Building Linux amd64 server for Baota Panel (bin/remote-agent-server-linux-amd64)..." -ForegroundColor Cyan
+        Write-Host "==> Building Linux amd64 server (bin/remote-agent-server-linux-amd64)..." -ForegroundColor Cyan
         $env:GOOS = "linux"
         $env:GOARCH = "amd64"
-        go build -trimpath -ldflags "-s -w -X main.Version=$Version" -o "bin/remote-agent-server-linux-amd64" ./cmd/server
+        go build -trimpath -ldflags $serverFlags -o "bin/remote-agent-server-linux-amd64" ./cmd/server
         if ($LASTEXITCODE -ne 0) { throw "Linux server build failed" }
     }
 

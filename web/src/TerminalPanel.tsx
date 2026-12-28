@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Terminal } from '@xterm/xterm'
+import { IconTerminal } from './Icons'
 import { req } from './api'
 import '@xterm/xterm/css/xterm.css'
 import { analysisDraft } from './terminalSelection'
@@ -184,18 +185,22 @@ export default function TerminalPanel({device, analyze, dismiss}: Props & {dismi
   }
   const [hidden, setHidden] = useState(false)
   return <>
-    {hidden && <button className="btn btn-sm" onClick={() => setHidden(false)}>返回终端</button>}
+    {hidden && <button className="btn btn-sm terminal-entry" onClick={() => setHidden(false)}><IconTerminal size={14} />返回终端</button>}
     <aside hidden={hidden} className="terminal-panel" aria-label="交互终端">
-      <div className="terminal-actions">
+      <div className="terminal-actions terminal-header">
+        <strong><IconTerminal size={17} />交互终端</strong>
         {tabs.map(({id}) => <button className="btn" key={id} aria-pressed={active === id} onClick={() => setActive(id)}>终端 {id}</button>)}
-        <button className="btn" disabled={tabs.length >= 4} onClick={() => add()}>新建</button>
+        <button className="btn btn-primary" disabled={tabs.length >= 4} onClick={() => add()}>新建终端</button>
         <button className="btn" onClick={() => {setActive(0); void refresh()}}>人工接管</button>
         {tabs.length > 0 && <button className="btn" onClick={() => setHidden(true)}>收起</button>}
         <button className="btn btn-danger" onClick={dismiss}>{tabs.length ? '停止本页终端' : '关闭'}</button>
       </div>
-      {!active && <div>
-        <p>新建终端需本机确认，最长 5 分钟。接管会断开原控制连接。</p>
-        {error || (!available.length && '暂无可接管的连接')}
+      {!active && <div className="terminal-welcome">
+        <span className="workspace-icon"><IconTerminal size={21} /></span>
+        <h2>连接远程设备</h2>
+        <p>选择「新建终端」后，需在远程设备上确认授权，单次连接最长 5 分钟。</p>
+        <strong>人工接管</strong><p>接管会断开原控制连接。</p>
+        {error ? <span role="alert">{error}</span> : !available.length && <span className="muted">暂无可接管的连接</span>}
         {available.map(session => <button key={session} className="btn" disabled={tabs.length >= 4} onClick={() => add(session)}>接管 …{session.slice(-8)}</button>)}
       </div>}
       {tabs.map(({id, initial}) => <TerminalTab key={id} initial={initial} device={device} active={active === id} analyze={value => {setHidden(true); analyze(value)}} close={() => {

@@ -10,6 +10,10 @@ import (
 
 func TestContextPacking(t *testing.T) {
 	t.Setenv("AGENT_CONTEXT_WINDOWS", "{\"small\":9000}")
+	large := &ResolvedLLM{Model: "large", MaxTokens: 128000}
+	if _, output := classicLimits(large); output != 4096 || inputBudget(Route{Primary: large}) != 32768-4096 {
+		t.Fatal("default window exhausted by large output limit")
+	}
 	limit := inputBudget(Route{Primary: &ResolvedLLM{}, Backup: &ResolvedLLM{Model: "small", MaxTokens: 1000}})
 	if limit != 8000 {
 		t.Fatal(limit)

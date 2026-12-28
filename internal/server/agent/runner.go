@@ -68,6 +68,9 @@ type Coordinator struct {
 	turns    map[string]context.CancelFunc
 	cancels  map[string]context.CancelFunc
 	mcpCache map[string]mcpCacheEntry
+
+	fhMu sync.Mutex
+	fh   *freeHandManager
 }
 
 type mcpCacheEntry struct {
@@ -193,7 +196,7 @@ func (c *Coordinator) ResolveApproval(ctx context.Context, approvalID string, de
 		Channel:    channel,
 	})
 	c.broker.PublishSession(a.SessionID, "approval_resolved", updated)
-	c.broker.BroadcastUsers("approval_resolved", updated)
+	c.broker.BroadcastUsers("approval_resolved", map[string]string{"id": updated.ID})
 
 	c.mu.Lock()
 	ch := c.waiters[approvalID]
@@ -444,7 +447,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		if c.ApprovalNotice != nil {
 			c.ApprovalNotice(user.ID, approvalID)
 		}
-		c.broker.BroadcastUsers("approval_created", ap)
+		c.broker.BroadcastUsers("approval_created", map[string]string{"id": ap.ID})
 		_ = c.hub.NotifyApproval(context.Background(), device.ID, proto.ApprovalNotifyPayload{
 			ApprovalID:   ap.ID,
 			CallID:       callID,
@@ -1117,6 +1120,9 @@ func WechatContext(ctx context.Context) context.Context {
 
 // RunAgentTurnWithAttachments runs one agent turn including uploaded images and files.
 func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment, routes ...Route) (success bool) {
+	if c.SessionAgentEngine(session) == EngineFreeHand {
+		return c.RunFreeHandTurnWithAttachments(ctx, user, device, session, userPrompt, modelID, attachments, routes...)
+	}
 	started := time.Now()
 	route := Route{}
 	if len(routes) > 0 {

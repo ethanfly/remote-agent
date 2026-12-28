@@ -118,8 +118,8 @@ func (c *Coordinator) callLLM(parent context.Context, llm *ResolvedLLM, msgs []c
 	if llm.Temperature > 0 {
 		body.Temperature = &llm.Temperature
 	}
-	if llm.MaxTokens > 0 {
-		body.MaxTokens = llm.MaxTokens
+	if _, output := classicLimits(llm); output > 0 {
+		body.MaxTokens = output
 	}
 	result := &chatMsg{Role: "assistant", Content: ""}
 	if parent.Value(attemptKey{}) != nil {

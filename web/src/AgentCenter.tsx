@@ -13,8 +13,8 @@ type Card = { id: string; cli: boolean; desktop: boolean; version: string; read:
 
 export function AgentCenter({ device }: { device: Device }) {
   const { reason, key } = inventoryState(device)
-  return <details style={{ marginTop: 12 }}>
-    <summary style={{ cursor: 'pointer', paddingBlock: 10 }}>Agent 中心</summary>
+  return <details className="workspace-fold" style={{ marginTop: 12 }}>
+    <summary>Agent 中心</summary>
     <Inventory key={key} device={device} reason={reason} />
   </details>
 }

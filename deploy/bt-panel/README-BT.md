@@ -1,75 +1,56 @@
-# 宝塔面板（三丰云）部署指南
+# Linux 部署指南
 
-本服务端编译为 **Linux amd64 零依赖单二进制文件**（已内置前端 PWA 页面和纯 Go SQLite，无 CGO 依赖），可以直接放在三丰云服务器上通过**宝塔面板**统一管理。
+以下示例适用于面板、Supervisor 和 systemd，路径、账号和域名均可替换。**已有实例升级时，请沿用原来的工作目录、配置和服务管理方式**，避免启动第二个实例或创建空数据库。
 
-## 一、上传文件
+## 1. 准备程序和配置
 
-将以下文件上传到服务器 `/www/wwwroot/remote-agent/`（可用宝塔「文件」管理器上传）：
+先按[主文档](../../README.md#快速开始)构建 Web。以下命令在 Linux amd64 环境的仓库根目录执行：
 
-- `remote-agent-server`（由 `scripts/build.ps1` 或 CI 生成的 `bin/remote-agent-server-linux-amd64` 改名）
-- `deploy/bt-panel/` 目录下的模板文件（`nginx.conf.tpl`、`supervisor.ini`、`remote-agent.service`、`install-bt.sh`）
-
-## 二、选择一种宝塔托管方式（三选一）
-
-### 方式 A：宝塔「网站 → Go 项目」（推荐，面板可视化启停）
-1. 登录宝塔面板 → **网站 → Go 项目 → 添加 Go 项目**
-2. 填写参数：
-   - **项目执行文件**：`/www/wwwroot/remote-agent/remote-agent-server`
-   - **启动命令参数**：`/www/wwwroot/remote-agent/remote-agent-server -env /www/wwwroot/remote-agent/.env`
-   - **项目端口**：`8080`
-   - **运行用户**：`www`
-   - **绑定域名**：填写你的域名（例如 `agent.yourdomain.com`）
-3. 勾选 **开机自启**，点击提交即可在宝塔面板直接启停、重启、查看日志。
-
-> 记得先复制 `.env.example` 为 `/www/wwwroot/remote-agent/.env`，并修改 `PUBLIC_URL`、`SECRET_KEY`、`LISTEN_ADDR=127.0.0.1:8080`、`BEHIND_HTTPS_PROXY=true`。
-
-### 方式 B：宝塔「Supervisor 管理器」（守护稳定，兼容旧版宝塔）
-1. 在宝塔「软件商店」安装 **Supervisor 管理器**。
-2. 将 `deploy/bt-panel/supervisor.ini` 内容添加到 Supervisor 配置（或放入 `/etc/supervisor/conf.d/`）。
-3. 点击「重载配置」，即可看到 `remote-agent` 运行状态与日志 `/www/wwwlogs/remote-agent.log`。
-
-### 方式 C：一键脚本（systemd 托管）
-```bash
-cd /www/wwwroot/remote-agent
-sudo bash deploy/bt-panel/install-bt.sh https://agent.yourdomain.com 8080
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/remote-agent-server ./cmd/server
 ```
 
-## 三、配置 Nginx 反向代理 & SSL（关键步骤）
+示例使用 `/opt/remote-agent` 作为工作目录，`/var/log/remote-agent` 作为日志目录。安装目录不要作为静态网站根目录。将二进制复制到工作目录，确保服务账号能读取配置、执行程序、写入数据和日志目录。模板默认使用 `www`，请按实际环境调整。
 
-手机远程控制 PWA 和 Windows 本机 `wss://` 长连接都依赖 **HTTPS + WebSocket + SSE 关闭缓冲**：
+从 [`.env.example`](../../.env.example) 复制 `.env`，限制为仅服务账号可读，至少核对以下内容：
 
-1. 宝塔 → **网站 → 设置 → SSL** → 选择 **Let's Encrypt** 申请证书并勾选 **强制 HTTPS**。
-2. 宝塔 → **网站 → 设置 → 配置文件**，将 [`nginx.conf.tpl`](./nginx.conf.tpl) 中的三个 `location` 片段合并到该站点的 `server { ... }` 块中（注意确认端口与 `.env` 的 `LISTEN_ADDR` 一致）。
-   - `/ws/agent`：必须包含 `Upgrade` / `Connection "upgrade"`，否则 Windows Daemon 连不上。
-   - `/api/v1/events` 与 `/api/v1/sessions/*/events`：必须设置 `proxy_buffering off;` 与 `gzip off;`，否则手机端实时输出会卡顿攒包。
-3. **三丰云安全组 + 宝塔「安全」**：只需放行 `80` 和 `443` 端口；`8080` 只监听 `127.0.0.1`，更安全。
-
-## 四、数据库选择
-
-- **零依赖默认（推荐中小团队快速上手）**：`.env` 保持 `DATABASE_URL=sqlite:///www/wwwroot/remote-agent/data/remote-agent.db`，使用宝塔「计划任务」每日备份 `/www/wwwroot/remote-agent/data/` 目录即可。
-- **PostgreSQL（多用户高并发推荐）**：在宝塔安装 PostgreSQL 管理器创建库后，将 `.env` 改为：
-  ```env
-  DATABASE_URL=postgres://账号:密码@127.0.0.1:5432/remote_agent?sslmode=disable
-  ```
-  服务端启动时会自动建表迁移。
-
-## 五、首次使用
-
-1. 手机浏览器访问 `https://agent.yourdomain.com`（可点「添加到主屏幕」作为 App 使用）。
-2. 注册的**第一个账号自动成为管理员**（后续可在 `.env` 中保持 `ALLOW_REGISTRATION=false`，由管理员在后台添加同事账号）。
-3. 在手机端「设备」页点击 **添加设备** 获取 6 位配对码，然后在 Windows 本机执行：
-   ```powershell
-   .\agentd.exe pair --server https://agent.yourdomain.com --code 你的6位码 --root "D:\work"
-   .\agentd.exe install-autostart
-   .\agentd.exe run
-   ```
-
-## 六、平滑升级
-
-```bash
-# 上传新版 binary 到 /www/wwwroot/remote-agent/remote-agent-server.new 后执行：
-chmod +x /www/wwwroot/remote-agent/remote-agent-server.new
-chown www:www /www/wwwroot/remote-agent/remote-agent-server.new
-mv -f /www/wwwroot/remote-agent/remote-agent-server.new /www/wwwroot/remote-agent/remote-agent-server
-# 然后在宝塔面板点「重启」即可（数据库结构向后兼容）
+```dotenv
+LISTEN_ADDR=127.0.0.1:8080
+PUBLIC_URL=https://agent.example.com
+BEHIND_HTTPS_PROXY=true
+ALLOW_REGISTRATION=false
+DATABASE_URL=sqlite:///opt/remote-agent/data/remote-agent.db
+AGENT_UPDATE_DIR=/opt/remote-agent/data/updates
+FREEHAND_ENABLED=false
 ```
+
+请替换示例域名。`SECRET_KEY` 留空时，服务端会在工作目录下的 `data/.secret.key` 生成持久化密钥。使用 PostgreSQL 时，修改 `DATABASE_URL`。启用 FreeHand 前，确认已满足[运行要求](../../README.md#启用-freehand)。
+
+## 2. 选择一种进程管理方式
+
+| 方式 | 设置 |
+| --- | --- |
+| 面板 Go 项目 | 工作目录 `/opt/remote-agent`，程序 `remote-agent-server`，参数 `-env /opt/remote-agent/.env`，开启自启动。 |
+| Supervisor | 按实际路径和账号修改 [supervisor.ini](supervisor.ini)，加入 Supervisor 配置并重载。 |
+| systemd | 修改 [remote-agent.service](remote-agent.service)，安装到系统单元目录，重载后启用。 |
+
+全新环境也可审阅 [install-bt.sh](install-bt.sh) 后用脚本配置 systemd。确保存在 `www` 用户和同名组，将 `remote-agent-server` 放在当前目录，保持脚本和 `.service` 模板位于同一目录：
+
+```sh
+sudo bash deploy/bt-panel/install-bt.sh https://agent.example.com 8080
+```
+
+脚本会创建数据目录、生成缺失的 `.env` 并安装服务。若同机已有 `remote-agent.service`（例如执行端），请改用手动安装并为服务端另选单元名称，避免覆盖。
+
+## 3. 配置 HTTPS 和反向代理
+
+将 [nginx.conf.tpl](nginx.conf.tpl) 的 `location` 规则合并到站点配置，核对端口和重复规则。使用可信 TLS 证书并强制 HTTPS，检查 Nginx 配置后重载。只对外开放必要的站点端口。
+
+- 设备连接和交互终端需支持 WebSocket 升级。
+- 用户事件和会话事件需关闭代理缓存、缓冲及压缩，以便实时显示输出。
+- FreeHand 远程设备需通过 HTTPS 访问带短时令牌的上下文路径，避免在代理日志中记录令牌。执行与取消接口只供本机桥接进程调用。
+- 不要公开配置文件、数据库、更新私钥或备份目录。
+
+## 4. 验收与升级
+
+先在受控网络注册首个管理员，再开放站点。检查 `/healthz`、`/api/v1/meta`、设备上线和会话实时输出。升级前参阅[备份与恢复步骤](../../README.md#升级与恢复)，保留数据和密钥。

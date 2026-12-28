@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from './api'
+import { Choice, choiceItems } from './Choice'
 import { IconCheck, IconCpu, IconPlus, IconRefresh, IconTrash, IconX } from './Icons'
 import type { ModelProfile, User } from './types'
 
@@ -295,13 +296,8 @@ function ModelFormModal({
           </div>
           <div className="field">
             <label>类型</label>
-            <select className="select" value={provider} onChange={(e) => setProvider(e.target.value)}>
-              <option value="vllm">vLLM</option>
-              <option value="ollama">Ollama</option>
-              <option value="deepseek">DeepSeek</option>
-              <option value="openai">OpenAI</option>
-              <option value="custom">自定义 OpenAI 兼容</option>
-            </select>
+            <Choice label="模型提供商" value={provider} onChange={setProvider}
+              items={choiceItems({vllm:'vLLM',ollama:'Ollama',deepseek:'DeepSeek',openai:'OpenAI',custom:'自定义 OpenAI 兼容'})} />
           </div>
         </div>
 
@@ -328,9 +324,7 @@ function ModelFormModal({
         <div className="field">
           <label>模型名称（Model ID）</label>
           {discovered.length > 0 ? (
-            <select className="select mono" value={model} onChange={(e) => setModel(e.target.value)}>
-              {discovered.map((id) => <option key={id} value={id}>{id}</option>)}
-            </select>
+            <Choice label="模型 ID" className="mono" value={model} onChange={setModel} items={choiceItems(discovered)} />
           ) : (
             <input className="input mono" value={model} onChange={(e) => setModel(e.target.value)} placeholder="例如: Qwen/Qwen2.5-Coder-32B-Instruct" required />
           )}

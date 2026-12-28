@@ -1,6 +1,7 @@
 import { connectEvents } from './events'
 import React, { useCallback, useEffect, useState } from 'react'
 import { api } from './api'
+import { Choice, choiceItems } from './Choice'
 import { IconAlert, IconDownload, IconRefresh, IconShield, IconUpload } from './Icons'
 import { formatBytes } from './Attachments'
 import type { AlertConfigView, AlertEvent, MaintenanceOverview } from './types'
@@ -221,12 +222,9 @@ export function AlertsSettings({ flash }: { flash: (text: string, kind?: 'ok' | 
             <div className="grid-2" style={{ gap: 12, marginTop: 10 }}>
               <div className="field" style={{ marginBottom: 0 }}>
                 <label>机器人 / Webhook 类型</label>
-                <select className="select" value={cfg.webhook_type} onChange={(e) => setCfg({ ...cfg, webhook_type: e.target.value })}>
-                  <option value="generic">通用 JSON（type / title / body / severity…）</option>
-                  <option value="wecom">企业微信群机器人（text）</option>
-                  <option value="dingtalk">钉钉自定义机器人（text，支持加签）</option>
-                  <option value="feishu">飞书自定义机器人（text，支持签名校验）</option>
-                </select>
+                <Choice label="Webhook 类型" value={cfg.webhook_type} onChange={v => setCfg({ ...cfg, webhook_type: v })}
+                  items={choiceItems({generic:'通用 JSON（type / title / body / severity…）', wecom:'企业微信群机器人（text）',
+                    dingtalk:'钉钉自定义机器人（text，支持加签）', feishu:'飞书自定义机器人（text，支持签名校验）'})} />
               </div>
               <div className="field" style={{ marginBottom: 0 }}>
                 <label>加签 Secret（可选，钉钉填 SEC 开头密钥，飞书填签名密钥）</label>

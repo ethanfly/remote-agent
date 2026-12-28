@@ -1,7 +1,8 @@
 import {useEffect,useRef,useState} from 'react'
 import {req} from './api'
 import {confirmedGit,gitDraft} from './gitActions'
-import './projectFiles.css'
+import { WorkspaceDialog } from './WorkspaceDialog'
+import { IconTerminal } from './Icons'
 
 const reads={status:'状态',branches:'本地分支',history:'历史',diff:'未暂存 Diff',staged:'暂存 Diff',conflicts:'冲突',worktrees:'工作树'}
 const writes={create:'创建分支',switch:'切换分支',addTree:'创建工作树',removeTree:'移除工作树'}
@@ -9,7 +10,7 @@ export function ProjectGit({session,draft}:{session:string,draft:(text:string)=>
   const [name,setName]=useState(''), [message,setMessage]=useState('')
   const [output,setOutput]=useState(''), [busy,setBusy]=useState(false)
   const active=useRef<AbortController|null>(null)
-  const panel=useRef<HTMLDetailsElement>(null)
+  const panel=useRef<HTMLDialogElement>(null)
   useEffect(()=>()=>active.current?.abort(),[])
   async function run(action:string,goal?:string){
     if(active.current) return
@@ -36,14 +37,15 @@ export function ProjectGit({session,draft}:{session:string,draft:(text:string)=>
       if(goal && action==='diff') text+='\n'+(await call('staged',false)).Text
       if(goal&&!controller.signal.aborted){
         draft(gitDraft(goal,text))
-        if(panel.current) panel.current.open=false
+        panel.current?.close()
       }
       setOutput(text||(change?'操作完成，请刷新状态':'无内容'))
     } catch(err){setOutput((err as Error).message+' · 请刷新核对结果，已完成的操作不会自动回滚')}
     finally {active.current=null;setBusy(false)}
   }
-  return <details className="project-files" ref={panel}><summary>Git</summary><section>
-    <strong>项目 Git</strong> {busy&&<button onClick={()=>active.current?.abort()}>取消</button>}
+  return <><button className="btn btn-ghost btn-sm" onClick={()=>panel.current?.showModal()}>Git</button>
+    <WorkspaceDialog dialog={panel} title="项目 Git" icon={<IconTerminal size={20} />} subtitle="分支、工作树与变更审查"><section className="project-tools">
+    {busy&&<button onClick={()=>active.current?.abort()}>取消</button>}
     <pre role="status">{output}</pre>
     <fieldset disabled={busy} style={{border:0,padding:0,minWidth:0}}>
       {Object.entries(reads).map(([op,label])=><button key={op} onClick={()=>run(op)}>{label}</button>)}
@@ -62,5 +64,5 @@ export function ProjectGit({session,draft}:{session:string,draft:(text:string)=>
         <small>仅支持项目内本地裸仓库 origin，禁止强推。</small>
       </article>
     </fieldset>
-  </section></details>
+  </section></WorkspaceDialog></>
 }

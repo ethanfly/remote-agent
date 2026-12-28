@@ -11,7 +11,7 @@ func TestTrailerRoundTripAndStrip(t *testing.T) {
 	tmp := t.TempDir()
 	baseContent := []byte("MZ-FAKE-PE-BINARY-CONTENT-0123456789")
 	cfg := EmbeddedConfig{
-		ServerURL:    "https://agent.ethan.team",
+		ServerURL:    "https://agent.example.com",
 		Code:         "ABC234",
 		DeviceName:   "Office-PC",
 		AllowedRoots: []string{"*"},
@@ -28,7 +28,7 @@ func TestTrailerRoundTripAndStrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got == nil || got.Code != "ABC234" || got.ServerURL != "https://agent.ethan.team" || len(got.AllowedRoots) != 1 || got.AllowedRoots[0] != "*" {
+	if got == nil || got.Code != "ABC234" || got.ServerURL != "https://agent.example.com" || len(got.AllowedRoots) != 1 || got.AllowedRoots[0] != "*" {
 		t.Fatalf("unexpected decoded config: %+v", got)
 	}
 	if cleanSize != int64(len(baseContent)) {

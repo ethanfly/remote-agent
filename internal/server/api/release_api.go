@@ -279,11 +279,19 @@ func (s *Server) listReleases() []AgentRelease {
 // available for their devices; publishing stays admin-only.
 func (s *Server) handleListReleases(w http.ResponseWriter, r *http.Request) {
 	_, keyConfigured := s.loadSigningKey()
+	releases := s.listReleases()
+	buildErr := s.autoBuildPreflight()
+	autoBuildError := ""
+	if buildErr != nil {
+		autoBuildError = buildErr.Error()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server_version":         s.version,
 		"signing_key_configured": keyConfigured,
 		"public_key":             s.updatePublicKey(),
-		"releases":               s.listReleases(),
+		"releases":               releases,
+		"auto_build_ready":       buildErr == nil,
+		"auto_build_error":       autoBuildError,
 	})
 }
 

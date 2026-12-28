@@ -23,10 +23,10 @@ import (
 	"github.com/ethanfly/remote-agent/web"
 )
 
-var Version = "1.8.0"
+var Version = "1.10.1"
 
 func main() {
-	envFile := flag.String("env", "", "Path to .env config file (optional; handy for Baota Panel Go Project / Supervisor)")
+	envFile := flag.String("env", "", "Path to .env config file (optional)")
 	flag.Parse()
 
 	if *envFile != "" {
@@ -69,6 +69,8 @@ func main() {
 	broker := sse.NewBroker()
 	agentHub := hub.New(st, Version, logger)
 	coord := agent.NewCoordinator(cfg, st, agentHub, broker)
+	coord.PrewarmFreeHand(ctx)
+	defer coord.StopFreeHand()
 
 	spaFS, err := web.DistFS()
 	if err != nil {

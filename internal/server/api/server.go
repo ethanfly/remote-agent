@@ -173,6 +173,12 @@ func (s *Server) buildRouter() chi.Router {
 		api.Get("/agent/download/{file}", s.handleAgentDownload)
 		api.Get("/agent/download-history/{os}/{arch}/{version}", s.handleAgentDownloadHistory)
 
+		// Internal callbacks from the FreeHand bridge sidecar / one-time context tokens.
+		api.Post("/internal/freehand/exec", s.handleFreeHandInternalExec)
+		api.Post("/internal/freehand/cancel-exec", s.handleFreeHandInternalCancelExec)
+		api.Get("/internal/freehand/context/{token}", s.handleFreeHandContext)
+		api.Put("/internal/freehand/context/{token}", s.handleFreeHandContext)
+
 		// Authenticated user endpoints.
 		api.Group(func(pr chi.Router) {
 			pr.Use(s.requireAuth)
@@ -214,6 +220,7 @@ func (s *Server) buildRouter() chi.Router {
 
 			pr.Get("/devices", s.handleListDevices)
 			pr.Post("/devices/pair-code", s.handleCreatePairCode)
+			pr.Post("/devices/ssh-install", s.handleSSHInstallDevice)
 			pr.Get("/devices/{id}", s.handleGetDevice)
 			pr.Patch("/devices/{id}", s.handleUpdateDevice)
 			pr.Delete("/devices/{id}", s.handleRevokeDevice)
@@ -251,6 +258,7 @@ func (s *Server) buildRouter() chi.Router {
 			// Signed agent release management (admin) and fleet-wide push.
 			pr.Get("/agent/releases", s.handleListReleases)
 			pr.Post("/agent/publish", s.handlePublishAgent)
+			pr.Post("/agent/auto-build", s.handleAutoBuildAgent)
 			pr.Post("/agent/signing-key", s.handleCreateSigningKey)
 			pr.Post("/agent/push-update", s.handlePushUpdateAll)
 			pr.Post("/agent/releases/activate", s.handleActivateAgentRelease)
@@ -258,6 +266,8 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Get("/sessions", s.handleListSessions)
 			pr.Post("/sessions", s.handleCreateSession)
 			pr.Get("/sessions/{id}", s.handleGetSession)
+			pr.Patch("/sessions/{id}/agent-config", s.handleUpdateSessionAgentConfig)
+			pr.Post("/sessions/{id}/agent-config", s.handleUpdateSessionAgentConfig)
 			pr.Delete("/sessions/{id}", s.handleDeleteSession)
 			pr.Post("/attachments", s.handleUploadAttachment)
 			pr.Get("/attachments/{id}", s.handleDownloadAttachment)
@@ -436,6 +446,7 @@ func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
 		"skills_count":        len(skills),
 		"mcp_count":           len(mcpSrvs),
 		"memory_enabled":      memEnabled,
+		"freehand":            s.coord.FreeHandStatus(r.Context()),
 	})
 }
 
@@ -1172,16 +1183,27 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 32768)
 	var req struct {
-		Project  *store.Project `json:"project"`
-		Clone    string         `json:"clone"`
-		DeviceID string         `json:"device_id"`
-		Title    string         `json:"title"`
+		Project     *store.Project `json:"project"`
+		Clone       string         `json:"clone"`
+		DeviceID    string         `json:"device_id"`
+		Title       string         `json:"title"`
+		AgentEngine string         `json:"agent_engine"`
+		BashTarget  string         `json:"bash_target"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
 	d, role, ok := s.loadDeviceWithRole(w, r, req.DeviceID)
 	if !ok {
+		return
+	}
+	agentEngine, bashTarget := strings.TrimSpace(req.AgentEngine), strings.TrimSpace(req.BashTarget)
+	if agentEngine != "" && agentEngine != agent.EngineFreeHand && agentEngine != agent.EngineClassic {
+		writeError(w, 400, "agent_engine 必须是 freehand 或 classic")
+		return
+	}
+	if bashTarget != "" && bashTarget != agent.TargetDevice && bashTarget != agent.TargetSandbox {
+		writeError(w, 400, "bash_target 必须是 device 或 sandbox")
 		return
 	}
 	if req.Clone != "" {
@@ -1193,6 +1215,13 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		req.Project = source.Project
 	} else if req.Project != nil {
 		req.Project.ID = auth.NewID("project")
+	}
+	if agentEngine == agent.EngineFreeHand && !s.cfg.FreeHandEnabled {
+		writeError(w, 400, "当前会话或配置不支持 FreeHand 引擎")
+		return
+	}
+	if req.Project != nil && agentEngine == "" {
+		agentEngine = agent.EngineClassic
 	}
 	if p := req.Project; p != nil {
 		if !role.CanOperate() {
@@ -1215,9 +1244,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	cs := &store.ChatSession{
 		ID: auth.NewID("chat"), Project: req.Project,
-		UserID:   currentUser(r).ID,
-		DeviceID: d.ID,
-		Title:    title,
+		UserID:      currentUser(r).ID,
+		DeviceID:    d.ID,
+		Title:       title,
+		AgentEngine: agentEngine,
+		BashTarget:  bashTarget,
 	}
 	if err := s.store.CreateChatSession(r.Context(), cs); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -1231,10 +1262,17 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	_, finish := s.coord.BeginTurn(cs.ID)
+	if finish == nil {
+		writeError(w, 409, "请先停止当前任务")
+		return
+	}
+	defer finish()
 	if err := s.store.DeleteChatSession(r.Context(), cs.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.coord.CleanupFreeHandSession(cs.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1253,6 +1291,8 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		Backup        *struct{ ID, URL, Model string } `json:"authorized_backup"`
 		ModelID       string                           `json:"model_id"`
 		AttachmentIDs []string                         `json:"attachment_ids"`
+		AgentEngine   string                           `json:"agent_engine"`
+		BashTarget    string                           `json:"bash_target"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024*1024)
 	defer r.Body.Close()
@@ -1343,7 +1383,18 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "当前会话正在执行，请先停止")
 		return
 	}
+	cs, err := s.store.GetChatSession(r.Context(), cs.ID)
+	if err != nil {
+		finish()
+		writeError(w, 404, "session not found")
+		return
+	}
 	if route.Resume {
+		if s.coord.SessionAgentEngine(cs) != agent.EngineClassic || (req.AgentEngine != "" && req.AgentEngine != agent.EngineClassic) {
+			finish()
+			writeError(w, 409, "请切回经典多工具引擎后继续")
+			return
+		}
 		history, err := s.store.ListMessages(r.Context(), cs.ID)
 		var trace agent.ModelTrace
 		if err != nil || len(history) == 0 || history[len(history)-1].ID != req.Resume || json.Unmarshal(history[len(history)-1].Trace, &trace) != nil || !trace.Resume || trace.Owner != user.ID {
@@ -1352,6 +1403,10 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		if !s.applySessionAgentConfig(w, r, cs, req.AgentEngine, req.BashTarget) {
+			finish()
+			return
+		}
 		_ = s.store.BindAttachmentsToMessage(r.Context(), user.ID, req.AttachmentIDs, cs.ID)
 	}
 

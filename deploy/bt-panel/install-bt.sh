@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 三丰云 / 宝塔面板 一键部署脚本
+# Linux 初次安装示例（systemd）
 # 用法：
 #   sudo bash install-bt.sh [域名或公网URL，例如 https://agent.example.com] [监听端口，默认 8080]
 
-APP_DIR="/www/wwwroot/remote-agent"
-LOG_FILE="/www/wwwlogs/remote-agent.log"
+APP_DIR="/opt/remote-agent"
+LOG_FILE="/var/log/remote-agent/remote-agent.log"
 PUBLIC_URL="${1:-}"
 PORT="${2:-8080}"
 BIN_SRC="./remote-agent-server"
@@ -17,7 +17,7 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 echo "==> 创建目录 $APP_DIR"
-mkdir -p "$APP_DIR/data/updates" /www/wwwlogs
+mkdir -p "$APP_DIR/data/updates" "$(dirname "$LOG_FILE")"
 
 if [[ -f "$BIN_SRC" && "$(realpath "$BIN_SRC")" != "$(realpath "$APP_DIR/remote-agent-server" 2>/dev/null || echo '')" ]]; then
   echo "==> 复制二进制到 $APP_DIR/remote-agent-server"
@@ -29,19 +29,20 @@ fi
 if [[ ! -f "$APP_DIR/.env" ]]; then
   SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   if [[ -z "$PUBLIC_URL" ]]; then
-    PUBLIC_URL="https://YOUR-DOMAIN.com"
+    PUBLIC_URL="https://agent.example.com"
   fi
   echo "==> 生成初始配置 $APP_DIR/.env"
   cat > "$APP_DIR/.env" <<EOF
 LISTEN_ADDR=127.0.0.1:${PORT}
 PUBLIC_URL=${PUBLIC_URL}
-DATABASE_URL=sqlite:///www/wwwroot/remote-agent/data/remote-agent.db
+DATABASE_URL=sqlite://${APP_DIR}/data/remote-agent.db
 SECRET_KEY=${SECRET}
 ALLOW_REGISTRATION=false
 BEHIND_HTTPS_PROXY=true
 SESSION_TTL=168h
 PAIRING_TTL_SEC=300
-AGENT_UPDATE_DIR=/www/wwwroot/remote-agent/data/updates
+AGENT_UPDATE_DIR=${APP_DIR}/data/updates
+FREEHAND_ENABLED=false
 # 可选：配置大模型实现 AI 自动对话执行
 OPENAI_BASE_URL=https://api.openai.com/v1
 OPENAI_API_KEY=
@@ -72,7 +73,7 @@ echo ""
 echo "部署完成！请继续在宝塔面板完成最后 3 步："
 echo "  1. 宝塔 -> 网站 -> 添加站点（绑定域名），并在 SSL 中申请 Let's Encrypt 开启强制 HTTPS"
 echo "  2. 宝塔 -> 站点设置 -> 配置文件，参考 $SCRIPT_DIR/nginx.conf.tpl 添加 /ws/agent 与 SSE 反代规则"
-echo "  3. 三丰云控制台安全组 + 宝塔「安全」仅需放行 80 / 443（无需对外暴露 ${PORT}）"
+echo "  3. 防火墙仅为站点放行 80 / 443，无需对外暴露 ${PORT}"
 echo ""
 echo "日志查看：tail -f $LOG_FILE"
 echo "配置文件：$APP_DIR/.env（首次打开网页注册的第一个账号自动成为管理员）"

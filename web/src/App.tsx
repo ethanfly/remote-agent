@@ -1,6 +1,8 @@
+import { chooseRestoredId, chooseRestoredModel, readUiPrefs, writeUiPrefs } from './uiState'
 import { analysisDraft } from './terminalSelection'
 import { AgentCenter } from './AgentCenter'
 import { Projects } from './Projects'
+import { Choice, choiceItems } from './Choice'
 import { TaskCenter } from './TaskCenter'
 import { connectEvents } from './events'
 import { useHistory } from './useHistory'
@@ -65,11 +67,13 @@ import { ScreenControlModal } from './ScreenControlModal'
 import { WeixinSettings } from './WeixinSettings'
 import { AlertsSettings } from './AlertsSettings'
 import { saveBlobDownload } from './toolRunner'
+import { nextClientVersion } from './releaseVersion'
 import type {
   AgentRelease,
   AgentReleases,
   Approval,
   Attachment,
+  AutoBuildResult,
   ChatSession,
   Device,
   DeviceGrant,
@@ -81,6 +85,7 @@ import type {
   ModelProfile,
   PairCodeResponse,
   ScreenPreview,
+  SSHInstallResult,
   ToolCallRecord,
   User,
 } from './types'
@@ -331,8 +336,9 @@ export default function App() {
   const refreshDevices = useCallback(async () => {
     const list = await api.listDevices()
     setDevices(list)
-    setActiveDeviceId((cur) => (cur && list.some((d) => d.id === cur) ? cur : list[0]?.id || ''))
-  }, [])
+    const saved = user ? readUiPrefs(user.id) : {}
+    setActiveDeviceId((cur) => chooseRestoredId(cur, saved.deviceId, list.map((d) => d.id)))
+  }, [user?.id])
 
   const refreshMeta = useCallback(() => {
     api.meta().then(setMeta).catch(() => {})
@@ -341,11 +347,9 @@ export default function App() {
   const refreshModels = useCallback(async () => {
     const res = await api.listModels()
     setModels(res.models)
-    setSelectedModelId((cur) => {
-      if (cur && res.models.some((m) => m.id === cur)) return cur
-      return res.models.find((m) => m.is_default)?.id || res.models[0]?.id || ''
-    })
-  }, [])
+    const saved = user ? readUiPrefs(user.id) : {}
+    setSelectedModelId((cur) => chooseRestoredModel(cur, saved.modelId, res.models))
+  }, [user?.id])
 
   const refreshApprovals = useCallback(async () => {
     const list = await api.listApprovals('', approvalTarget || '')
@@ -355,8 +359,9 @@ export default function App() {
   const refreshSessions = useCallback(async (devId?: string) => {
     const list = await api.listSessions(devId)
     setSessions(list)
-    setActiveSessionId((cur) => (cur && list.some((s) => s.id === cur) ? cur : list[0]?.id || ''))
-  }, [])
+    const saved = user ? readUiPrefs(user.id) : {}
+    setActiveSessionId((cur) => chooseRestoredId(cur, saved.sessionId, list.map((s) => s.id)))
+  }, [user?.id])
 
   const handleSwitchDevice = useCallback((id: string) => {
     setActiveDeviceId(id)
@@ -364,7 +369,8 @@ export default function App() {
     setMessages([])
     setCalls([])
     setSessions([])
-  }, [])
+    if (user) writeUiPrefs(user.id, { deviceId: id, sessionId: '' })
+  }, [user?.id])
 
   const handleDeleteSession = useCallback(
     async (sid: string) => {
@@ -497,6 +503,21 @@ export default function App() {
       es.close()
     }
   }, [user, refreshDevices, refreshModels, refreshApprovals, flash])
+
+  useEffect(() => {
+    if (!user || !activeDeviceId) return
+    writeUiPrefs(user.id, { deviceId: activeDeviceId })
+  }, [user?.id, activeDeviceId])
+
+  useEffect(() => {
+    if (!user || !activeSessionId) return
+    writeUiPrefs(user.id, { sessionId: activeSessionId })
+  }, [user?.id, activeSessionId])
+
+  useEffect(() => {
+    if (!user || !selectedModelId) return
+    writeUiPrefs(user.id, { modelId: selectedModelId })
+  }, [user?.id, selectedModelId])
 
   useEffect(() => {
     if (!user || !activeDeviceId) {
@@ -663,16 +684,11 @@ export default function App() {
               <IconMenu size={20} />
             </button>
 
-            <div className="device-select-wrap">
-              <span className={`dot ${activeDevice?.paused ? 'dot-paused' : activeDevice?.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
-              <select value={activeDeviceId} onChange={(e) => handleSwitchDevice(e.target.value)} title="切换目标设备">
-                {devices.length === 0 && <option value="">未连接设备</option>}
-                {devices.map((d) => (
-                  <option key={d.id} value={d.id}>{d.name}</option>
-                ))}
-              </select>
-              <IconChevron size={13} />
-            </div>
+            <Choice label="切换目标设备" className="device-choice" value={activeDeviceId} onChange={handleSwitchDevice}
+              placeholder="未连接设备" items={devices.map(d => ({ value: d.id, label: d.name,
+                hint: [d.paused ? '已急停' : d.status === 'online' ? '在线' : '离线', d.os, d.hostname].filter(Boolean).join(' · '),
+                icon: <span className={`dot ${d.paused ? 'dot-paused' : d.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
+              }))} />
 
             {activeDevice && (
               <div className="topbar-meta hide-mobile">
@@ -735,6 +751,7 @@ export default function App() {
             memoryHint={memoryHint}
             refreshSessions={() => refreshSessions(activeDeviceId)}
             onAutoCreatedSession={(id) => { autoCreatedSessionRef.current = id }}
+            onSessionUpdated={(updated) => setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))}
             onDeleteSession={handleDeleteSession}
             onJumpDevices={() => navigate('devices')}
             onJumpModels={() => navigate('models')}
@@ -762,10 +779,8 @@ export default function App() {
                 user={user}
                 onModelsUpdated={(list) => {
                   setModels(list)
-                  setSelectedModelId((cur) => {
-                    if (cur && list.some((m) => m.id === cur)) return cur
-                    return list.find((m) => m.is_default)?.id || list[0]?.id || ''
-                  })
+                  const saved = readUiPrefs(user.id)
+                  setSelectedModelId((cur) => chooseRestoredModel(cur, saved.modelId, list))
                   api.meta().then(setMeta).catch(() => {})
                 }}
                 flash={flash}
@@ -1032,7 +1047,7 @@ function AuthView({
           {mode === 'register' && (
             <div className="field">
               <label>显示名称</label>
-              <input className="input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="可选，例如：Ethan" />
+              <input className="input" value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder="可选，例如：小林" />
             </div>
           )}
           <div className="field">
@@ -1103,6 +1118,7 @@ function ConsoleView({
   memoryHint,
   refreshSessions,
   onAutoCreatedSession,
+  onSessionUpdated,
   onDeleteSession,
   onJumpDevices,
   onJumpModels,
@@ -1126,16 +1142,28 @@ function ConsoleView({
   memoryHint: string
   refreshSessions: () => Promise<void>
   onAutoCreatedSession: (id: string) => void
+  onSessionUpdated: (cs: ChatSession) => void
   onDeleteSession: (sid: string) => Promise<void>
   onJumpDevices: () => void
   onJumpModels: () => void
   flash: (text: string, kind?: 'ok' | 'err' | 'info') => void
 }) {
   const hasLLM = models.length > 0 || Boolean(meta?.llm_configured)
-  const project = allSessions.find(s => s.id === activeSessionId)?.project
+  const activeSession = allSessions.find(s => s.id === activeSessionId)
+  const project = activeSession?.project
   const sessions = allSessions.filter(s => s.project?.ID === project?.ID)
   const selectedModelId = project?.Model || defaultModel
+  const fhStatus = meta?.freehand
+  const freehandEnabled = !!fhStatus?.enabled
+  const defaultEngine = freehandEnabled && fhStatus?.default_engine !== 'classic' ? 'freehand' : 'classic'
   const [mode, setMode] = useState<'chat' | 'tool'>(hasLLM ? 'chat' : 'tool')
+  const [draftConfig, setDraftConfig] = useState<{engine: 'classic' | 'freehand'; target: 'device' | 'sandbox'}>()
+  const [savingConfig, setSavingConfig] = useState(false)
+  const storedEngine = activeSessionId ? activeSession?.agent_engine : draftConfig?.engine
+  const engineChoice = !freehandEnabled ? 'classic' : storedEngine === 'freehand' || storedEngine === 'classic' ? storedEngine : project ? 'classic' : defaultEngine
+  const targetChoice = (activeSessionId ? activeSession?.bash_target : draftConfig?.target) === 'sandbox' ? 'sandbox' : 'device'
+  const configLocked = savingConfig || agentBusy.active || Boolean(activeSessionId && !activeSession) || device?.my_role === 'viewer'
+  useEffect(() => setDraftConfig(undefined), [device?.id, activeSessionId])
   const [prompt, setPrompt] = useState('')
   const [terminalDevice, setTerminalDevice] = useState('')
   useEffect(() => setTerminalDevice(''), [device?.id])
@@ -1227,13 +1255,18 @@ function ConsoleView({
     return items
   }, [messages, calls])
 
-  // Auto-resize textarea
-  useEffect(() => {
+  // Include the placeholder when it wraps on a narrow screen.
+  React.useLayoutEffect(() => {
     const el = textareaRef.current
     if (!el) return
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`
-  }, [prompt, mode])
+    const resize = () => {
+      el.style.height = 'auto'
+      el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+    }
+    resize()
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [prompt, mode, device?.name, device?.status, engineChoice, targetChoice])
 
   const doUpload = useCallback(async (localId: string, file: File) => {
     setPendingAtts((prev) =>
@@ -1333,7 +1366,8 @@ function ConsoleView({
   const createNewSession = useCallback(async () => {
     if (!device) return
     try {
-      const cs = await api.createSession(device.id, '新对话', project ? activeSessionId : undefined)
+      const cs = await api.createSession(device.id, '新对话', project ? activeSessionId : undefined, undefined,
+        activeSessionId ? undefined : { agent_engine: engineChoice, bash_target: targetChoice })
       await refreshSessions()
       setActiveSessionId(cs.id)
       setPrompt('')
@@ -1342,7 +1376,7 @@ function ConsoleView({
     } catch (err) {
       flash((err as Error).message, 'err')
     }
-  }, [device, refreshSessions, setActiveSessionId, flash, project, activeSessionId])
+  }, [device, refreshSessions, setActiveSessionId, flash, project, activeSessionId, engineChoice, targetChoice])
 
   useEffect(() => {
     if (!device) return
@@ -1350,7 +1384,7 @@ function ConsoleView({
       if (e.key !== 'n' && e.key !== 'N') return
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
       const target = e.target as HTMLElement | null
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+      if (target && (target.closest('dialog, input, textarea, [role="combobox"]') || target.isContentEditable)) {
         return
       }
       e.preventDefault()
@@ -1393,11 +1427,40 @@ function ConsoleView({
 
   const ensureSession = async (): Promise<string> => {
     if (activeSessionId) return activeSessionId
-    const cs = await api.createSession(device.id, '新对话', project ? activeSessionId : undefined)
+    const cs = await api.createSession(device.id, '新对话', project ? activeSessionId : undefined, undefined, {
+      agent_engine: engineChoice,
+      bash_target: targetChoice,
+    })
     onAutoCreatedSession(cs.id)
     setActiveSessionId(cs.id)
     await refreshSessions()
     return cs.id
+  }
+
+  const persistAgentConfig = async (nextEngine: 'freehand' | 'classic', nextTarget: 'device' | 'sandbox') => {
+    if (configLocked || sending) return
+    if (!activeSessionId) return setDraftConfig({engine: nextEngine, target: nextTarget})
+    setSavingConfig(true)
+    try {
+      const updated = await api.updateSessionAgentConfig(activeSessionId, { agent_engine: nextEngine, bash_target: nextTarget })
+      onSessionUpdated(updated)
+    } catch (err) {
+      flash((err as Error).message, 'err')
+    } finally {
+      setSavingConfig(false)
+    }
+  }
+
+  const changeEngine = (value: string) => {
+    const next: 'freehand' | 'classic' = value === 'classic' ? 'classic' : 'freehand'
+    if (next === engineChoice) return
+    void persistAgentConfig(next, targetChoice)
+  }
+
+  const changeTarget = (value: string) => {
+    const next: 'device' | 'sandbox' = value === 'sandbox' ? 'sandbox' : 'device'
+    if (next === targetChoice) return
+    void persistAgentConfig(engineChoice, next)
   }
 
   const uploadingCount = pendingAtts.filter((p) => p.uploading).length
@@ -1410,12 +1473,15 @@ function ConsoleView({
       throw new Error('已取消发送')
     }
     setBackupId('')
-    await api.postMessage(sid, text, selectedModelId || undefined, ids, backup, resume)
+    await api.postMessage(sid, text, selectedModelId || undefined, ids, backup, resume, {
+      agent_engine: engineChoice,
+      bash_target: targetChoice,
+    })
   }
 
   const submitChat = async (text: string) => {
     const clean = text.trim()
-    if (sending || agentBusy.active) return
+    if (sending || configLocked || !targetReady) return
     if (uploadingCount > 0) {
       flash('附件仍在上传中，请稍候...', 'info')
       return
@@ -1496,14 +1562,26 @@ function ConsoleView({
     }
   }
 
-  const quickCards = [
+  const sandboxSelected = engineChoice === 'freehand' && targetChoice === 'sandbox'
+  const sandboxChat = sandboxSelected && mode === 'chat'
+  const quickCards = sandboxSelected ? [
+    { title: '查看工作区', sub: '列出当前沙箱中的目录和文件', icon: <IconFolder size={15} />, q: '查看当前沙箱工作目录，列出文件并简要说明目录结构' },
+    { title: '检查运行环境', sub: '了解可用命令与运行时版本', icon: <IconTerminal size={15} />, q: '查看当前沙箱中可用的常用命令和语言运行时版本' },
+    { title: '验证脚本', sub: '用临时示例测试数据处理逻辑', icon: <IconFile size={15} />, q: '在沙箱中创建一个临时 CSV 示例，演示如何按列汇总并核对结果' },
+    { title: '分析代码', sub: '检查工作区中的源码与测试文件', icon: <IconSearch size={15} />, q: '看看当前沙箱工作区有哪些源码和测试文件，总结入口和测试方法' },
+  ] : [
     { title: '清理与整理桌面', sub: '看看当前桌面有哪些文件并归类整理', icon: <IconFile size={15} />, q: '帮我看看当前桌面有哪些文件和文件夹，并按类型给出整理建议' },
     { title: '检查系统健康状况', sub: '磁盘空间、内存占用与高负载进程', icon: <IconMonitor size={15} />, q: '检查这台电脑的磁盘空间、内存占用和 CPU 占用最高的进程' },
     { title: '项目 Git 状态总结', sub: '查看项目目录变更并总结工作进展', icon: <IconTerminal size={15} />, q: '查看 D:\\work 下的项目并总结 git 状态与最近提交' },
     { title: '代码搜索与分析', sub: '全局查找 TODO 或指定关键字并汇总', icon: <IconSearch size={15} />, q: '搜索当前工作目录里所有 TODO 注释并整理成清单' },
   ]
 
-  const canSend = !agentBusy.active && !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && device.status === 'online'
+  const terminalReason = project || !device.policy?.full_control || device.allowed_roots?.length !== 1 || device.allowed_roots[0] !== '*'
+    ? '受限工作区已禁用交互终端' : device.paused ? '设备已暂停' : device.status !== 'online' ? '设备离线'
+    : !device.capabilities?.includes('terminal.v1') ? '设备不支持交互终端' : ''
+  const modelItems = models.map(m => ({ value: m.id, label: m.name, hint: m.model, badge: m.is_default ? '默认' : undefined }))
+  const targetReady = device.status !== 'revoked' && (sandboxSelected || (device.status === 'online' && !device.paused))
+  const canSend = !configLocked && !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && targetReady
 
   return (
     <div
@@ -1585,25 +1663,9 @@ function ConsoleView({
       </aside>
 
       <div className="console-main">
-        {device.owner_id === userId && device.policy.terminal_owner === userId && (
-          <div className="row">
-            {project || !device.policy.full_control || device.allowed_roots?.length !== 1 || device.allowed_roots[0] !== '*' ?
-              <span className="muted">受限工作区已禁用交互终端</span> :
-              device.paused || device.status !== 'online' || !device.capabilities?.includes('terminal.v1') ?
-                <span className="muted">设备离线、暂停或不支持交互终端</span> :
-                terminalDevice === device.id ? <React.Suspense fallback="加载终端…">
-                  <TerminalPanel key={device.id} device={device.id} dismiss={() => setTerminalDevice('')} analyze={draft => {
-                    setMode('chat')
-                    setPrompt(previous => previous ? previous + '\n' + draft : draft)
-                    flash('已加入草稿，请检查敏感信息后发送', 'info')
-                  }} />
-                </React.Suspense> :
-                <button className="btn btn-sm" onClick={() => setTerminalDevice(device.id)}>申请交互终端</button>}
-          </div>
-        )}
         {/* Subbar */}
         <div className="console-subbar">
-          <div className="row" style={{ flexWrap: 'nowrap', minWidth: 0 }}>
+          <div className="session-controls">
             <button
               type="button"
               className="btn btn-sm mobile-only"
@@ -1612,24 +1674,14 @@ function ConsoleView({
             >
               <IconChat size={14} /> 会话
             </button>
-            <div className="session-pill-select">
-              <IconChat size={13} style={{ color: 'var(--muted)', flexShrink: 0 }} />
-              <select
-                value={activeSessionId}
-                onChange={(e) => setActiveSessionId(e.target.value)}
-                title="当前会话"
-              >
-                {sessions.length === 0 && <option value="">新对话（发送自动创建）</option>}
-                {sessions.map((s) => (
-                  <option key={s.id} value={s.id}>{s.title}</option>
-                ))}
-              </select>
-            </div>
+            <Choice label="当前会话" className="session-choice" icon={<IconChat size={14} />} value={activeSessionId}
+              placeholder="新对话" onChange={setActiveSessionId} items={sessions.map(s => ({value:s.id, label:s.title}))} />
             <button type="button" className="btn btn-ghost btn-sm" onClick={createNewSession} title="新建对话">
               <IconPlus size={14} /> <span className="hide-mobile">新对话</span>
             </button>
           </div>
 
+          <div className="session-actions">
           <Projects key={device.id} device={device} sessions={allSessions} active={project} models={models}
             select={setActiveSessionId} refresh={refreshSessions} fail={message => flash(message, 'err')}
             prepare={command => { setMode('tool'); setTool('shell.exec'); setCmd(command) }} />
@@ -1640,6 +1692,21 @@ function ConsoleView({
             flash('已加入草稿，请检查敏感信息后发送','info')
           }} />}
           <TaskCenter key={JSON.stringify([activeSessionId, selectedModelId])} session={activeSessionId || ''} model={selectedModelId || ''} />
+          {device.owner_id === userId && device.policy?.terminal_owner === userId && (
+            !terminalReason && terminalDevice === device.id ? <React.Suspense fallback="加载终端…">
+              <TerminalPanel key={device.id} device={device.id} dismiss={() => setTerminalDevice('')} analyze={draft => {
+                setMode('chat')
+                setPrompt(previous => previous ? previous + '\n' + draft : draft)
+                flash('已加入草稿，请检查敏感信息后发送', 'info')
+              }} />
+            </React.Suspense> :
+            <button type="button" className="btn btn-sm terminal-entry" disabled={!!terminalReason}
+              title={terminalReason || `申请 ${device.name} 的交互终端`} aria-label={terminalReason || '申请交互终端'}
+              onClick={() => setTerminalDevice(device.id)}>
+              <IconTerminal size={14} /><span><span className="terminal-long">申请交互</span>终端</span>
+            </button>
+          )}
+          </div>
           <div className="seg">
             <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>
               <IconChat size={12} /> AI 对话
@@ -1660,6 +1727,11 @@ function ConsoleView({
         )} empty={<>
             {timeline.length === 0 && (
               <div className="hero-empty">
+                {sandboxChat ? <>
+                  <div className="hero-status"><IconShield size={14} />服务端沙箱 · 当前会话</div>
+                  <div className="hero-title">在隔离工作区中执行任务</div>
+                  <div className="hero-desc">命令会在服务端容器中运行，默认无法访问外网。要操作 {device.name} 上的文件，请在输入框下方切换到「远程设备」。</div>
+                </> : <>
                 <div className="hero-status">
                   <span className={`dot ${device.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
                   <span>{device.name} · {device.status === 'online' ? 'ONLINE · READY' : 'OFFLINE'}</span>
@@ -1669,7 +1741,7 @@ function ConsoleView({
                   直接用自然语言下指令，也可以直接粘贴截图或拖入文件 —— Agent 会自动识别图片内容、读取文件并操作你的电脑。
                 </div>
                 <div className="hero-meta-chips">
-                  <span className="meta-chip mono">{device.os || 'windows'}/{device.arch || 'amd64'} · {device.shell || 'powershell'}</span>
+                  <span className="meta-chip mono">{device.os || 'windows'}/{device.arch || 'amd64'}{device.shell && ` · ${device.shell}`}</span>
                   {device.policy?.full_control ? (
                     <span className="meta-chip" style={{ color: 'var(--danger-text)', borderColor: 'var(--danger-border)' }}>
                       <IconShield size={11} /> 完全控制模式
@@ -1678,8 +1750,9 @@ function ConsoleView({
                     <span className="meta-chip mono">范围: {formatRoots(device.allowed_roots)}</span>
                   )}
                 </div>
+                </>}
 
-                {hasLLM ? (
+                {hasLLM && mode === 'chat' ? (
                   <div className="prompt-grid">
                     {quickCards.map((c, idx) => (
                       <button
@@ -1700,7 +1773,7 @@ function ConsoleView({
                       </button>
                     ))}
                   </div>
-                ) : (
+                ) : !hasLLM && (
                   <div style={{ marginTop: 18 }}>
                     <button className="btn btn-primary" onClick={onJumpModels}>
                       <IconCpu size={14} /> 配置模型开启 AI 对话
@@ -1761,7 +1834,7 @@ function ConsoleView({
                             {a.Model} · {a.State} · {a.MS} ms<br />请求 ID {a.ID}<br />{usageText(a.Usage)}
                           </p>)}
                         </details>}
-                        {m.trace?.Resume && m.id === messages[messages.length - 1]?.id && m.session_id === activeSessionId && (
+                        {engineChoice === 'classic' && m.trace?.Resume && m.id === messages[messages.length - 1]?.id && m.session_id === activeSessionId && (
                           <button className="btn btn-sm" disabled={sending || agentBusy.active} onClick={async () => {
                             setSending(true)
                             setAgentBusy({ active: true, label: '继续回答' })
@@ -1963,9 +2036,11 @@ function ConsoleView({
                 className="composer-input"
                 rows={1}
                 placeholder={
-                  device.status !== 'online'
-                    ? `${device.name} 当前离线，请先启动电脑端 agentd...`
-                    : `给 ${device.name} 下达任务或输入 /context、/compact、/clear`
+                  sandboxSelected
+                    ? `在服务端隔离沙箱中执行任务，或输入 /context、/compact、/clear`
+                    : device.status !== 'online'
+                      ? `${device.name} 当前离线，请先启动电脑端 agentd...`
+                      : `给 ${device.name} 下达任务或输入 /context、/compact、/clear`
                 }
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
@@ -1978,10 +2053,6 @@ function ConsoleView({
                 }}
               />
 
-              {models.length > 1 && <select aria-label="本次备用模型" style={{ maxWidth: '100%' }} value={backupId} onChange={e => setBackupId(e.target.value)}>
-                <option value="">本次不启用备用模型</option>
-                {models.filter(m => m.id !== selectedModelId).map(m => <option key={m.id} value={m.id}>备用 · {m.name}（发送时确认）</option>)}
-              </select>}
               <div className="composer-toolbar">
                 <div className="composer-tools-left">
                   <button
@@ -2003,16 +2074,35 @@ function ConsoleView({
                   </button>
 
                   {models.length > 0 ? (
-                    <div className="model-chip-select" title="选择本次对话使用的模型">
-                      <IconCpu size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-                      <select disabled={!!project} value={selectedModelId} onChange={(e) => setSelectedModelId(e.target.value)}>
-                        {models.map((m) => (
-                          <option key={m.id} value={m.id}>{m.name}</option>
-                        ))}
-                      </select>
-                    </div>
+                    <Choice label="主模型" above icon={<IconCpu size={14} />} items={modelItems} value={selectedModelId}
+                      disabled={!!project || configLocked || sending} onChange={setSelectedModelId} />
                   ) : (
                     meta?.llm_configured && <span className="pill pill-low mono">{meta.llm_model}</span>
+                  )}
+
+                  {freehandEnabled && (
+                    <Choice label="Agent 引擎" above icon={<IconBrain size={14} />} value={engineChoice}
+                      disabled={configLocked || sending} onChange={changeEngine} items={[
+                        {value:'freehand', label:'FreeHand', hint:'通过 bash 在设备或沙箱执行', badge:!project && defaultEngine === 'freehand' ? '默认' : undefined},
+                        {value:'classic', label:'经典多工具', hint:'使用设备上的命令、文件与搜索工具', badge:project || defaultEngine === 'classic' ? '默认' : undefined},
+                      ]} />
+                  )}
+
+                  {freehandEnabled && (
+                    <Choice label="bash 执行位置" above className={sandboxSelected ? 'sandbox-choice' : 'target-choice'}
+                      disabled={engineChoice !== 'freehand' || configLocked || sending} value={sandboxSelected ? 'sandbox' : 'device'}
+                      title={engineChoice !== 'freehand' ? '经典多工具始终在当前远程设备执行' : undefined}
+                      onChange={changeTarget} items={[
+                        {value:'device', label:'远程设备', icon:<IconMonitor size={15} />, hint:`直接在 ${device.name} 上执行`,
+                          badge:device.paused ? '已暂停' : device.status === 'online' ? '在线' : '离线'},
+                        {value:'sandbox', label:'服务端沙箱', icon:<IconShield size={15} />, hint:'在隔离容器执行，设备离线也可用'},
+                      ]} />
+                  )}
+
+                  {models.length > 1 && (
+                    <Choice label="本次备用模型" prefix="备用" above className="backup-choice" icon={<IconRefresh size={13} />} value={backupId}
+                      disabled={configLocked || sending} onChange={setBackupId} title="主模型失败时使用备用模型重试，发送时确认"
+                      items={[{value:'', label:'不启用', hint:'本次只使用主模型'}, ...modelItems.filter(m => m.value !== selectedModelId)]} />
                   )}
                 </div>
 
@@ -2038,15 +2128,8 @@ function ConsoleView({
           ) : (
             <form className="composer-box" onSubmit={runDirectTool}>
               <div className="direct-tool-bar">
-                <select className="select mono" style={{ width: 'auto', padding: '5px 10px', fontSize: 12.5 }} value={tool} onChange={(e) => setTool(e.target.value)}>
-                  <option value="shell.exec">shell.exec</option>
-                  <option value="fs.list">fs.list</option>
-                  <option value="fs.read">fs.read</option>
-                  <option value="fs.write">fs.write</option>
-                  <option value="fs.edit">fs.edit</option>
-                  <option value="search.glob">search.glob</option>
-                  <option value="search.grep">search.grep</option>
-                </select>
+                <Choice label="直连工具" above className="compact mono" value={tool} onChange={setTool} icon={<IconTerminal size={14} />}
+                  items={choiceItems(['shell.exec','fs.list','fs.read','fs.write','fs.edit','search.glob','search.grep'])} />
                 <span className="muted mono">范围: {formatRoots(device.allowed_roots)}</span>
               </div>
               {tool === 'shell.exec' && (
@@ -2169,6 +2252,18 @@ function DevicesView({
   const [allowAll, setAllowAll] = useState(true)
   const [pairRoot, setPairRoot] = useState('D:\\work')
   const [pairRes, setPairRes] = useState<PairCodeResponse | null>(null)
+  const [pairMode, setPairMode] = useState<'windows' | 'linux'>('windows')
+  const [linuxHost, setLinuxHost] = useState('')
+  const [linuxPort, setLinuxPort] = useState('22')
+  const [linuxUser, setLinuxUser] = useState('root')
+  const [linuxAuth, setLinuxAuth] = useState<'password' | 'key'>('password')
+  const [linuxPassword, setLinuxPassword] = useState('')
+  const [linuxKey, setLinuxKey] = useState('')
+  const [linuxPassphrase, setLinuxPassphrase] = useState('')
+  const [sshInstalling, setSshInstalling] = useState(false)
+  const [sshError, setSshError] = useState('')
+  const [sshResult, setSshResult] = useState<SSHInstallResult | null>(null)
+  const [showAutoBuild, setShowAutoBuild] = useState(false)
   const [editing, setEditing] = useState<Device | null>(null)
   const [togglingFC, setTogglingFC] = useState<string>('')
   const [preview, setPreview] = useState<Device | null>(null)
@@ -2239,16 +2334,60 @@ function DevicesView({
   const onlineCount = devices.filter((d) => d.status === 'online').length
   const fullControlCount = devices.filter((d) => d.policy?.full_control).length
 
+  const pairRoots = () =>
+    allowAll
+      ? ['*']
+      : pairRoot.split('\n').map((s) => s.trim()).filter(Boolean)
+
   const createPair = async (e: React.FormEvent) => {
     e.preventDefault()
     try {
-      const roots = allowAll
-        ? ['*']
-        : pairRoot.split('\n').map((s) => s.trim()).filter(Boolean)
-      const res = await api.createPairCode(pairName, roots)
+      const res = await api.createPairCode(pairName, pairRoots())
       setPairRes(res)
     } catch (err) {
       flash((err as Error).message, 'err')
+    }
+  }
+
+  const installLinux = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!linuxHost.trim() || !linuxUser.trim()) {
+      setSshError('请填写目标主机地址和 SSH 用户名')
+      return
+    }
+    if (linuxAuth === 'password' && !linuxPassword) {
+      setSshError('请填写 SSH 密码')
+      return
+    }
+    if (linuxAuth === 'key' && !linuxKey.trim()) {
+      setSshError('请粘贴 SSH 私钥')
+      return
+    }
+    setSshError('')
+    setSshInstalling(true)
+    try {
+      const res = await api.sshInstallDevice({
+        device_name: pairName.trim() || 'Linux Server',
+        host: linuxHost.trim(),
+        port: Number(linuxPort) || 22,
+        username: linuxUser.trim(),
+        ...(linuxAuth === 'password'
+          ? { password: linuxPassword }
+          : { private_key: linuxKey, passphrase: linuxPassphrase }),
+        allowed_roots: pairRoots(),
+      })
+      setSshResult(res)
+      await refreshDevices().catch(() => {})
+      if (res.online) {
+        flash(`Linux 设备 ${res.device_name} 已安装并上线`, 'ok')
+      } else {
+        flash(`设备 ${res.device_name} 已安装，但暂未连上服务端（仍离线），请查看安装结果详情`, 'info')
+      }
+    } catch (err) {
+      setSshError((err as Error).message)
+      flash((err as Error).message, 'err')
+    } finally {
+      setSshInstalling(false)
     }
   }
 
@@ -2419,7 +2558,15 @@ function DevicesView({
           </button>
           <button
             className="btn btn-primary"
-            onClick={() => { setPairRes(null); setAllowAll(true); setShowPair(true) }}
+            onClick={() => {
+              setPairRes(null)
+              setSshResult(null)
+              setSshError('')
+              setPairMode('windows')
+              setPairName('我的 Windows 电脑')
+              setAllowAll(true)
+              setShowPair(true)
+            }}
           >
             <IconPlus size={15} /> 添加设备
           </button>
@@ -2463,6 +2610,16 @@ function DevicesView({
             </button>
           )}
           {isAdmin && (
+            <button
+              className="btn btn-sm btn-primary"
+              onClick={() => setShowAutoBuild(true)}
+              disabled={!releases?.signing_key_configured}
+              title={releases?.signing_key_configured ? '在服务端自动编译、签名发布新版客户端（可选立即同步更新到设备）' : '请先生成签名密钥'}
+            >
+              <IconRefresh size={14} /> 自动构建新版
+            </button>
+          )}
+          {isAdmin && (
             <button className="btn btn-sm" onClick={() => setShowPublish(true)} disabled={!releases?.signing_key_configured}
               title={releases?.signing_key_configured ? '上传并签名发布新版执行端' : '请先生成签名密钥'}>
               <IconArrowUp size={14} /> 上传新版
@@ -2493,13 +2650,8 @@ function DevicesView({
             <IconSearch size={13} />
             <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="搜索名称、主机名、分组、标签…" />
           </div>
-          <select className="select" style={{ width: 'auto', minWidth: 130, padding: '5px 10px', fontSize: 12.5 }} value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)}>
-            <option value="">全部分组</option>
-            <option value="__ungrouped__">未分组</option>
-            {allGroups.map((g) => (
-              <option key={g} value={g}>{g}</option>
-            ))}
-          </select>
+          <Choice label="设备分组" className="compact" value={groupFilter} onChange={setGroupFilter}
+            items={[{value:'',label:'全部分组'}, {value:'__ungrouped__',label:'未分组'}, ...choiceItems(allGroups)]} />
           {(search || groupFilter) && (
             <button className="btn btn-sm btn-ghost" onClick={() => { setSearch(''); setGroupFilter('') }}>清除筛选</button>
           )}
@@ -2714,31 +2866,170 @@ function DevicesView({
       )}
 
       {showPair && (
-        <div className="modal-mask" onClick={() => setShowPair(false)}>
+        <div className="modal-mask" onClick={() => { if (!sshInstalling) setShowPair(false) }}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="row-between" style={{ marginBottom: 16 }}>
-              <strong style={{ fontSize: 17 }}>添加新设备（一键安装 / 配对码）</strong>
-              <button className="icon-btn" onClick={() => setShowPair(false)}><IconX size={16} /></button>
+              <strong style={{ fontSize: 17 }}>添加新设备（Windows 一键安装 / Linux SSH 安装）</strong>
+              <button className="icon-btn" onClick={() => setShowPair(false)} disabled={sshInstalling}><IconX size={16} /></button>
             </div>
-            {!pairRes ? (
-              <form onSubmit={createPair}>
-                <div className="field">
-                  <label>设备备注名称</label>
-                  <input className="input" value={pairName} onChange={(e) => setPairName(e.target.value)} required />
+            {!pairRes && !sshResult ? (
+              <>
+                <div className="seg" style={{ marginBottom: 14 }}>
+                  <button
+                    type="button"
+                    className={pairMode === 'windows' ? 'active' : ''}
+                    onClick={() => {
+                      setPairMode('windows')
+                      setSshError('')
+                      if (pairName === '我的 Linux 服务器') setPairName('我的 Windows 电脑')
+                    }}
+                    disabled={sshInstalling}
+                  >
+                    Windows 电脑
+                  </button>
+                  <button
+                    type="button"
+                    className={pairMode === 'linux' ? 'active' : ''}
+                    onClick={() => {
+                      setPairMode('linux')
+                      setSshError('')
+                      if (pairName === '我的 Windows 电脑' || !pairName.trim()) setPairName('我的 Linux 服务器')
+                    }}
+                    disabled={sshInstalling}
+                  >
+                    Linux 服务器（SSH 自动安装）
+                  </button>
                 </div>
-                <label className="toggle" style={{ marginBottom: 10 }}>
-                  <span>允许访问所有文件夹和盘符（推荐，默认 <code>*</code>）</span>
-                  <input type="checkbox" checked={allowAll} onChange={(e) => setAllowAll(e.target.checked)} />
-                </label>
-                {!allowAll && (
-                  <div className="field">
-                    <label>指定允许访问的目录（每行一个）</label>
-                    <textarea className="textarea" value={pairRoot} onChange={(e) => setPairRoot(e.target.value)} />
+                {pairMode === 'windows' ? (
+                  <form onSubmit={createPair}>
+                    <div className="field">
+                      <label>设备备注名称</label>
+                      <input className="input" value={pairName} onChange={(e) => setPairName(e.target.value)} required />
+                    </div>
+                    <label className="toggle" style={{ marginBottom: 10 }}>
+                      <span>允许访问所有文件夹和盘符（推荐，默认 <code>*</code>）</span>
+                      <input type="checkbox" checked={allowAll} onChange={(e) => setAllowAll(e.target.checked)} />
+                    </label>
+                    {!allowAll && (
+                      <div className="field">
+                        <label>指定允许访问的目录（每行一个）</label>
+                        <textarea className="textarea" value={pairRoot} onChange={(e) => setPairRoot(e.target.value)} />
+                      </div>
+                    )}
+                    <button className="btn btn-primary btn-block">生成配对码与一键安装包</button>
+                  </form>
+                ) : (
+                  <form onSubmit={installLinux}>
+                    <div className="muted" style={{ fontSize: 12, lineHeight: 1.6, marginBottom: 12 }}>
+                      服务端通过 SSH 连接目标 Linux 主机，自动上传执行端、完成配对并配置 systemd 开机自启。
+                      SSH 密码或私钥仅用于本次安装，不会保存到服务端。
+                    </div>
+                    {sshError && <div className="alert alert-err" style={{ marginBottom: 12, whiteSpace: 'pre-wrap' }}>{sshError}</div>}
+                    <div className="field">
+                      <label>设备备注名称</label>
+                      <input className="input" value={pairName} onChange={(e) => setPairName(e.target.value)} required disabled={sshInstalling} />
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 110px', gap: 10 }}>
+                      <div className="field">
+                        <label>主机地址（IP 或域名）</label>
+                        <input className="input mono" value={linuxHost} onChange={(e) => setLinuxHost(e.target.value)} placeholder="192.168.1.10 或 server.example.com" required disabled={sshInstalling} />
+                      </div>
+                      <div className="field">
+                        <label>SSH 端口</label>
+                        <input className="input mono" type="number" min={1} max={65535} value={linuxPort} onChange={(e) => setLinuxPort(e.target.value)} required disabled={sshInstalling} />
+                      </div>
+                    </div>
+                    <div className="field">
+                      <label>SSH 用户名</label>
+                      <input className="input mono" value={linuxUser} onChange={(e) => setLinuxUser(e.target.value)} placeholder="root" required disabled={sshInstalling} />
+                    </div>
+                    <div className="seg" style={{ marginBottom: 12 }}>
+                      <button type="button" className={linuxAuth === 'password' ? 'active' : ''} onClick={() => setLinuxAuth('password')} disabled={sshInstalling}>密码认证</button>
+                      <button type="button" className={linuxAuth === 'key' ? 'active' : ''} onClick={() => setLinuxAuth('key')} disabled={sshInstalling}>私钥认证</button>
+                    </div>
+                    {linuxAuth === 'password' ? (
+                      <div className="field">
+                        <label>SSH 密码</label>
+                        <input className="input" type="password" autoComplete="new-password" value={linuxPassword} onChange={(e) => setLinuxPassword(e.target.value)} required disabled={sshInstalling} />
+                      </div>
+                    ) : (
+                      <>
+                        <div className="field">
+                          <label>SSH 私钥（PEM / OpenSSH 格式）</label>
+                          <textarea className="textarea mono" rows={4} value={linuxKey} onChange={(e) => setLinuxKey(e.target.value)} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" required disabled={sshInstalling} style={{ fontSize: 11 }} />
+                        </div>
+                        <div className="field">
+                          <label>私钥口令（可选）</label>
+                          <input className="input" type="password" autoComplete="new-password" value={linuxPassphrase} onChange={(e) => setLinuxPassphrase(e.target.value)} disabled={sshInstalling} />
+                        </div>
+                      </>
+                    )}
+                    <label className="toggle" style={{ marginBottom: 10 }}>
+                      <span>允许访问所有文件夹和盘符（推荐，默认 <code>*</code>）</span>
+                      <input type="checkbox" checked={allowAll} onChange={(e) => setAllowAll(e.target.checked)} disabled={sshInstalling} />
+                    </label>
+                    {!allowAll && (
+                      <div className="field">
+                        <label>指定允许访问的目录（每行一个）</label>
+                        <textarea className="textarea mono" value={pairRoot} onChange={(e) => setPairRoot(e.target.value)} placeholder="/home/user/work" disabled={sshInstalling} />
+                      </div>
+                    )}
+                    <button className="btn btn-primary btn-block" type="submit" disabled={sshInstalling}>
+                      {sshInstalling ? '正在通过 SSH 安装并配对客户端…' : 'SSH 连接并自动安装客户端'}
+                    </button>
+                  </form>
+                )}
+              </>
+            ) : sshResult ? (
+              <div className="stack">
+                <div className="dl-card">
+                  <div className="row-between" style={{ marginBottom: 8 }}>
+                    <span style={{ fontWeight: 700, fontSize: 14 }}>
+                      {sshResult.online ? 'Linux 客户端安装并上线成功' : '客户端已安装，但尚未上线'}
+                    </span>
+                    <span className="row" style={{ gap: 5, fontSize: 12, color: sshResult.online ? 'var(--ok)' : 'var(--muted-2)' }}>
+                      <span className={`dot ${sshResult.online ? 'dot-online' : 'dot-offline'}`} />
+                      {sshResult.online ? '在线' : '离线'}
+                    </span>
+                  </div>
+                  <div className="muted" style={{ lineHeight: 1.7 }}>
+                    设备：<strong>{sshResult.device_name}</strong>（{sshResult.host}，linux/{sshResult.arch}）
+                    {sshResult.version && <> · 客户端版本 v{sshResult.version}</>}
+                    <br />
+                    开机自启：{sshResult.autostart ? '已配置并重启 systemd 服务' : '未配置（已尝试后台启动）'}
+                    {sshResult.service_state && (
+                      <>
+                        <br />运行检查：<code>{sshResult.service_state.split('\n')[0]}</code>
+                      </>
+                    )}
+                  </div>
+                  {sshResult.reused_device && (
+                    <div className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+                      已复用该主机原有的设备配对记录（原设备 ID 不变），并替换为最新二进制后重启服务。
+                    </div>
+                  )}
+                  {sshResult.warning && (
+                    <div className={`alert ${sshResult.online ? 'alert-info' : 'alert-err'}`} style={{ marginTop: 10, marginBottom: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+                      {sshResult.warning}
+                    </div>
+                  )}
+                </div>
+                {!sshResult.online && (
+                  <div className="muted" style={{ fontSize: 12, lineHeight: 1.6 }}>
+                    排查建议：在目标 Linux 主机执行 <code>systemctl status remote-agent</code> 或{' '}
+                    <code>journalctl -u remote-agent -n 50 --no-pager</code> 查看服务状态；也可重新使用本窗口的 SSH 安装（会自动复用原设备记录修复）。
                   </div>
                 )}
-                <button className="btn btn-primary btn-block">生成配对码与一键安装包</button>
-              </form>
-            ) : (
+                <div className="row">
+                  <button className="btn btn-sm" onClick={() => { setSshResult(null); setSshError('') }} disabled={sshInstalling}>
+                    继续安装其他主机
+                  </button>
+                  <button className="btn btn-primary btn-sm" onClick={() => { setShowPair(false); refreshDevices() }}>
+                    完成并刷新列表
+                  </button>
+                </div>
+              </div>
+            ) : pairRes ? (
               <div className="stack">
                 <div className="dl-card">
                   <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 6 }}>一键部署客户端（已内置配对码与服务端地址）</div>
@@ -2780,7 +3071,7 @@ function DevicesView({
                   </button>
                 </div>
               </div>
-            )}
+            ) : null}
           </div>
         </div>
       )}
@@ -2801,6 +3092,25 @@ function DevicesView({
           device={preview}
           liveGrant={inputGrants?.[preview.id]}
           onClose={() => setPreview(null)}
+        />
+      )}
+
+      {showAutoBuild && (
+        <AutoBuildAgentModal
+          serverVersion={serverVersion}
+          current={latestWin}
+          autoBuildReady={releases?.auto_build_ready}
+          autoBuildError={releases?.auto_build_error}
+          onClose={() => setShowAutoBuild(false)}
+          onBuilt={async (res: AutoBuildResult) => {
+            setShowAutoBuild(false)
+            const plats = res.releases.map((r) => `${r.os}/${r.arch}`).join('、')
+            const pushText = res.pushed
+              ? `；同步更新：在线下发 ${res.reached.length} 台，离线排队 ${res.queued.length} 台，已是最新 ${res.already_current.length} 台`
+              : '（已跳过推送）'
+            flash(`已自动构建并发布客户端 v${res.version}（${plats}）${pushText}${res.push_error ? `；推送异常：${res.push_error}` : ''}`, res.push_error ? 'info' : 'ok')
+            await Promise.allSettled([loadReleases(), refreshDevices()])
+          }}
         />
       )}
 
@@ -2840,6 +3150,89 @@ function DevicesView({
           flash={flash}
         />
       )}
+    </div>
+  )
+}
+
+function AutoBuildAgentModal({
+  serverVersion,
+  current,
+  autoBuildReady,
+  autoBuildError,
+  onClose,
+  onBuilt,
+}: {
+  serverVersion: string
+  current?: AgentRelease
+  autoBuildReady?: boolean
+  autoBuildError?: string
+  onClose: () => void
+  onBuilt: (res: AutoBuildResult) => Promise<void> | void
+}) {
+  const [version, setVersion] = useState(() => nextClientVersion(serverVersion, current?.version))
+  const [notes, setNotes] = useState('')
+  const [push, setPush] = useState(true)
+  const [building, setBuilding] = useState(false)
+  const [error, setError] = useState('')
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!version.trim()) {
+      setError('请填写版本号')
+      return
+    }
+    setError('')
+    setBuilding(true)
+    try {
+      const res = await api.autoBuildAgent({ version: version.trim(), notes: notes.trim(), push })
+      await onBuilt(res)
+    } catch (err) {
+      setError((err as Error).message)
+      setBuilding(false)
+    }
+  }
+
+  return (
+    <div className="modal-mask" onClick={() => { if (!building) onClose() }}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="row-between" style={{ marginBottom: 16 }}>
+          <strong style={{ fontSize: 17 }}>自动构建新版客户端并同步更新</strong>
+          <button className="icon-btn" onClick={onClose} disabled={building}><IconX size={16} /></button>
+        </div>
+        <div className="dl-card" style={{ marginBottom: 14 }}>
+          <div className="muted" style={{ lineHeight: 1.6 }}>
+            直接读取服务端构建源码（<code>AGENT_BUILD_DIR</code>），按当前服务端代码交叉编译执行端，
+            自动签名并写入发布清单与版本历史。若开启同步更新，在线设备立即下发，离线设备自动排队上线补推。
+          </div>
+        </div>
+        {autoBuildReady === false && (
+          <div className="alert alert-err" style={{ marginBottom: 12 }}>
+            服务端自动构建环境尚未就绪：{autoBuildError || '请检查构建源码目录与 Go 工具链配置'}
+          </div>
+        )}
+        {error && <div className="alert alert-err" style={{ marginBottom: 12, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{error}</div>}
+        <form onSubmit={submit}>
+          <div className="field">
+            <label>新版客户端版本号</label>
+            <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder="例如 1.9.1" required disabled={building} />
+            {current && <div className="muted" style={{ marginTop: 4, fontSize: 12 }}>当前最新已发布：v{current.version}（默认建议 {nextClientVersion(serverVersion, current.version)}）</div>}
+          </div>
+          <div className="field">
+            <label>更新说明（可选，设备端可见）</label>
+            <textarea className="textarea" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="本次更新内容摘要" rows={2} disabled={building} />
+          </div>
+          <label className="toggle" style={{ marginBottom: 14 }}>
+            <span>构建发布后自动同步更新到所有可管理设备（离线自动排队）</span>
+            <input type="checkbox" checked={push} onChange={(e) => setPush(e.target.checked)} disabled={building} />
+          </label>
+          <div className="muted" style={{ marginBottom: 12, fontSize: 12 }}>
+            默认构建平台：windows/amd64、linux/amd64（可通过 <code>AGENT_BUILD_PLATFORMS</code> 调整）。首次完整编译可能需要 30–90 秒，请耐心等待。
+          </div>
+          <button className="btn btn-primary btn-block" type="submit" disabled={building}>
+            {building ? '正在服务端编译、签名与发布…请勿关闭' : '自动构建、签名发布并更新'}
+          </button>
+        </form>
+      </div>
     </div>
   )
 }
@@ -2941,23 +3334,15 @@ function PublishAgentModal({
         <div className="row" style={{ gap: 10, marginTop: 14 }}>
           <div className="field" style={{ flex: 1, marginBottom: 0 }}>
             <label>版本号</label>
-            <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder={serverVersion ? serverVersion.replace(/^v/, '') : '1.8.0'} />
+            <input className="input mono" value={version} onChange={(e) => setVersion(e.target.value)} placeholder={serverVersion ? serverVersion.replace(/^v/, '') : '1.9.1'} />
           </div>
           <div className="field" style={{ width: 120, marginBottom: 0 }}>
             <label>平台</label>
-            <select className="select" value={osName} onChange={(e) => setOs(e.target.value)}>
-              <option value="windows">windows</option>
-              <option value="linux">linux</option>
-              <option value="darwin">darwin</option>
-            </select>
+            <Choice label="平台" value={osName} onChange={setOs} items={choiceItems(['windows','linux','darwin'])} />
           </div>
           <div className="field" style={{ width: 110, marginBottom: 0 }}>
             <label>架构</label>
-            <select className="select" value={arch} onChange={(e) => setArch(e.target.value)}>
-              <option value="amd64">amd64</option>
-              <option value="arm64">arm64</option>
-              <option value="386">386</option>
-            </select>
+            <Choice label="架构" value={arch} onChange={setArch} items={choiceItems(['amd64','arm64','386'])} />
           </div>
         </div>
         <div className="field" style={{ marginTop: 12 }}>
@@ -3164,11 +3549,8 @@ function DeviceSettingsModal({
           <div style={{ fontSize: 13.5, fontWeight: 600, marginBottom: 10 }}>多人共享授权（device_grants）</div>
           <div className="row" style={{ marginBottom: 10, flexWrap: 'nowrap' }}>
             <input className="input" style={{ flex: 1, minWidth: 100 }} placeholder="同事用户名" value={grantUser} onChange={(e) => setGrantUser(e.target.value)} />
-            <select className="select" style={{ width: 104 }} value={grantRole} onChange={(e) => setGrantRole(e.target.value as DeviceRole)}>
-              <option value="viewer">viewer</option>
-              <option value="operator">operator</option>
-              <option value="owner">owner</option>
-            </select>
+            <Choice label="共享权限" className="compact" value={grantRole} onChange={v => setGrantRole(v as DeviceRole)}
+              items={choiceItems(['viewer','operator','owner'])} />
             <button className="btn btn-sm" onClick={addGrant}>授权</button>
           </div>
           {grants.map((g) => (
@@ -3282,17 +3664,10 @@ function AuditView({ devices, audit, setAudit }: { devices: Device[]; audit: Too
           <div className="page-desc">每一次工具调用的风险等级、审批状态与执行结果全量留痕</div>
         </div>
         <div className="row">
-          <select className="select" style={{ width: 'auto' }} value={devId} onChange={(e) => setDevId(e.target.value)}>
-            <option value="">全部设备</option>
-            {devices.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
-          </select>
-          <select className="select" style={{ width: 'auto' }} value={status} onChange={(e) => setStatus(e.target.value)}>
-            <option value="">全部状态</option>
-            <option value="succeeded">成功</option>
-            <option value="failed">失败</option>
-            <option value="denied">已拒绝</option>
-            <option value="cancelled">已终止</option>
-          </select>
+          <Choice label="审计设备" className="compact" value={devId} onChange={setDevId}
+            items={[{value:'',label:'全部设备'}, ...devices.map(d => ({value:d.id,label:d.name}))]} />
+          <Choice label="审计状态" className="compact" value={status} onChange={setStatus}
+            items={choiceItems({'':'全部状态',succeeded:'成功',failed:'失败',denied:'已拒绝',cancelled:'已终止'})} />
           <button className="btn btn-sm" onClick={load}><IconRefresh size={13} /> 刷新</button>
         </div>
       </div>
@@ -3436,10 +3811,8 @@ function SettingsView({
             <input className="input" placeholder="用户名" value={newUser.username} onChange={(e) => setNewUser({ ...newUser, username: e.target.value })} />
             <input className="input" placeholder="昵称" value={newUser.display_name} onChange={(e) => setNewUser({ ...newUser, display_name: e.target.value })} />
             <input className="input" type="password" placeholder="初始密码（至少6位）" value={newUser.password} onChange={(e) => setNewUser({ ...newUser, password: e.target.value })} />
-            <select className="select" value={newUser.role} onChange={(e) => setNewUser({ ...newUser, role: e.target.value as 'user' | 'admin' })}>
-              <option value="user">普通成员</option>
-              <option value="admin">管理员</option>
-            </select>
+            <Choice label="用户角色" value={newUser.role} onChange={v => setNewUser({ ...newUser, role: v as 'user' | 'admin' })}
+              items={choiceItems({user:'普通成员',admin:'管理员'})} />
           </div>
           <button
             className="btn btn-primary btn-sm"

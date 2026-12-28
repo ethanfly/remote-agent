@@ -109,6 +109,8 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	// Additive column migrations for existing databases.
 	for _, stmt := range []string{
 		"ALTER TABLE chat_sessions ADD COLUMN project_json TEXT NOT NULL DEFAULT 'null'",
+		"ALTER TABLE chat_sessions ADD COLUMN agent_engine TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE chat_sessions ADD COLUMN bash_target TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN trace_json TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
 		"ALTER TABLE devices ADD COLUMN group_name TEXT NOT NULL DEFAULT ''",
@@ -646,18 +648,18 @@ func (s *Store) CreateChatSession(ctx context.Context, cs *ChatSession) error {
 		cs.UpdatedAt = now
 	}
 	_, err := s.db.ExecContext(ctx, s.q(`
-		INSERT INTO chat_sessions (id, user_id, device_id, title, created_at, updated_at, project_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`), cs.ID, cs.UserID, cs.DeviceID, cs.Title, cs.CreatedAt, cs.UpdatedAt, projectJSON(cs.Project))
+		INSERT INTO chat_sessions (id, user_id, device_id, title, created_at, updated_at, project_json, agent_engine, bash_target)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`), cs.ID, cs.UserID, cs.DeviceID, cs.Title, cs.CreatedAt, cs.UpdatedAt, projectJSON(cs.Project), cs.AgentEngine, cs.BashTarget)
 	return err
 }
 
 func (s *Store) GetChatSession(ctx context.Context, id string) (*ChatSession, error) {
 	var cs ChatSession
 	err := s.db.QueryRowContext(ctx, s.q(`
-		SELECT id, user_id, device_id, title, created_at, updated_at, project_json
+		SELECT id, user_id, device_id, title, created_at, updated_at, project_json, agent_engine, bash_target
 		FROM chat_sessions WHERE id = ?
-	`), id).Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt, projectScanner{&cs.Project})
+	`), id).Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt, projectScanner{&cs.Project}, &cs.AgentEngine, &cs.BashTarget)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -668,7 +670,7 @@ func (s *Store) GetChatSession(ctx context.Context, id string) (*ChatSession, er
 }
 
 func (s *Store) ListChatSessions(ctx context.Context, userID, deviceID string) ([]ChatSession, error) {
-	query := `SELECT id, user_id, device_id, title, created_at, updated_at, project_json FROM chat_sessions WHERE user_id = ?`
+	query := `SELECT id, user_id, device_id, title, created_at, updated_at, project_json, agent_engine, bash_target FROM chat_sessions WHERE user_id = ?`
 	args := []any{userID}
 	if deviceID != "" {
 		query += ` AND device_id = ?`
@@ -683,12 +685,18 @@ func (s *Store) ListChatSessions(ctx context.Context, userID, deviceID string) (
 	var out []ChatSession
 	for rows.Next() {
 		var cs ChatSession
-		if err := rows.Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt, projectScanner{&cs.Project}); err != nil {
+		if err := rows.Scan(&cs.ID, &cs.UserID, &cs.DeviceID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt, projectScanner{&cs.Project}, &cs.AgentEngine, &cs.BashTarget); err != nil {
 			return nil, err
 		}
 		out = append(out, cs)
 	}
 	return out, rows.Err()
+}
+
+// UpdateChatSessionAgentConfig persists the per-session agent engine and bash execution target.
+func (s *Store) UpdateChatSessionAgentConfig(ctx context.Context, id, engine, target string) error {
+	_, err := s.db.ExecContext(ctx, s.q(`UPDATE chat_sessions SET agent_engine = ?, bash_target = ? WHERE id = ?`), engine, target, id)
+	return err
 }
 
 func (s *Store) TouchChatSession(ctx context.Context, id string, nowMS int64) error {

@@ -14,6 +14,16 @@ export interface Meta {
   skills_count?: number
   mcp_count?: number
   memory_enabled?: boolean
+  freehand?: {
+    enabled: boolean
+    default_engine?: string
+    engines?: string[]
+    bash_targets?: string[]
+    running?: boolean
+    available?: boolean
+    runtime_mode?: string
+    reason?: string
+  }
 }
 
 export interface User {
@@ -133,6 +143,34 @@ export interface AgentReleases {
   signing_key_configured: boolean
   public_key: string
   releases: AgentRelease[]
+  auto_build_ready?: boolean
+  auto_build_error?: string
+}
+
+export interface SSHInstallResult {
+  ok: boolean
+  device_id?: string
+  device_name: string
+  host: string
+  arch: string
+  version?: string
+  autostart: boolean
+  online?: boolean
+  reused_device?: boolean
+  service_state?: string
+  message?: string
+  warning?: string
+}
+
+export interface AutoBuildResult {
+  ok: boolean
+  version: string
+  releases: AgentRelease[]
+  pushed: boolean
+  reached: string[]
+  queued: string[]
+  already_current: string[]
+  push_error?: string
 }
 
 export interface PushUpdateResult {
@@ -267,6 +305,8 @@ export interface ChatSession {
   user_id: string
   device_id: string
   title: string
+  agent_engine?: string
+  bash_target?: string
   created_at: number
   updated_at: number
 }

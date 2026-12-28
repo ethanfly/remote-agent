@@ -1,0 +1,270 @@
+"""Bridge adapter that embeds Microsoft's FreeHand Agent and delegates bash execution to Go.
+
+Only three seams are customized on the upstream Agent:
+  1. credentials(): returns the per-turn API key held in memory (never written to disk).
+  2. load_prompt(): keeps upstream prompt.md but makes the execution environment and
+     transcript location accurate for the selected bash target (remote device vs sandbox).
+  3. tool_bash(): forwards bash commands to the Go control plane, which enforces device
+     policy, risk classification, the approval center and audit logging, and runs the
+     command on the target device or inside the Docker sandbox container.
+
+The FreeHand loop, transcript.json context self-management, status meter and
+multi-turn submit()/start() state handling are all unmodified upstream code.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+FH_ROOT = Path(__file__).resolve().parent.parent
+if str(FH_ROOT) not in sys.path:
+    sys.path.insert(0, str(FH_ROOT))
+
+from runtime import agent as _fh  # noqa: E402
+from runtime import imagefiles  # noqa: E402
+
+
+def _reject_host_image(*args: Any, **kwargs: Any) -> bytes:
+    # The upstream CLI also searches the host temp directory. Bridge attachments
+    # arrive inline and are frozen by FreeHand in the session's image store.
+    raise ValueError("Local image paths are unavailable. Use an uploaded image attachment.")
+
+
+imagefiles.local_data = _reject_host_image
+
+
+class BridgeAgent(_fh.Agent):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        bridge_key: str,
+        exec_url: str,
+        cancel_exec_url: str,
+        exec_target: str = "device",
+        shell_desc: str = "bash",
+        default_cwd: str = "",
+        exec_workdir: str = "",
+        env_note: str = "",
+        context_url: str = "",
+        device_os: str = "",
+        containerized: bool = True,
+    ) -> None:
+        super().__init__(root=root)
+        self.log_to_stderr = False
+        self._api_key = ""
+        self._bridge_key = bridge_key
+        self._exec_url = exec_url
+        self._cancel_exec_url = cancel_exec_url
+        self._exec_target = exec_target if exec_target in ("device", "sandbox") else "device"
+        self._shell_desc = shell_desc or "bash"
+        self._default_cwd = default_cwd
+        self._exec_workdir = exec_workdir
+        self._env_note = env_note
+        self._context_url = context_url
+        self._device_os = (device_os or "").lower()
+        self._containerized = containerized
+
+    def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
+        if self._api_key:
+            return self._api_key, "api_key"
+        return None, "none"
+
+    def load_prompt(self) -> None:
+        super().load_prompt()
+        self.prompt = self.prompt.replace(
+            f"To view an image, add it as {self.provider.image_part} to {self.h / 'transcript.json'}; you will see it on the next turn.",
+            "Images are supplied as attachments. Do not add local image paths to the transcript.",
+        )
+        local_transcript = str(self.h / "transcript.json")
+        if self._exec_target == "device":
+            if self._context_url:
+                replacement = self._context_url
+                if self._device_os == "windows":
+                    cmds = (
+                        f"- Your editable context file is NOT on the target device's filesystem. Instead, the URL above "
+                        f"({self._context_url}) is your transcript.json endpoint. The device is Windows: run "
+                        f"`curl.exe` (not the PowerShell `curl` alias) via bash. Read: "
+                        f"`curl.exe -s -o \"$env:TEMP\\fh-tr.json\" {self._context_url}`; replace: "
+                        f"`curl.exe -s -X PUT -H \"Content-Type: application/json\" --data-binary \"@$env:TEMP\\fh-edited.json\" "
+                        f"{self._context_url}` (write valid UTF-8 JSON without BOM to the edited file). "
+                        f"Any change is picked up on the next model call automatically."
+                    )
+                else:
+                    cmds = (
+                        f"- Your editable context file is NOT on the target device's filesystem. Instead, the URL above "
+                        f"({self._context_url}) is your transcript.json endpoint: `curl -s {self._context_url}` reads the "
+                        f"current JSON ({{\"items\": [...]}}), and `curl -s -X PUT -H 'Content-Type: application/json' "
+                        f"--data-binary @edited.json {self._context_url}` replaces it. Any change is picked up on the next "
+                        f"model call automatically."
+                    )
+                extra = (
+                    f"\n\nExecution environment:\n"
+                    f"- Your bash commands run on a REMOTE target device via {self._shell_desc}, "
+                    f"not on a local Linux sandbox and not on the control server."
+                    + (f" Default working directory on that device: {self._default_cwd}." if self._default_cwd else "")
+                    + "\n"
+                    + cmds
+                )
+            else:
+                replacement = "the server-managed transcript (not directly accessible from the target device)"
+                extra = (
+                    f"\n\nExecution environment:\n"
+                    f"- Your bash commands run on a REMOTE target device via {self._shell_desc}, "
+                    f"not on a local Linux sandbox."
+                    + (f" Default working directory: {self._default_cwd}." if self._default_cwd else "")
+                    + "\n- Context self-editing is unavailable in this mode; manage context through concise tool commands."
+                )
+            self.prompt = self.prompt.replace(local_transcript, replacement) + extra
+        else:
+            self.prompt = self.prompt.replace(local_transcript, f"/fhdata/sessions/{self.h.name}/transcript.json")
+            note = self._env_note.strip()
+            extra = (
+                "\n\nExecution environment:\n"
+                "- Your bash commands run inside an isolated server-side Docker sandbox container (Linux, bash), "
+                "not on the user's remote device. Files you create on the remote device via other means are not visible here.\n"
+                "- The transcript path above is a real file inside the sandbox container and can be read or edited directly.\n"
+            )
+            if note:
+                extra += note + "\n"
+            self.prompt = self.prompt + extra
+        if self._exec_target == "device" and self._env_note.strip():
+            self.prompt += "\n" + self._env_note.strip() + "\n"
+
+    @property
+    def tools(self) -> list[dict[str, Any]]:
+        specs = _fh.tool_specs(self.user, interactive=self._interactive)
+        if self._exec_target == "device":
+            cwd_text = f" Default working directory on that device: {self._default_cwd}." if self._default_cwd else ""
+            specs[0]["description"] = (
+                f"Run a shell command on the connected remote target device. "
+                f"The command is executed by {self._shell_desc}.{cwd_text} "
+                f"Returns combined stdout and stderr with the exit code. The process is terminated after "
+                f"timeout_s seconds (also capped by the device policy). Commands do NOT run on the server host. "
+                f"For jobs that should keep running after the command returns, start them detached and redirect "
+                f"output to a log file, then inspect the log in a later call."
+            )
+        else:
+            specs[0]["description"] = (
+                "Run a bash script in an isolated server-side Docker sandbox container. "
+                "Returns combined stdout and stderr and the exit code. The process is killed after timeout_s "
+                "seconds. The working directory persists across calls when you use cd. "
+                "For jobs that should keep running, start them detached and redirect output to a log file."
+            )
+        return specs
+
+    def _cancel_remote_exec(self, req_id: str) -> None:
+        try:
+            req = urllib.request.Request(
+                self._cancel_exec_url,
+                data=json.dumps({"req_id": req_id}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-FreeHand-Bridge-Key": self._bridge_key},
+                method="POST",
+            )
+            urllib.request.urlopen(req, timeout=5).close()
+        except Exception:
+            pass
+
+    def tool_bash(self, args: dict[str, Any], k: int) -> str:
+        cmd = str(args.get("command") or "")
+        raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
+            self.cfg.get("bash_timeout_s") or 120
+        )
+        try:
+            timeout = int(float(raw_timeout))
+        except (TypeError, ValueError):
+            return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
+        if timeout < 1 or timeout > 86400:
+            return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+        if not cmd.strip():
+            return "bash: command is empty; the command was not run"
+
+        self._check_cancel()
+        req_id = uuid.uuid4().hex
+        done = threading.Event()
+        box: dict[str, Any] = {}
+        description = str(args.get("description") or "").strip()
+
+        def worker() -> None:
+            try:
+                payload = {
+                    "req_id": req_id,
+                    "run_id": self._bridge_run_id,
+                    "session_id": self.h.name,
+                    "command": cmd,
+                    "workdir": self._exec_workdir,
+                    "description": description,
+                    "timeout_s": timeout,
+                    "exec_target": self._exec_target,
+                }
+                req = urllib.request.Request(
+                    self._exec_url,
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-FreeHand-Bridge-Key": self._bridge_key,
+                    },
+                    method="POST",
+                )
+                http_timeout = max(timeout + 120, 900)
+                with urllib.request.urlopen(req, timeout=http_timeout) as resp:
+                    box["data"] = json.loads(resp.read().decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                box["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                done.set()
+
+        t1 = time.monotonic()
+        w = threading.Thread(target=worker, name=f"fh-exec-{req_id[:8]}", daemon=True)
+        w.start()
+        while not done.wait(0.25):
+            if self._cancel.is_set():
+                self._cancel_remote_exec(req_id)
+                raise _fh.Cancelled()
+        self._check_cancel()
+        dur = time.monotonic() - t1
+
+        if "error" in box:
+            self.meta["bash_calls"] += 1
+            self.journal("tool_error", tool="bash", error=box["error"][:3000])
+            return f"bridge error while executing command ({box['error']}).\n[exit 1, {dur:.1f}s]"
+
+        data = box.get("data") or {}
+        out_text = str(data.get("output") or "")
+        try:
+            rc = int(data.get("exit_code"))
+        except (TypeError, ValueError):
+            rc = 0 if data.get("ok", True) else 1
+        timed_out = bool(data.get("timed_out"))
+        note = str(data.get("note") or "").strip()
+
+        out_file = self.out_path(k)
+        full_ref: str | None = None
+        try:
+            out_file.write_text(out_text, encoding="utf-8")
+        except Exception:
+            pass
+
+        self.meta["bash_calls"] += 1
+        self.journal(
+            "tool_result",
+            tool="bash",
+            exit_code=rc,
+            killed=timed_out,
+            duration_s=round(dur, 1),
+            chars=len(out_text),
+            output=str(out_file),
+        )
+        max_chars = int(self.cfg.get("tool_output_max_chars") or 40000)
+        shown = _fh.truncate_middle(out_text, max_chars, full_ref)
+        tail = f"[killed after {data.get('timeout_s') or timeout}s timeout]" if timed_out else f"[exit {rc}, {dur:.1f}s]"
+        if note:
+            tail += f" [{note}]"
+        body = (shown.rstrip("\n") + "\n") if shown.strip() else ""
+        return body + tail

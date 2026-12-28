@@ -34,7 +34,7 @@ import (
 	"github.com/ethanfly/remote-agent/proto"
 )
 
-var Version = "1.8.0"
+var Version = "1.9.1"
 
 type multiFlag []string
 
@@ -469,7 +469,9 @@ func runCmd(args []string) {
 
 	ws = wsclient.New(cfg, token, Version, g, ex, hooks, logger)
 
-	if *noTray {
+	// On non-Windows platforms tray.Run() is a non-blocking stub; running it on
+	// the main goroutine would exit the process immediately and kill ws.Run.
+	if *noTray || runtime.GOOS != "windows" {
 		logger.Info("agentd starting (headless)", "device", cfg.DeviceName, "server", cfg.ServerURL, "roots", g.Roots())
 		if err := ws.Run(ctx); err != nil && ctx.Err() == nil {
 			logger.Error("agent exited with error", "err", err)
@@ -611,7 +613,11 @@ func installAutostartCmd(args []string) {
 		fmt.Fprintf(os.Stderr, "Failed to install autostart: %v\n", err)
 		os.Exit(1)
 	}
-	fmt.Println("Autostart scheduled task 'RemoteAgentDaemon' installed for current user logon.")
+	if runtime.GOOS == "windows" {
+		fmt.Println("Autostart scheduled task 'RemoteAgentDaemon' installed for current user logon.")
+		return
+	}
+	fmt.Println("Autostart systemd service 'remote-agent.service' installed and started.")
 }
 
 func uninstallAutostartCmd() {

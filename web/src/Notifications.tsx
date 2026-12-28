@@ -44,28 +44,28 @@ export function Notifications() {
     } catch (err) { setStatus((err as Error).message) }
     finally { setBusy(false) }
   }
-  return <details>
-    <summary>任务与审批通知</summary>
-    {prefs && <fieldset disabled={busy} style={{ minWidth: 0 }}>
+  return <>
+    {prefs && <fieldset disabled={busy} className="workspace-stack">
+      <strong>任务与审批通知</strong>
       <p>发送完成、失败、待审批和长任务提醒，含登录后查看的详情链接。留空保留原配置。</p>
-      {channels.map(([id, label, hint]) => <div key={id} style={{ marginBottom: 10 }}>
-        <strong>{label}</strong> {changes[id] === '' ? '待移除' : prefs.Channels[id]}
-        {prefs.Channels[id] && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setChanges({ ...changes, [id]: '' })}>移除</button>}
-        {hint ? <input aria-label={label} type="{{SECRET_nd7yjoqy}}" autoComplete="new-{{SECRET_nd7yjoqy}}" style={{ width: '100%' }} placeholder={hint} value={changes[id] || ''} onChange={e => {
+      {channels.map(([id, label, hint]) => <div key={id}>
+        <div className="row"><strong>{label}</strong> <small>{changes[id] === '' ? '待移除' : prefs.Channels[id]}</small>
+        {prefs.Channels[id] && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setChanges({ ...changes, [id]: '' })}>移除</button>}</div>
+        {hint ? <input aria-label={label} type="password" autoComplete="new-password" placeholder={hint} value={changes[id] || ''} onChange={e => {
           const next = { ...changes }
           if (e.target.value) next[id] = e.target.value
           else delete next[id]
           setChanges(next)
-        }} /> : <button type="button" className="btn btn-ghost" onClick={() => save(true)}>订阅本机并保存全部</button>}
+        }} /> : <button type="button" className="btn" onClick={() => save(true)}>订阅本机并保存全部</button>}
       </div>)}
       <label>累计运行分钟 <input type="number" min={1} max={1440} value={prefs.Minutes} onChange={e => setPrefs({ ...prefs, Minutes: Number(e.target.value) })} /></label>
       <p>免打扰（留空或相同时间关闭）</p>
-      <label>从 <input type="time" value={prefs.Start} onChange={e => setPrefs({ ...prefs, Start: e.target.value })} /></label>
-      <label>到 <input type="time" value={prefs.End} onChange={e => setPrefs({ ...prefs, End: e.target.value })} /></label>
-      <div><label>时区 <input value={prefs.Zone} onChange={e => setPrefs({ ...prefs, Zone: e.target.value })} /></label>
-      <button type="button" className="btn btn-ghost" onClick={() => setPrefs({ ...prefs, Zone: Intl.DateTimeFormat().resolvedOptions().timeZone })}>使用本机时区</button></div>
+      <div className="workspace-grid"><label>开始时间<input type="time" value={prefs.Start} onChange={e => setPrefs({ ...prefs, Start: e.target.value })} /></label>
+      <label>结束时间<input type="time" value={prefs.End} onChange={e => setPrefs({ ...prefs, End: e.target.value })} /></label></div>
+      <div className="workspace-inline"><label>时区 <input value={prefs.Zone} onChange={e => setPrefs({ ...prefs, Zone: e.target.value })} /></label>
+      <button type="button" className="btn" onClick={() => setPrefs({ ...prefs, Zone: Intl.DateTimeFormat().resolvedOptions().timeZone })}>使用本机时区</button></div>
       <button type="button" className="btn btn-primary" onClick={() => save()}>保存通知设置</button>
     </fieldset>}
     <p role="status">{status}</p>
-  </details>
+  </>
 }

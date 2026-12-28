@@ -26,6 +26,8 @@ import type {
   PairCodeResponse,
   PushUpdateResult,
   ScreenPreview,
+  SSHInstallResult,
+  AutoBuildResult,
   ToolCallRecord,
   User,
 } from './types'
@@ -141,6 +143,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ device_name, allowed_roots }),
     }),
+  sshInstallDevice: (body: {
+    device_name: string
+    host: string
+    port?: number
+    username: string
+    password?: string
+    private_key?: string
+    passphrase?: string
+    allowed_roots?: string[]
+  }) =>
+    req<SSHInstallResult>('/api/v1/devices/ssh-install', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   updateDevice: (
     id: string,
     body: {
@@ -232,6 +248,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
+  autoBuildAgent: (body: { version?: string; notes?: string; push?: boolean }) =>
+    req<AutoBuildResult>('/api/v1/agent/auto-build', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   activateRelease: (body: { os: string; arch: string; version: string }) =>
     req<AgentRelease>('/api/v1/agent/releases/activate', { method: 'POST', body: JSON.stringify(body) }),
 
@@ -307,8 +328,29 @@ export const api = {
 
   listSessions: (deviceId?: string) =>
     req<ChatSession[]>(`/api/v1/sessions${deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : ''}`),
-  createSession: (device_id: string, title?: string, clone?: string, project?: Partial<ChatSession['project']>) =>
-    req<ChatSession>('/api/v1/sessions', { method: 'POST', body: JSON.stringify({ device_id, title, clone, project }) }),
+  createSession: (
+    device_id: string,
+    title?: string,
+    clone?: string,
+    project?: Partial<ChatSession['project']>,
+    agentConfig?: { agent_engine?: string; bash_target?: string },
+  ) =>
+    req<ChatSession>('/api/v1/sessions', {
+      method: 'POST',
+      body: JSON.stringify({
+        device_id,
+        title,
+        clone,
+        project,
+        ...(agentConfig?.agent_engine ? { agent_engine: agentConfig.agent_engine } : {}),
+        ...(agentConfig?.bash_target ? { bash_target: agentConfig.bash_target } : {}),
+      }),
+    }),
+  updateSessionAgentConfig: (sessionId: string, body: { agent_engine?: string; bash_target?: string }) =>
+    req<ChatSession>(`/api/v1/sessions/${sessionId}/agent-config`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
   toolOutput: (id: string, call: string, signal: AbortSignal) =>
     req<{ output_text: string }>(`/api/v1/sessions/${id}?output=${encodeURIComponent(call)}`, { signal }),
   getSession: (id: string, before = '', signal?: AbortSignal) =>
@@ -316,7 +358,15 @@ export const api = {
       `/api/v1/sessions/${id}?limit=50&before=${encodeURIComponent(before)}`, { signal }
     ),
   deleteSession: (id: string) => req<{ ok: boolean }>(`/api/v1/sessions/${id}`, { method: 'DELETE' }),
-  postMessage: (sessionId: string, content: string, model_id?: string, attachment_ids?: string[], backup?: ModelProfile, resume_from?: string) =>
+  postMessage: (
+    sessionId: string,
+    content: string,
+    model_id?: string,
+    attachment_ids?: string[],
+    backup?: ModelProfile,
+    resume_from?: string,
+    agentConfig?: { agent_engine?: string; bash_target?: string },
+  ) =>
     req<{ accepted: boolean }>(`/api/v1/sessions/${sessionId}/messages`, {
       method: 'POST',
       body: JSON.stringify({
@@ -325,6 +375,8 @@ export const api = {
         resume_from,
         authorized_backup: backup && { ID: backup.id, URL: backup.base_url, Model: backup.model },
         ...(attachment_ids && attachment_ids.length ? { attachment_ids } : {}),
+        ...(agentConfig?.agent_engine ? { agent_engine: agentConfig.agent_engine } : {}),
+        ...(agentConfig?.bash_target ? { bash_target: agentConfig.bash_target } : {}),
       }),
     }),
   uploadAttachment: (file: File, sessionId?: string, onProgress?: (pct: number) => void) =>

@@ -34,8 +34,8 @@ export function AgentInstall({ device, provider, installed }: { device: string; 
       setActive(undefined)
     }
   }
-  return <details style={{ overflowWrap: 'anywhere' }}>
-    <summary style={{ paddingBlock: 10, cursor: 'pointer' }}>安装 / 升级</summary>
+  return <details className="workspace-fold" style={{ overflowWrap: 'anywhere' }}>
+    <summary>安装 / 升级</summary>
     <p>管理员签名离线包 · 独立 CLI · 用户目录并存，Agent 中心优先使用新版。需本机确认，Linux 需 Zenity。</p>
     <div role="status">{lines.map((line, i) => <div key={i}>{line}</div>)}
       {report && <><strong>{messages[report.Status]}</strong><div>{report.Platform} {report.Version}</div>

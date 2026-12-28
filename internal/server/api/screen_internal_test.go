@@ -40,8 +40,8 @@ func TestPersistToolOutputScreenCapture(t *testing.T) {
 	s := &Server{
 		cfg: &config.Config{UploadDir: filepath.Join(dir, "data", "uploads")},
 	}
-	device := &store.Device{ID: "dev_abc123", Name: "ETHAN-OFFICE"}
-	user := &store.User{Username: "ethan", DisplayName: "Ethan"}
+	device := &store.Device{ID: "dev_abc123", Name: "DEMO-DEVICE"}
+	user := &store.User{Username: "demo", DisplayName: "Demo"}
 
 	// Non-screen tools pass through untouched.
 	if summary, err := s.persistToolOutput(user, device, "", proto.ToolShellExec, json.RawMessage(`{"stdout":"hi"}`)); err != nil || summary != "" {
@@ -65,7 +65,7 @@ func TestPersistToolOutputScreenCapture(t *testing.T) {
 	if err := json.Unmarshal([]byte(summary), &pv); err != nil {
 		t.Fatalf("summary json: %v", err)
 	}
-	if pv.DeviceID != device.ID || pv.Width != 1920 || pv.OutWidth != 1200 || pv.Bytes != len(jpg) || pv.CapturedBy != "Ethan" || pv.CapturedAt == 0 {
+	if pv.DeviceID != device.ID || pv.Width != 1920 || pv.OutWidth != 1200 || pv.Bytes != len(jpg) || pv.CapturedBy != "Demo" || pv.CapturedAt == 0 {
 		t.Fatalf("unexpected summary: %+v", pv)
 	}
 

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, req } from './api'
+import { Choice } from './Choice'
 import type { Device, ChatSession } from './types'
 
 type Channel = {
@@ -52,10 +53,8 @@ export function WeixinSettings({devices}:{devices:Device[]}) {
     <div role="status">{state?labels[state.status]:'读取中'} {state?.device_id && name(state.device_id)}</div>
     {error && <div role="alert">{error}</div>}
     {state && !state.bound && !state.image && <>
-      <select className="input" aria-label="微信绑定设备" value={device} onChange={e=>setDevice(e.target.value)}>
-        <option value="">选择本人设备（关闭全控）</option>
-        {eligible.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}
-      </select>
+      <Choice label="微信绑定设备" value={device} onChange={setDevice}
+        items={[{value:'',label:'选择本人设备（关闭全控）'},...eligible.map(d=>({value:d.id,label:d.name}))]} />
       <button className="btn btn-primary" disabled={busy||!device} onClick={()=>update('login')}>获取微信登录二维码</button>
     </>}
     {state?.image && <><img style={{width:220,maxWidth:'100%',imageRendering:'pixelated',background:'white',padding:20}} src={state.image} alt="请用微信扫一扫"/>请用微信扫一扫并确认登录</>}

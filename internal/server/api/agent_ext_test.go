@@ -100,7 +100,7 @@ func runExtensionsTurn(t *testing.T, stream bool) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/system/status":
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "result": map[string]any{"initialized": true, "user": "ethan"}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "result": map[string]any{"initialized": true, "user": "demo"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/stats/memories":
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "result": map[string]any{"total_memories": 42, "by_category": map[string]int{"preferences": 10}}})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/search/search":
@@ -315,7 +315,7 @@ data: [DONE]
 
 	// Save, test, search, and sync skills from OpenViking.
 	code, body = doJSON(t, client, http.MethodPut, ts.URL+"/api/v1/memory", tok, map[string]any{
-		"enabled": true, "base_url": mockOV.URL, "account": "ethan", "api_key": "ov-secret-key-9999",
+		"enabled": true, "base_url": mockOV.URL, "account": "demo", "api_key": "ov-secret-key-9999",
 		"auto_recall": true, "auto_save": true, "recall_limit": 5, "recall_max_tokens": 1200,
 	})
 	if code != http.StatusOK {

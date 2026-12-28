@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { NativeChat } from './NativeChat'
 import { req } from './api'
+import { Choice, choiceItems } from './Choice'
 
 type Meta = { Alias: string; Archived: boolean; Pinned: boolean }
 type Item = { ID: string; Title: string; Project: string; Preview: string; Updated: number; Partial: boolean; Meta: Meta }
@@ -48,9 +49,8 @@ export function AgentHistory({ device, provider, roots, canChat }: { canChat: bo
         <datalist id="history-roots">{roots.filter(v => v !== '*').map(v => <option key={v} value={v} />)}</datalist>
         <input className="input" placeholder="搜索标题、项目或摘要" maxLength={80} value={search}
           onChange={e => { setSearch(e.target.value); setPage(undefined) }} />
-        <select aria-label="归档状态" value={filter} onChange={e => { setFilter(e.target.value); setPage(undefined) }}>
-          <option value="all">全部</option><option value="active">未归档</option><option value="archived">已归档</option>
-        </select>
+        <Choice label="归档状态" className="compact" value={filter} disabled={!!request}
+          onChange={v => { setFilter(v); setPage(undefined) }} items={choiceItems({all:'全部',active:'未归档',archived:'已归档'})} />
         <button className="btn" disabled={!root} onClick={() => load()}>查询会话</button>
       </div>
       {!request && canChat && root && <NativeChat key={JSON.stringify([root, page && id])} device={device} provider={provider} root={page && id ? page.Items?.[0]?.Project || root : root} id={page ? id : ''} />}

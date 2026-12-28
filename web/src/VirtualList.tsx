@@ -59,7 +59,7 @@ export function VirtualList<T extends { data: { id: string } }>({ rows, header, 
     node.addEventListener('scroll', onScroll, { passive: true })
     follow.current = true
     const pin = () => {
-      if (follow.current) node.scrollTop = node.scrollHeight
+      if (follow.current) node.scrollTop = node.querySelector('[data-row]') ? node.scrollHeight : 0
       else if (anchor.current) {
         const row = node.querySelector<HTMLElement>('[data-row="' + CSS.escape(anchor.current.id) + '"]')
         if (row) node.scrollTop = row.offsetTop - anchor.current.offset

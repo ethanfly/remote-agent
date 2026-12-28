@@ -13,28 +13,40 @@ import (
 )
 
 type Config struct {
-	ListenAddr         string
-	PublicURL          string
-	DatabaseURL        string
-	SecretKey          string
-	AllowRegistration  bool
-	BehindHTTPSProxy   bool
-	CORSOrigins        []string
-	SessionTTL         time.Duration
-	LLMConnectTimeout  time.Duration
-	LLMFirstTimeout    time.Duration
-	LLMIdleTimeout     time.Duration
-	LLMTotalTimeout    time.Duration
-	OpenAIBaseURL      string
-	OpenAIAPIKey       string
-	OpenAIModel        string
-	AgentMaxSteps      int
-	AgentUpdateDir     string
-	UploadDir          string
-	AgentUpdatePubKey  string
-	AgentUpdatePrivKey string // optional; when empty the server signs with data/updates/signing.key
-	PairingTTLSec      int
-	LogFile            string
+	ListenAddr          string
+	PublicURL           string
+	DatabaseURL         string
+	SecretKey           string
+	AllowRegistration   bool
+	BehindHTTPSProxy    bool
+	CORSOrigins         []string
+	SessionTTL          time.Duration
+	LLMConnectTimeout   time.Duration
+	LLMFirstTimeout     time.Duration
+	LLMIdleTimeout      time.Duration
+	LLMTotalTimeout     time.Duration
+	OpenAIBaseURL       string
+	OpenAIAPIKey        string
+	OpenAIModel         string
+	AgentMaxSteps       int
+	AgentUpdateDir      string
+	UploadDir           string
+	AgentUpdatePubKey   string
+	AgentUpdatePrivKey  string // optional; when empty the server signs with data/updates/signing.key
+	AgentBuildDir       string
+	AgentBuildPlatforms []string
+	GoBin               string
+	PairingTTLSec       int
+	LogFile             string
+
+	FreeHandEnabled       bool
+	FreeHandDir           string
+	FreeHandPythonImage   string
+	FreeHandBridgePort    int
+	FreeHandDockerBin     string
+	FreeHandLocalPython   string
+	FreeHandDefaultEngine string
+	FreeHandMaxTurns      int
 }
 
 // LoadEnvFile loads KEY=VALUE lines from a .env file without overriding already
@@ -101,28 +113,40 @@ func LoadFromEnv() (*Config, error) {
 	}
 
 	return &Config{
-		ListenAddr:         envOr("LISTEN_ADDR", "127.0.0.1:8080"),
-		PublicURL:          strings.TrimRight(envOr("PUBLIC_URL", "http://127.0.0.1:8080"), "/"),
-		DatabaseURL:        envOr("DATABASE_URL", "sqlite://./data/remote-agent.db"),
-		SecretKey:          secret,
-		AllowRegistration:  envBool("ALLOW_REGISTRATION", false),
-		BehindHTTPSProxy:   envBool("BEHIND_HTTPS_PROXY", false),
-		CORSOrigins:        cors,
-		SessionTTL:         sessionTTL,
-		LLMConnectTimeout:  time.Duration(envInt("LLM_CONNECT_TIMEOUT_SECONDS", 10)) * time.Second,
-		LLMFirstTimeout:    time.Duration(envInt("LLM_FIRST_TIMEOUT_SECONDS", 180)) * time.Second,
-		LLMIdleTimeout:     time.Duration(envInt("LLM_IDLE_TIMEOUT_SECONDS", 90)) * time.Second,
-		LLMTotalTimeout:    time.Duration(envInt("LLM_TOTAL_TIMEOUT_SECONDS", 600)) * time.Second,
-		OpenAIBaseURL:      strings.TrimRight(envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
-		OpenAIAPIKey:       strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
-		OpenAIModel:        envOr("OPENAI_MODEL", "gpt-4o-mini"),
-		AgentMaxSteps:      envInt("AGENT_MAX_STEPS", 16),
-		AgentUpdateDir:     envOr("AGENT_UPDATE_DIR", "./data/updates"),
-		UploadDir:          strings.TrimSpace(os.Getenv("UPLOAD_DIR")),
-		AgentUpdatePubKey:  strings.TrimSpace(os.Getenv("AGENT_UPDATE_PUBKEY")),
-		AgentUpdatePrivKey: strings.TrimSpace(os.Getenv("AGENT_UPDATE_PRIVKEY")),
-		PairingTTLSec:      envInt("PAIRING_TTL_SEC", 300),
-		LogFile:            strings.TrimSpace(os.Getenv("LOG_FILE")),
+		ListenAddr:          envOr("LISTEN_ADDR", "127.0.0.1:8080"),
+		PublicURL:           strings.TrimRight(envOr("PUBLIC_URL", "http://127.0.0.1:8080"), "/"),
+		DatabaseURL:         envOr("DATABASE_URL", "sqlite://./data/remote-agent.db"),
+		SecretKey:           secret,
+		AllowRegistration:   envBool("ALLOW_REGISTRATION", false),
+		BehindHTTPSProxy:    envBool("BEHIND_HTTPS_PROXY", false),
+		CORSOrigins:         cors,
+		SessionTTL:          sessionTTL,
+		LLMConnectTimeout:   time.Duration(envInt("LLM_CONNECT_TIMEOUT_SECONDS", 10)) * time.Second,
+		LLMFirstTimeout:     time.Duration(envInt("LLM_FIRST_TIMEOUT_SECONDS", 180)) * time.Second,
+		LLMIdleTimeout:      time.Duration(envInt("LLM_IDLE_TIMEOUT_SECONDS", 90)) * time.Second,
+		LLMTotalTimeout:     time.Duration(envInt("LLM_TOTAL_TIMEOUT_SECONDS", 600)) * time.Second,
+		OpenAIBaseURL:       strings.TrimRight(envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),
+		OpenAIAPIKey:        strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
+		OpenAIModel:         envOr("OPENAI_MODEL", "gpt-4o-mini"),
+		AgentMaxSteps:       envInt("AGENT_MAX_STEPS", 16),
+		AgentUpdateDir:      envOr("AGENT_UPDATE_DIR", "./data/updates"),
+		UploadDir:           strings.TrimSpace(os.Getenv("UPLOAD_DIR")),
+		AgentUpdatePubKey:   strings.TrimSpace(os.Getenv("AGENT_UPDATE_PUBKEY")),
+		AgentUpdatePrivKey:  strings.TrimSpace(os.Getenv("AGENT_UPDATE_PRIVKEY")),
+		AgentBuildDir:       envOr("AGENT_BUILD_DIR", "./data/buildsrc"),
+		AgentBuildPlatforms: envListOr("AGENT_BUILD_PLATFORMS", []string{"windows/amd64", "linux/amd64"}),
+		GoBin:               envOr("GO_BIN", "go"),
+		PairingTTLSec:       envInt("PAIRING_TTL_SEC", 300),
+		LogFile:             strings.TrimSpace(os.Getenv("LOG_FILE")),
+
+		FreeHandEnabled:       envBool("FREEHAND_ENABLED", true),
+		FreeHandDir:           strings.TrimSpace(os.Getenv("FREEHAND_DIR")),
+		FreeHandPythonImage:   envOr("FREEHAND_PYTHON_IMAGE", "python:3.12-slim"),
+		FreeHandBridgePort:    envInt("FREEHAND_BRIDGE_PORT", 18097),
+		FreeHandDockerBin:     envOr("DOCKER_BIN", "docker"),
+		FreeHandLocalPython:   strings.TrimSpace(os.Getenv("FREEHAND_LOCAL_PYTHON")),
+		FreeHandDefaultEngine: envOr("FREEHAND_DEFAULT_ENGINE", "freehand"),
+		FreeHandMaxTurns:      envInt("FREEHAND_MAX_TURNS", 100),
 	}, nil
 }
 
@@ -143,6 +167,23 @@ func loadOrCreateSecret(path string) (string, error) {
 		_ = os.WriteFile(path, []byte(secret), 0o600)
 	}
 	return secret, nil
+}
+
+func envListOr(k string, def []string) []string {
+	raw := strings.TrimSpace(os.Getenv(k))
+	if raw == "" {
+		return def
+	}
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	if len(out) == 0 {
+		return def
+	}
+	return out
 }
 
 func envOr(k, def string) string {

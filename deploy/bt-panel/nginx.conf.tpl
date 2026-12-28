@@ -1,11 +1,23 @@
-# 宝塔面板（三丰云）Nginx 反向代理片段
+# Nginx 反向代理示例
 # 使用方式：
-# 1. 在宝塔面板新建站点（绑定域名 + 申请 Let's Encrypt SSL 开启 HTTPS）
-# 2. 站点设置 -> 配置文件 -> 将下面两个 location 片段合并到 server { ... } 中
-#    （或者在「反向代理」添加目标 http://127.0.0.1:8080 后，再按需补充 /ws/agent 与 SSE 片段）
+# 1. 绑定域名，配置 TLS 证书并启用 HTTPS。
+# 2. 将以下 location 规则合并到站点的 server { ... } 中。
 
-# WebSocket 长连接通道（Windows 本机 Daemon 主动连入）
-location /ws/agent {
+# 远程设备通过短时令牌同步上下文，不在访问日志中记录令牌。
+location ^~ /api/v1/internal/freehand/context/ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    client_max_body_size 16m;
+    proxy_cache off;
+    access_log off;
+}
+
+# 桥接进程的执行与取消请求只走本机。
+location ^~ /api/v1/internal/ { return 404; }
+
+# WebSocket 长连接通道（执行端及浏览器交互终端）
+location ~ ^/(ws/agent|api/v1/devices/[^/]+/terminal)$ {
     proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
