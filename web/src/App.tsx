@@ -57,6 +57,7 @@ import {
 } from './Attachments'
 import { Markdown } from './Markdown'
 import { ModelsView } from './ModelsView'
+import { ProjectFiles } from './ProjectFiles'
 import { FilesView } from './FilesView'
 import { BatchExecModal, ReleaseHistoryModal } from './DeviceOps'
 import { ScreenControlModal } from './ScreenControlModal'
@@ -1631,6 +1632,7 @@ function ConsoleView({
           <Projects key={device.id} device={device} sessions={allSessions} active={project} models={models}
             select={setActiveSessionId} refresh={refreshSessions} fail={message => flash(message, 'err')}
             prepare={command => { setMode('tool'); setTool('shell.exec'); setCmd(command) }} />
+          {project && activeSessionId && <ProjectFiles key={activeSessionId} session={activeSessionId} />}
           <TaskCenter key={JSON.stringify([activeSessionId, selectedModelId])} session={activeSessionId || ''} model={selectedModelId || ''} />
           <div className="seg">
             <button className={mode === 'chat' ? 'active' : ''} onClick={() => setMode('chat')}>

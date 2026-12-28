@@ -223,6 +223,12 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 	return c.executeValidated(parentCtx, user, device, sessionID, tool, args, callID)
 }
 
+type taskScope struct{}
+
+func WithTask(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, taskScope{}, id)
+}
+
 type nativeStream struct{}
 
 func (c *Coordinator) InstallAgent(ctx context.Context, u *store.User, d *store.Device, args json.RawMessage, apply bool, emit func(string)) (*store.ToolCallRecord, error) {
@@ -267,6 +273,8 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	if callID == "" {
 		callID = auth.NewID("call")
 	}
+	var scope *proto.ProjectScope
+	workbench := tool == proto.ToolProjectRead || tool == proto.ToolProjectChange
 	if sessionID != "" {
 		cs, err := c.store.GetChatSession(parentCtx, sessionID)
 		if err != nil {
@@ -275,10 +283,17 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		if cs.Project != nil && (cs.UserID != user.ID || cs.DeviceID != device.ID) {
 			return nil, errors.New("项目会话不匹配")
 		}
+		if p := cs.Project; p != nil {
+			task, _ := parentCtx.Value(taskScope{}).(string)
+			scope = &proto.ProjectScope{User: user.ID, Device: device.ID, Project: p.ID, Root: p.Root, Session: sessionID, Task: task}
+		}
 		args, err = cs.Project.ToolArgs(device, tool, args)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if workbench && scope == nil {
+		return nil, errors.New("project required")
 	}
 	argsHash, err := proto.ComputeArgsHash(callID, device.ID, tool, args)
 	if err != nil {
@@ -350,6 +365,11 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		initialStatus = proto.CallStatusPendingApproval
 	}
 	auditArgs := compactAuditArgs(tool, args)
+	if workbench {
+		var meta struct{ Path, Action, ID string }
+		_ = json.Unmarshal(args, &meta)
+		auditArgs, _ = json.Marshal(meta)
+	}
 	if tool == proto.AgentChat {
 		auditArgs = json.RawMessage("{}")
 	}
@@ -513,7 +533,7 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		requesterID = user.ID
 	}
 	outcome, err := c.hub.CallTool(callCtx, device.ID, proto.ToolCallPayload{
-		RequesterID:   requesterID,
+		Workspace: scope, RequesterID: requesterID,
 		CallID:        callID,
 		Tool:          tool,
 		Args:          args,
@@ -565,7 +585,9 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 
 	rec.RawOutput = outcome.Result.Output
 	outputStr := string(outcome.Result.Output)
-	if agentTool(tool) {
+	if workbench {
+		outputStr = "project files checked"
+	} else if agentTool(tool) {
 		outputStr = "agent inventory checked"
 		if tool == proto.AgentInstall || tool == proto.AgentPreview {
 			outputStr = "agent package checked"

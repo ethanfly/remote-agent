@@ -111,7 +111,7 @@ func (s *Server) executeStep(ctx context.Context, t store.Task) string {
 	if err != nil || m == nil || m.Model != t.Input.Model || m.BaseURL != t.Input.URL || m.ProfileID != t.Input.ModelID {
 		return "原模型配置不可用"
 	}
-	if !s.coord.RunAgentTurnWithAttachments(ctx, u, device, cs, t.Input.Steps[t.Done], m.ProfileID, nil, agent.Route{Primary: m}) {
+	if !s.coord.RunAgentTurnWithAttachments(agent.WithTask(ctx, t.ID), u, device, cs, t.Input.Steps[t.Done], m.ProfileID, nil, agent.Route{Primary: m}) {
 		return "执行失败，请核查会话和工具记录"
 	}
 	return ""

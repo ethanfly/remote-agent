@@ -1382,6 +1382,24 @@ func (s *Server) handleToolRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := currentUser(r)
+	if req.Tool == proto.ToolProjectRead || req.Tool == proto.ToolProjectChange {
+		if cs.Project == nil || cs.UserID != user.ID {
+			writeError(w, 403, "project session required")
+			return
+		}
+		rec, err := s.coord.ExecuteTool(r.Context(), user, d, cs.ID, req.Tool, req.Args)
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
+		if rec.Status != proto.CallStatusSucceeded {
+			writeError(w, 409, rec.ErrorText)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, rec.RawOutput)
+		return
+	}
 	go func() {
 		_, _ = s.coord.ExecuteTool(context.Background(), user, d, cs.ID, req.Tool, req.Args)
 	}()

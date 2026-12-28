@@ -10,6 +10,8 @@ const AgentProbe = "agents.probe" // private, excluded from AllTools
 
 // Supported local execution tools.
 const (
+	ToolProjectRead   = "fs.project_read"
+	ToolProjectChange = "fs.project_change"
 	ToolFSRead        = "fs.read"
 	ToolFSWrite       = "fs.write"
 	ToolFSWriteBase64 = "fs.write_base64"
@@ -60,6 +62,7 @@ func ToolsForPlatform(goos string) []string {
 
 func AllTools() []string {
 	return []string{
+		ToolProjectRead, ToolProjectChange,
 		ToolFSRead,
 		ToolFSWrite,
 		ToolFSWriteBase64,

@@ -232,7 +232,9 @@ type HeartbeatPayload struct {
 }
 
 // ToolCallPayload instructs agentd to run one validated tool call.
+type ProjectScope struct{ User, Device, Project, Root, Session, Task string }
 type ToolCallPayload struct {
+	Workspace     *ProjectScope   `json:"workspace,omitempty"`
 	RequesterID   string          `json:"requester_id,omitempty"`
 	CallID        string          `json:"call_id"`
 	Tool          string          `json:"tool"`

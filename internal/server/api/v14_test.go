@@ -128,6 +128,7 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 	// Connect real daemon.
 	g := guard.New([]string{workDir}, pol)
 	ex := executor.New(g)
+	ex.ProjectHistory(t.TempDir(), paired.DeviceToken)
 	notifyCh := make(chan proto.UpdateNotifyPayload, 8)
 	mkClient := func(ctx context.Context) *wsclient.Client {
 		cli := wsclient.New(&agentcfg.Config{
@@ -143,6 +144,28 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 	mkClient(agentCtx)
 	waitOnline(t, h, paired.DeviceID, true)
 
+	t.Run("ProjectHTTP", func(t *testing.T) {
+		cs := &store.ChatSession{ID: "chat_fixture", DeviceID: paired.DeviceID, UserID: aliceAuth.User.ID, Project: &store.Project{ID: "project_fixture", Root: workDir, Name: "files"}}
+		if err := st.CreateChatSession(ctx, cs); err != nil {
+			t.Fatal(err)
+		}
+		call := func(token, tool, action, path string, want int) []byte {
+			t.Helper()
+			status, out := doJSON(t, hc, "POST", ts.URL+"/api/v1/sessions/"+cs.ID+"/tool-run", token, map[string]any{"tool": tool, "args": map[string]string{"path": path, "action": action, "content": "sample", "version": "missing"}})
+			if status != want {
+				t.Fatalf("%s %d %s", action, status, out)
+			}
+			return out
+		}
+		call(bobAuth.Token, proto.ToolProjectRead, "history", ".", 403)
+		call(aliceAuth.Token, proto.ToolProjectRead, "open", "../outside", 400)
+		call(aliceAuth.Token, proto.ToolProjectChange, "save", "sample.txt", 200)
+		call(aliceAuth.Token, proto.ToolProjectChange, "save", "sample.txt", 409)
+		var rows []struct{ Path string }
+		if json.Unmarshal(call(aliceAuth.Token, proto.ToolProjectRead, "history", ".", 200), &rows) != nil || len(rows) != 1 || rows[0].Path != "sample.txt" {
+			t.Fatal(rows)
+		}
+	})
 	// Viewer forbidden on tools/run; whitelist rejects input.control on tools/run.
 	code, _ = doJSON(t, hc, "POST", ts.URL+"/api/v1/devices/"+paired.DeviceID+"/tools/run", bobAuth.Token, map[string]any{
 		"tool": "fs.list", "args": map[string]any{"path": workDir},

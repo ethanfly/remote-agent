@@ -372,3 +372,15 @@ npm.cmd --prefix web run build、node --test web/*.test.mjs（10 项，含授权
 外部待验包括 Linux PTY 实机与子进程清理、Windows 托盘与 Linux 桌面确认、手机浏览器软键盘及选区、跨网络代理、PostgreSQL 和真实模型。受限设备、旧执行端和无确认能力的环境不得使用原始终端。断网时页面无法保证即时撤销，请在设备端急停。
 
 本地验证使用工作树 bin/go-cache 与 bin/tmp16c，测试进程 PATH 排除不可访问的 WindowsApps。go test ./internal/server/api ./internal/agent/wsclient -run Terminal -count=3 通过（bin/term-repeat4.log）。npm.cmd --prefix web run build、node --test web/*.test.mjs（17/17）、go vet ./...、git diff --check 通过。Linux amd64、CGO_ENABLED=0 的 go build ./... 和 API 测试包交叉编译退出 0，用户目录 Go 模块版本缓存提示拒写。完整 go test ./... 在 TestScreenCapturePrimary 与 TestEndToEndControlPlaneAndDaemon 两项因 BitBlt 截屏失败及关联 HTTP 502 未通过（bin/terminal-final.log），只排除这两项复跑通过（bin/terminal-rest.log）。未更改两项原测试。
+
+## 1.7b 授权项目文件与变更 · 2026-12-28
+
+| 验收项 | 实现与操作 | 本地证据与边界 |
+| --- | --- | --- |
+| 项目授权、审批、审计 | web/src/App.tsx、ProjectFiles.tsx → 项目会话 → 项目文件 · 搜索与变更。经 sessions/{id}/tool-run、internal/server/api/server.go、agent/runner.go、proto、wsclient 与 guard 复核操作权限、项目归属及设备目录。新变更工具按高风险审批，沿用完全控制策略。新工具审计仅记录路径、操作、记录 ID 和结果摘要 | TestV14FeaturesEndToEnd/ProjectHTTP 在本地 SQLite 建立项目会话，HTTP 与真实 WS 执行端验证查看者被拒、越界、保存、409 冲突和历史返回。夹具使用全控，人工审批流程待实机验收 |
+| 文件树、搜索、编辑 | internal/agent/executor/project.go。点根目录、子目录和上一级逐层浏览，搜索区分大小写的字面文本，点命中打开。输入相对路径可在已有目录新建文件。编辑后快照并保存 | TestProjectJournal 使用临时非 Git 目录验证列表、搜索、新建和重复版本拒绝。搜索前 100 条，跳过敏感路径、常见依赖目录、二进制及超过 2 MiB 的文件。编辑器限 256 KiB UTF-8，目录默认 300 条 |
+| 修改前快照、跨会话 | cmd/agentd/main.go、executor.go 和 project.go。项目编辑器、项目 fs.write、fs.edit、fs.write_base64 和普通文件 fs.remove 执行前持久化。切换同一项目另一会话，刷新历史，按来源会话及时间核对 | TestProjectJournal 重建执行器、更换会话后读取历史，另一用户无法撤销。按设备、用户、项目和根目录隔离，配置文件旁 .history 目录，AES-GCM 加密，重新配对更换令牌后旧历史无法解密。最多 100 条，原始内容约 22 MiB，优先淘汰已处理项。中断后状态未知的记录需人工核对磁盘再确认。无数据库迁移，旧执行端需升级，版本号随里程碑统一更新 |
+| 任务及单文件 Diff、保留、撤销 | internal/server/api/tasks.go、agent/runner.go 传递后台任务 ID。web/src/projectHistory.ts、ProjectFiles.tsx 按任务分组，点击组或单条查看 Diff、保留或撤销。任务按倒序逐条执行，失败停止，刷新查看部分结果。保留仅标记决定。撤销新建文件会删除该文件 | TestProjectJournal 验证文本 Diff、保留、撤销、重复拒绝、取消、后续修改冲突。web/projectHistory.test.mjs 覆盖同文件多次变更、已处理跳过和冲突停止。Diff 预览最多 2000 行、约 300 KB，二进制仅显示摘要。任务操作不具备跨文件事务性 |
+| 冲突与范围 | 打开后从另一窗口修改文件，再保存旧版本或撤销旧记录，检查内容未覆盖。使用 SHA-256 核对当前内容，缺失与空文件分开处理 | 本地执行器串行化写入，外部进程在最后一次校验与替换之间仍有竞争窗口。历史仅跟踪上述项目文件工具，不覆盖任意 Shell、外部程序、目录树或重命名。恢复文件内容不恢复 ACL、时间戳等元数据。项目普通文件快照上限 2 MiB |
+
+本地验证通过 TestProjectJournal 和 TestV14FeaturesEndToEnd/ProjectHTTP（bin/p17target.log）、npm.cmd --prefix web run build、node --test web/*.test.mjs（18/18）、go vet ./...、git diff --check。Linux amd64 CGO_ENABLED=0 的 go build ./... 退出 0，用户目录模块版本缓存提示拒写。完整 go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 失败，分别为 Windows BitBlt 截屏失败及关联 HTTP 502（bin/p17final.log）。手机浏览器布局、真实审批、真实模型后台任务、Linux 设备运行、PostgreSQL、进程崩溃与断网实机恢复待验。未部署或发布。

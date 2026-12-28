@@ -46,6 +46,7 @@ var ignoredDirs = map[string]bool{
 type ChunkCallback func(stream, data string)
 
 type Executor struct {
+	revisions     journal
 	guard         *guard.Guard
 	shell         ShellInfo
 	screenMu      sync.Mutex
@@ -78,6 +79,17 @@ type ToolError struct {
 func (te *ToolError) Error() string { return te.Message }
 
 func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk ChunkCallback) (json.RawMessage, *int, bool, error) {
+	switch call.Tool {
+	case proto.ToolProjectRead, proto.ToolProjectChange, proto.ToolFSWrite, proto.ToolFSEdit, proto.ToolFSWriteBase64, proto.ToolFSRemove:
+		e.revisions.Lock()
+		defer e.revisions.Unlock()
+		if call.Workspace != nil || call.Tool == proto.ToolProjectRead || call.Tool == proto.ToolProjectChange {
+			return e.projectRun(ctx, call, onChunk)
+		}
+	}
+	return e.run(ctx, call, onChunk)
+}
+func (e *Executor) run(ctx context.Context, call proto.ToolCallPayload, onChunk ChunkCallback) (json.RawMessage, *int, bool, error) {
 	switch call.Tool {
 	case proto.AgentPreview, proto.AgentInstall:
 		var q localagents.InstallRequest
@@ -174,7 +186,7 @@ func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk 
 		if err := json.Unmarshal(call.Args, &a); err != nil {
 			return nil, nil, false, &ToolError{Code: "invalid_args", Message: err.Error()}
 		}
-		res, err := e.fsEdit(a)
+		res, err := e.fsEditBounded(a, call.Workspace != nil)
 		if err != nil {
 			return nil, nil, false, wrapErr(err)
 		}
@@ -489,6 +501,9 @@ func (e *Executor) fsWriteBase64(a proto.FSWriteBase64Args) (*proto.FSWriteResul
 }
 
 func (e *Executor) fsEdit(a proto.FSEditArgs) (*proto.FSEditResult, error) {
+	return e.fsEditBounded(a, false)
+}
+func (e *Executor) fsEditBounded(a proto.FSEditArgs, bounded bool) (*proto.FSEditResult, error) {
 	if strings.TrimSpace(a.Path) == "" {
 		return nil, fmt.Errorf("%w: path is required", guard.ErrBadPath)
 	}
@@ -526,6 +541,9 @@ func (e *Executor) fsEdit(a proto.FSEditArgs) (*proto.FSEditResult, error) {
 	if count > 1 && !a.ReplaceAll {
 		return nil, fmt.Errorf("old_string matched %d times; provide more context or set replace_all=true", count)
 	}
+	if bounded && len(normContent)+count*(len(newStr)-len(oldStr)) > maxReadFileBytes {
+		return nil, errors.New("file too large")
+	}
 	var updated string
 	replacements := count
 	if a.ReplaceAll {
@@ -536,6 +554,9 @@ func (e *Executor) fsEdit(a proto.FSEditArgs) (*proto.FSEditResult, error) {
 	}
 	if useCRLF {
 		updated = strings.ReplaceAll(updated, "\n", "\r\n")
+	}
+	if bounded && len(updated) > maxReadFileBytes {
+		return nil, errors.New("file too large")
 	}
 	if err := atomicWriteFile(p, []byte(updated)); err != nil {
 		return nil, err

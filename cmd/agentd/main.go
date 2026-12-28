@@ -221,6 +221,7 @@ func runCmd(args []string) {
 	if resolvedCfgPath == "" {
 		resolvedCfgPath, _ = config.DefaultPath()
 	}
+	ex.ProjectHistory(resolvedCfgPath+".history", token)
 	pendingStatePath := updater.DefaultPendingPath(resolvedCfgPath)
 
 	// Startup recovery: if a pending-update record exists and the running binary

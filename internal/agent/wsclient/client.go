@@ -511,6 +511,10 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 		return
 	}
 
+	if call.Workspace != nil && call.Workspace.Device != c.cfg.DeviceID {
+		sendErr("denied", "wrong project device", nil)
+		return
+	}
 	if call.Tool == proto.AgentPreview || call.Tool == proto.AgentInstall || call.Tool == proto.AgentHistory || call.Tool == proto.AgentChat {
 		var scope struct{ Device string }
 		if json.Unmarshal(call.Args, &scope) != nil || scope.Device != c.cfg.DeviceID {
