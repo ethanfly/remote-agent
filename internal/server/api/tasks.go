@@ -124,6 +124,7 @@ func (s *Server) runTask(ctx context.Context, finish func(), t *store.Task) {
 	q := &s.tasks
 	q.Lock()
 	snapshot := *t
+	snapshot.Plan = slices.Clone(t.Plan)
 	var elapsed int64
 	for _, step := range t.Plan {
 		elapsed += step.Elapsed
@@ -144,7 +145,12 @@ func (s *Server) runTask(ctx context.Context, finish func(), t *store.Task) {
 	case t.State == "cancelling" || ctx.Err() != nil:
 		state, reason = "cancelled", "已停止，请核查已执行的操作"
 	case t.ScheduleID != "":
+		step.Health = snapshot.Plan[t.Done].Health
+		step.Summary = snapshot.Plan[t.Done].Summary
 		state, reason = advanceFlow(&next, reason)
+		if step.Summary != "" {
+			reason += " · " + step.Summary
+		}
 		if state == "queued" && t.State == "pausing" {
 			state = "paused"
 		}

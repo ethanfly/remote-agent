@@ -9,3 +9,10 @@ test('中文草案区分项目脚本与 AI，拒绝非法时间',()=>{
  for(const input of ['明天','每天24:00 任务','每天09:60 工作'])assert.equal(parseSchedule(input),undefined)
  assert.equal(stepView('failed',2,0,{Failed:true,Elapsed:9},10).status,'失败')
 })
+
+test('巡检默认关闭 AI，工作报告不转为模型指令',()=>{
+ assert.equal(parseSchedule('每天09:00 服务巡检失败通知我'),undefined)
+ for(const [body,Kind] of [['服务巡检','health'],['服务巡检并仅异常时AI分析','health_ai'],['生成工作报告','report']]){
+ assert.deepEqual(parseSchedule('每天09:00 '+body),{Weekdays:false,At:'09:00',Kind,Text:''})
+ }
+})

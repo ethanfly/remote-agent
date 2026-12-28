@@ -346,3 +346,13 @@ func readStream(reader io.Reader, result *chatMsg, emit func(string), idle func(
 	}
 	return errIncomplete
 }
+
+// AnalyzeService receives only a validated status code, without history or tools.
+func (c *Coordinator) AnalyzeService(ctx context.Context, m *ResolvedLLM, code string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	var result chatMsg
+	err := c.requestModel(ctx, m, chatCompletionReq{Model: m.Model, MaxTokens: 400, Messages: []chatMsg{{Role: "user", Content: "服务巡检异常，信号为 " + code + "。用中文简述可能原因和只读排查步骤，避免假设具体环境。"}}}, &result, func(string) {})
+	answer, _ := result.Content.(string)
+	return strings.TrimSpace(answer), err
+}

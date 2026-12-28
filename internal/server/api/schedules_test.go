@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"github.com/ethanfly/remote-agent/internal/store"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -86,5 +88,67 @@ func TestScheduleDependencies(t *testing.T) {
 	task.Input.Workflow[0].Continue = false
 	if state, _ = advanceFlow(&task, "failed"); state != "failed" || task.Done != 0 {
 		t.Fatal("must stop")
+	}
+}
+
+func TestServiceSignals(t *testing.T) {
+	unexpected := func(string) string { t.Fatal("unexpected analysis"); return "" }
+	for _, raw := range []string{"", `{"stdout":"UP secret"}`, `{"stdout":"DOWN","truncated":true}`, `{"stdout":"DOWN","stderr":"error"}`} {
+		var step store.TaskStep
+		if inspectService(t.Context(), []byte(raw), &step, true, unexpected) == "" || step.Health != "" {
+			t.Fatal(raw)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var step store.TaskStep
+	raw := []byte(`{"stdout":"DOWN"}`)
+	if inspectService(ctx, raw, &step, true, unexpected) == "" || step.Health != "" {
+		t.Fatal(step)
+	}
+	if inspectService(t.Context(), raw, &step, false, unexpected) == "" || step.Health != "down" {
+		t.Fatal(step)
+	}
+}
+func TestServiceRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	for _, c := range []struct {
+		id, user, health, event string
+		at                      int64
+	}{
+		{"a", "alice", "down", "down", 100000000}, {"b", "bob", "up", "", 100000001}, {"c", "alice", "up", "", 1}, {"d", "alice", "up", "recovered", 100000002}, {"e", "alice", "up", "", 100000003},
+	} {
+		db, err := store.Open(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := store.Task{ID: c.id, ScheduleID: "probe", Owner: c.user, Created: c.at, Plan: make([]store.TaskStep, 1), Input: store.TaskInput{Workflow: []store.WorkflowStep{{Kind: "health"}}}}
+		if err := db.SaveTask(&task, "running", "start"); err != nil {
+			t.Fatal(err)
+		}
+		task.Plan[0].Health = c.health
+		state := "completed"
+		if c.health == "down" {
+			state = "failed"
+		}
+		duplicate := task
+		if err := db.SaveTask(&task, state, "end"); err != nil || taskEvent(task) != c.event {
+			t.Fatal(err, task)
+		}
+		if db.SaveTask(&duplicate, state, "end") == nil {
+			t.Fatal("duplicate")
+		}
+		if c.id == "e" {
+			summary, err := db.WorkReport(t.Context(), "alice", "e", c.at)
+			if err != nil || !strings.Contains(summary, "共 2 项，当前完成 1，失败 1") {
+				t.Fatal(err, summary)
+			}
+			task.Input.Workflow[0].Kind = "report"
+			task.Plan[0].Health = ""
+			if taskEvent(task) != "report" {
+				t.Fatal("missing report event")
+			}
+		}
+		db.Close()
 	}
 }

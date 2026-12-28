@@ -1,5 +1,20 @@
 # Remote Agent 交付记录
 
+## 1.8b 服务巡检与工作报告 · 2026-12-28（本地模拟）
+
+入口在任务中心 → 定时任务与工作流 · 巡检与报告。选择本人授权设备项目会话、时区、每天或工作日和时间，选择一种独立步骤后确认启用。也可输入“每天09:00 服务巡检”或“工作日18:00 工作报告”生成草案。刷新历史 → 查看运行结果 → 进度日志。沿用 1.8a 的补跑、暂停和取消规则。
+
+| 验收项 | 操作和实现 | 证据与限制 |
+| --- | --- | --- |
+| 授权服务巡检 | web/src/Schedules.tsx、scheduleDraft.ts → /api/v1/schedules → internal/server/api/schedules.go、tasks.go。先将项目测试命令配置为用户信任的只读服务探针。每次复核所有者、操作权限、项目摘要和设备策略，通过原有 shell.exec 审批链执行。退出 0、无标准错误且标准输出仅为 UP 表示健康，DOWN、TIMEOUT、REFUSED、HTTP_5XX、TLS_ERROR 表示异常 | TestV14FeaturesEndToEnd/ScheduleHTTP 使用本地 HTTP、WS 执行端和回显模拟信号，覆盖跨用户拒绝、健康和超时。TestServiceSignals 覆盖取消、截断、错误和非法输出。审批失败、断线无结果或信号不合规只记录任务失败，不改变服务状态。没有新增服务器 URL 探测入口。脚本的实际目标和只读性由配置者保证，勿输出密钥 |
+| 仅异常时 AI 分析 | 选择“服务巡检 · 仅异常时 AI 分析”。internal/server/agent/stream.go 仅发送白名单异常码和固定问题至绑定的项目模型，复核模型及端点，无工具、会话历史、脚本或原始日志。建议最多 500 字，分析失败保留异常 | ScheduleHTTP 验证本地假模型收到 TIMEOUT 并返回建议。TestServiceSignals 验证关闭 AI 时异常也不调用。web/schedule.test.mjs 覆盖草案分类。每次明确异常均可分析，无法仅凭信号确定根因 |
+| 恢复及通知 | 同一计划和项目会话让探针先报 DOWN 再报 UP。internal/store/tasks.go 在任务保存事务中更新 service_health，按用户、计划、设备、会话和项目摘要隔离。internal/server/api/notifications.go 复用通知设置、免打扰、去重和登录后任务链接。健康静默，异常和恢复分别通知 | TestServiceRecovery 覆盖 SQLite 重开、跨用户、旧样本、重复保存和连续健康。TestNotificationDelivery 用本地模拟传输检查六渠道异常、恢复和报告去重。按入队时间判定新旧。免打扰期不补发，未设置渠道时仅保留本地记录 |
+| 周期工作报告 | 选择“工作报告 · 本人近 24 小时”。WorkReport 统计该用户所有项目在入队前 24 小时内创建的后台任务，排除本次报告，按查询时完成、失败、取消、待确认、其他状态汇总。无需模型，通知只携带标题和详情链接 | ScheduleHTTP 验证报告入队执行，TestServiceRecovery 核对时间范围、本人隔离、自排除和事件。报告依赖所选项目授权，统计不含普通聊天，工作日和夏令时切换仍固定回看 24 小时 |
+
+启动时自动创建 service_health，旧任务缺少新字段仍可读取。回退前停用或删除新计划并处理在途实例，备份数据库，旧版本保留该表。版本号随 1.8 里程碑统一更新。未验证真实探针、人工审批、真实模型与通知投递、手机浏览器、跨网络断线、PostgreSQL 或 Linux 实机。未部署、未发布。
+
+本地验证通过专项 Go 测试（bin/b18target.log）、node --test web/*.test.mjs（30/30）、npm.cmd --prefix web run build（有大分块提示）、go vet ./...、git diff --check。Linux amd64 CGO_ENABLED=0 的 go build ./... 退出 0，用户目录 Go 模块版本缓存提示拒写。go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 Windows BitBlt 截屏失败及关联 HTTP 502 未通过（bin/b18final.log），只排除这两项复跑通过（bin/b18rest.log）。
+
 ## 1.8a 定时任务与工作流 · 2026-12-28
 
 | 项目 | 操作与实现 | 本地证据及限制 |

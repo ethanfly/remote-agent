@@ -166,9 +166,13 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 		client := wsclient.New(&agentcfg.Config{ServerURL: ts.URL, DeviceID: second.DeviceID, DeviceName: "Second", AllowedRoots: []string{workDir}}, second.DeviceToken, "1.3.2", guard2, executor.New(guard2), wsclient.Hooks{}, nil)
 		go func() { _ = client.Run(secondCtx) }()
 		waitOnline(t, h, second.DeviceID, true)
+		diagnoses := make(chan string, 10)
 		called := make(chan bool, 1)
 		model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(r.Body)
+			if bytes.Contains(b, []byte("服务巡检异常")) {
+				diagnoses <- string(b)
+			}
 			if bytes.Contains(b, []byte("scheduled-summary")) {
 				select {
 				case called <- true:
@@ -251,6 +255,66 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 					status, b := doJSON(t, hc, "POST", ts.URL+"/api/v1/tasks", aliceAuth.Token, map[string]any{"Action": "cancel", "ID": pending.ID, "Revision": pending.Revision})
 					if status != 200 || !bytes.Contains(b, []byte("cancelled")) {
 						t.Fatal(status, string(b))
+					}
+					stop()
+					for _, signal := range []string{"UP", "TIMEOUT", "report"} {
+						kind := "health_ai"
+						if signal == "report" {
+							kind = "report"
+						}
+						session := &store.ChatSession{ID: "probe_" + signal, DeviceID: paired.DeviceID, UserID: cs.UserID, Project: &store.Project{ID: "monitor", Name: "monitor", Root: workDir, Test: "echo " + signal, Model: "scheduled-model"}}
+						if e := st.CreateChatSession(ctx, session); e != nil {
+							t.Fatal(e)
+						}
+						item = store.Schedule{ID: "monitor-" + signal, Name: "巡检", Zone: "UTC", At: "08:00", CatchUp: true, Steps: []store.WorkflowStep{{Kind: kind, Session: session.ID}}}
+						post(bobAuth.Token, "create", true, 403)
+						post(aliceAuth.Token, "create", true, 200)
+						item = read()
+						item.Last = "2000-01-01"
+						if e := st.SaveSchedule(cs.UserID, item, false, nil); e != nil {
+							t.Fatal(e)
+						}
+						scan, cancel := context.WithCancel(ctx)
+						defer cancel()
+						go srv.RunSchedules(scan)
+						var result store.Task
+						for range 200 {
+							item = read()
+							if len(item.History) > 0 {
+								list, e := st.Tasks(cs.UserID, "", item.History[0].Task)
+								if e != nil || len(list) != 1 {
+									t.Fatal(e)
+								}
+								result = list[0]
+								if result.State == "completed" || result.State == "failed" {
+									break
+								}
+							}
+							time.Sleep(50 * time.Millisecond)
+						}
+						cancel()
+						post(aliceAuth.Token, "delete", false, 200)
+						if len(result.Plan) != 1 {
+							t.Fatal(result.Log)
+						}
+						switch signal {
+						case "UP":
+							if result.State != "completed" || result.Plan[0].Health != "up" || len(diagnoses) != 0 {
+								t.Fatal(result.Log)
+							}
+						case "TIMEOUT":
+							if result.State != "failed" || !strings.Contains(result.Plan[0].Summary, "done") || len(diagnoses) != 1 {
+								t.Fatal(result.Log)
+							}
+							body := <-diagnoses
+							if strings.Contains(body, "scheduled-summary") || strings.Contains(body, "tools") || !strings.Contains(body, "TIMEOUT") {
+								t.Fatal("unexpected model context")
+							}
+						case "report":
+							if result.State != "completed" || !strings.Contains(result.Plan[0].Summary, "工作报告") || len(diagnoses) != 0 {
+								t.Fatal(result.Log)
+							}
+						}
 					}
 					return
 				}

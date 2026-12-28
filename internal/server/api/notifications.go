@@ -249,7 +249,7 @@ func deliverNotice(client *http.Client, req *http.Request, kind string) bool {
 	return false
 }
 
-var noticeTitles = map[string]string{"completed": "后台任务已完成", "failed": "后台任务失败", "approval": "有操作等待审批", "long": "后台任务仍在运行"}
+var noticeTitles = map[string]string{"down": "服务巡检异常", "recovered": "服务已恢复", "report": "工作报告已生成", "completed": "后台任务已完成", "failed": "后台任务失败", "approval": "有操作等待审批", "long": "后台任务仍在运行"}
 
 func (s *Server) notify(owner, id, event string, revision int64) {
 	p, _, err := s.preferences(owner)
@@ -271,9 +271,26 @@ func (s *Server) notify(owner, id, event string, revision int64) {
 	}
 }
 func (s *Server) taskNotice(t store.Task) {
-	if t.State == "completed" || t.State == "failed" {
-		go s.notify(t.Owner, t.ID, t.State, t.Revision)
+	if event := taskEvent(t); event != "" {
+		go s.notify(t.Owner, t.ID, event, t.Revision)
 	}
+}
+func taskEvent(t store.Task) string {
+	if t.State != "completed" && t.State != "failed" {
+		return ""
+	}
+	if len(t.Input.Workflow) == 1 && len(t.Plan) == 1 {
+		switch t.Plan[0].Health {
+		case "up", "stale":
+			return ""
+		case "down", "recovered":
+			return t.Plan[0].Health
+		}
+		if t.Input.Workflow[0].Kind == "report" && t.State == "completed" {
+			return "report"
+		}
+	}
+	return t.State
 }
 func (s *Server) watchLong(ctx context.Context, owner, id string, elapsed int64) {
 	p, _, err := s.preferences(owner)

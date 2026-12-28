@@ -119,8 +119,16 @@ func (s *Server) bindFlow(ctx context.Context, u *store.User, a *store.Schedule)
 			if strings.TrimSpace(projectCommand(cs, v.Kind)) == "" {
 				return false
 			}
+		case "report", "health", "health_ai":
+			if len(a.Steps) != 1 || v.Continue || v.Text != "" || (v.Kind != "report" && strings.TrimSpace(cs.Project.Test) == "") {
+				return false
+			}
+			if v.Kind != "health_ai" {
+				break
+			}
+			fallthrough
 		case "ai":
-			if len(v.Text) > 2000 || strings.TrimSpace(v.Text) == "" || scheduleSecret.MatchString(v.Text) {
+			if v.Kind == "ai" && (len(v.Text) > 2000 || strings.TrimSpace(v.Text) == "" || scheduleSecret.MatchString(v.Text)) {
 				return false
 			}
 			m, e := s.coord.ResolveModel(ctx, cs.Project.Model)
@@ -163,7 +171,19 @@ func (s *Server) workflowStep(ctx context.Context, t store.Task, u *store.User, 
 		}
 		return ""
 	}
+	if v.Kind == "report" {
+		summary, e := s.store.WorkReport(ctx, u.ID, t.ID, t.Created)
+		if e != nil {
+			return "工作报告统计失败"
+		}
+		t.Plan[t.Done].Summary = summary
+		return ""
+	}
 	cmd := projectCommand(cs, v.Kind)
+	probe := v.Kind == "health" || v.Kind == "health_ai"
+	if probe {
+		cmd = cs.Project.Test
+	}
 	if strings.TrimSpace(cmd) == "" {
 		return "缺少项目命令"
 	}
@@ -171,6 +191,23 @@ func (s *Server) workflowStep(ctx context.Context, t store.Task, u *store.User, 
 	rec, e := s.coord.ExecuteTool(ctx, u, d, cs.ID, proto.ToolShellExec, args)
 	if e != nil || rec == nil || rec.Status != proto.CallStatusSucceeded || rec.ExitCode != nil && *rec.ExitCode != 0 {
 		return "脚本未通过审批或执行失败"
+	}
+	if probe {
+		if rec.ExitCode == nil {
+			return "巡检缺少退出码"
+		}
+		return inspectService(ctx, rec.RawOutput, &t.Plan[t.Done], v.Kind == "health_ai", func(code string) string {
+			m, e := s.coord.ResolveModel(ctx, v.ModelID)
+			if e != nil || m == nil || m.ProfileID != v.ModelID || m.Model != v.Model || auth.HashToken(m.BaseURL) != v.EndpointHash {
+				return "模型配置已变更，未分析"
+			}
+			answer, e := s.coord.AnalyzeService(ctx, m, code)
+			if e != nil || answer == "" || scheduleSecret.MatchString(answer) {
+				return "分析不可用"
+			}
+			runes := []rune(answer)
+			return "AI 建议：" + string(runes[:min(500, len(runes))])
+		})
 	}
 	return ""
 }
@@ -303,4 +340,34 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("schedule change", "owner", u.ID, "id", a.ID, "action", req.Action)
 	writeJSON(w, 200, true)
+}
+
+// Only a successful, explicit service observation can change health.
+func inspectService(ctx context.Context, raw []byte, step *store.TaskStep, ai bool, analyze func(string) string) string {
+	var out struct {
+		Stdout, Stderr string
+		Truncated      bool
+	}
+	if ctx.Err() != nil {
+		return "已取消"
+	}
+	if json.Unmarshal(raw, &out) != nil || out.Truncated || strings.TrimSpace(out.Stderr) != "" {
+		return "巡检结果不可用"
+	}
+	code := strings.TrimSpace(out.Stdout)
+	switch code {
+	case "UP":
+		step.Health = "up"
+		step.Summary = "服务健康"
+		return ""
+	case "DOWN", "TIMEOUT", "HTTP_5XX", "REFUSED", "TLS_ERROR":
+		step.Health = "down"
+		step.Summary = code
+		if ai {
+			step.Summary += " · " + analyze(code)
+		}
+		return "服务异常"
+	default:
+		return "巡检信号无效"
+	}
 }

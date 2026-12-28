@@ -91,6 +91,18 @@ func TestNotificationDelivery(t *testing.T) {
 			t.Error(host, count)
 		}
 	}
+	for _, event := range []string{"down", "recovered", "report"} {
+		if noticeTitles[event] == "" {
+			t.Fatal(event)
+		}
+		s.notify("alice", "monitor", event, 2)
+		s.notify("alice", "monitor", event, 2)
+	}
+	for host, count := range seen {
+		if count != 7 {
+			t.Error(host, count)
+		}
+	}
 	for kind, addr := range p.Channels {
 		req, err := s.requestNotice("alice", kind, addr, notice{"完成", "https://agent.invalid/#task=id"})
 		if err != nil || !deliverNotice(s.notifications, req, kind) {
