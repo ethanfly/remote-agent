@@ -43,6 +43,7 @@ const (
 )
 
 type Server struct {
+	wx            weixinService
 	notifyMu      sync.Mutex
 	notifications *http.Client
 	cfg           *config.Config
@@ -126,6 +127,7 @@ func New(cfg *config.Config, st *store.Store, h *hub.Hub, broker *sse.Broker, co
 	coord.ApprovalNotice = func(owner, id string) { go s.notify(owner, id, "approval", 0) }
 	h.SetUpdatePubKey(s.updatePublicKey())
 
+	s.initWeixin()
 	s.router = s.buildRouter()
 	s.startTasks()
 	return s
@@ -252,6 +254,8 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Post("/attachments", s.handleUploadAttachment)
 			pr.Get("/attachments/{id}", s.handleDownloadAttachment)
 			pr.Get("/tasks", s.handleTasks)
+			pr.Get("/weixin", s.handleWeixin)
+			pr.Post("/weixin", s.handleWeixin)
 			pr.Get("/notifications", s.handleNotifications)
 			pr.Post("/notifications", s.handleNotifications)
 			pr.Post("/tasks", s.handleTasks)

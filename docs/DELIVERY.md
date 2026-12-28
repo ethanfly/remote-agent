@@ -1,5 +1,19 @@
 # Remote Agent 交付记录
 
+## wx-core 个人微信 iLink 服务端 · 2026-12-28（本地 HTTP 模拟通过）
+
+默认关闭。每位站内用户绑定一个机器人和一台本人设备。沿用稳定的服务端 SecretKey，internal/store/store.go、weixin.go 启动增建 weixin_accounts、weixin_claims，SQLite 实测，PostgreSQL 待验。回退前先解绑，保留表和去重记录。版本随里程碑更新。
+
+| 能力 | 操作与实现 | 本轮证据 |
+|---|---|---|
+| 鉴权和扫码 | internal/server/api/server.go、weixin.go。登录后 GET /api/v1/weixin 查 status、bound、device_id。POST 同路径传 action=login 和 device_id，使用 qrcode_img_content 生成二维码。POST action=poll，可带 verify_code，按状态继续轮询。未绑定 expired 重发 login | attachment_test.go 的 Weixin 子测试和 weixin_http_test.go 走注册、配对、HTTP 设置接口和模拟 RoundTripper。未登录 401、非所有者 403、他人状态隔离、过期重扫、scaned、确认和重复登录 409 通过 |
+| 协议与网络 | internal/server/weixin/client.go 固定 ilinkai.weixin.qq.com HTTPS，复用 dialPublic，禁止代理、重定向。检查登录 POST、状态 GET、getupdates 和 sendmessage | 模拟验证版本 2.4.10、132106、认证头、随机 UIN 编码、空列表、查询转义和伪造 baseurl 拒绝。仅支持 GOAL 固定主机，其他分流域名拒绝 |
+| 凭据和恢复 | API 按用户派生 AES-GCM 密钥，绑定记录参与认证，账号 ID 索引和消息键使用 HMAC。二维码仅在内存中。重建服务组件后继续读取加密游标 | 同一 SQLite 库重建微信组件，验证游标、令牌无明文、换绑密文 decrypt_failed。测试使用 weixin_export_test.go 注入模拟传输和处理函数 |
+| 单消费者和去重 | internal/server/api/weixin_worker.go、internal/store/weixin.go。机器人唯一约束，60 秒数据库租约，长轮询上限 45 秒。处理前按机器人、发送者和完整消息 ID 唯一占位，整页处理后保存游标 | 第二租约和重复绑定被拒，重启重放 uint64 最大 ID 只执行和回复一次。占位后崩溃或回复结果未知时可能漏回复，避免自动重做副作用。去重记录持续保留 |
+| 收发和故障处理 | 复用 message.go 的 DirectText 和 Reply，wx-chat 在 restoreWeixin 前设置 s.wx.handle，接收 WeixinInput 和原上下文回复函数。断网退避 1 至 30 秒。已绑定 expired 先 POST action=logout 再扫码 | 模拟断线恢复、context_token、收件人、正文、-14 失效及重启停用、注销取消在途长轮询并删除本地账号通过。注销为本站解绑。当前未接业务处理器时有效私聊保留游标并退避。二维码页面、配对和真实对话归 wx-chat |
+
+Windows 离线 Go 缓存 bin/go-cache，临时目录 bin/tmp16c。go test ./internal/server/api ./internal/server/weixin -run 'TestAttachmentUploadAndMultimodalTurn/Weixin|TestDirectText' -count=2 通过。go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 BitBlt、截屏 502 失败，见 bin/wx-all.log。仅排除这两项后通过，见 bin/wx-rest.log。go vet ./...、npm.cmd --prefix web run build、Node 四个测试文件 9/9、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入被拒。真实微信、手机扫码、外网、交互桌面、Linux 实机、PostgreSQL、多进程故障切换和真实断电均未验。
+
 ## 1.6-review · 2026-12-28
 
 原有 1.6a–d 本地专项通过，全量测试有两项桌面环境失败。下方分项保留历史记录和详细验收步骤。cmd/server、cmd/agentd、Makefile、scripts/build.ps1、scripts/release.ps1、Web 包和锁文件、App.tsx 版本占位统一为 1.6.0。README.md 已补升级、操作及回退说明。沿用下方各项启动迁移，本轮只扩展任务 payload JSON。

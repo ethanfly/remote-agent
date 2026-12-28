@@ -125,5 +125,6 @@ func main() {
 	logger.Info("shutting down gracefully...")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	apiSrv.StopWeixin()
 	_ = httpSrv.Shutdown(shutdownCtx)
 }
