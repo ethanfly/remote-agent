@@ -20,6 +20,7 @@ func (s *Server) startWeixin(login *wxLogin, a store.WeixinAccount, session wxSe
 	login.state.Store("connected")
 	go func() {
 		defer close(login.done)
+		defer login.chat.jobs.Wait()
 		defer cancel()
 		worker := rand.Text()
 		defer s.store.ReleaseWeixin(a.Binding, worker)

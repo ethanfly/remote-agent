@@ -83,6 +83,7 @@ func (c *Coordinator) report(key string, probe, failed, stopped bool) {
 }
 
 type Route struct {
+	Answer          *string
 	Primary, Backup *ResolvedLLM
 	Resume          bool
 }

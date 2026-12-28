@@ -26,6 +26,7 @@ type weixinService struct {
 }
 type WeixinInput struct{ Owner, Device, Bot, Sender, ID, Text, Binding string }
 type wxLogin struct {
+	chat wxChannel
 	sync.Mutex
 	qr, content, device string
 	expires             time.Time
@@ -46,6 +47,7 @@ func (s *Server) wxPayload(a store.WeixinAccount, session wxSession) string {
 	return base64.StdEncoding.EncodeToString(s.wxBox(a.Owner).Seal(nil, nil, raw, []byte(a.Binding+a.BotKey)))
 }
 func (s *Server) initWeixin() {
+	s.wx.handle = s.weixinChat
 	s.wx.ctx, s.wx.stop = context.WithCancel(context.Background())
 	s.wx.client = weixin.Client{HTTP: &http.Client{Transport: noticeClient.Transport}}
 	s.restoreWeixin()
@@ -76,6 +78,7 @@ func (s *Server) restoreWeixin() {
 			continue
 		}
 		login.device = session.Device
+		login.chat.binding = a.Binding
 		if session.Token == "" {
 			login.state.Store("expired")
 			continue
@@ -115,9 +118,10 @@ func (s *Server) handleWeixin(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == "POST" {
 		var change struct {
-			Action string `json:"action"`
-			Device string `json:"device_id"`
-			Code   string `json:"verify_code"`
+			Action   string `json:"action"`
+			Projects []string
+			Device   string `json:"device_id"`
+			Code     string `json:"verify_code"`
 		}
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
 		dec.DisallowUnknownFields()
@@ -127,6 +131,11 @@ func (s *Server) handleWeixin(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx := r.Context()
 		switch change.Action {
+		case "pair", "confirm":
+			if !s.wxPair(ctx, login, owner, change.Action, change.Code, change.Projects) {
+				writeError(w, 409, "配对已失效、操作频繁或项目未授权，请检查后重试")
+				return
+			}
 		case "logout":
 			if login.cancel != nil {
 				login.cancel()
@@ -139,6 +148,7 @@ func (s *Server) handleWeixin(w http.ResponseWriter, r *http.Request) {
 			}
 			login.cancel, login.done = nil, nil
 			login.bound = false
+			login.chat = wxChannel{}
 			login.device, login.qr, login.content = "", "", ""
 			login.state.Store("disabled")
 			s.logger.Info("微信已解绑", "owner", owner)
@@ -198,6 +208,7 @@ func (s *Server) handleWeixin(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				login.bound = true
+				login.chat.binding = a.Binding
 				login.qr, login.content = "", ""
 				s.startWeixin(login, a, session)
 				s.logger.Info("微信已启用", "owner", owner, "device", login.device)
@@ -214,5 +225,5 @@ func (s *Server) handleWeixin(w http.ResponseWriter, r *http.Request) {
 	if state == "" {
 		state = "disabled"
 	}
-	writeJSON(w, 200, map[string]any{"status": state, "bound": login.bound, "device_id": login.device, "qrcode_img_content": login.content})
+	writeJSON(w, 200, map[string]any{"status": state, "bound": login.bound, "device_id": login.device, "qrcode_img_content": login.content, "image": wxImage(login.content), "chat": s.wxView(owner, &login.chat)})
 }

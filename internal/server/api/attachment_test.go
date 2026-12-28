@@ -52,6 +52,14 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if n := len(body.Messages); n > 0 {
 			last := string(body.Messages[n-1].Content)
+			if containsAll(last, "wx-approval") {
+				io.WriteString(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"wxcheck","type":"function","function":{"name":"fs_list","arguments":"{}"}}]}}]}`)
+				return
+			}
+			if containsAll(last, "wx-long-answer") {
+				json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": strings.Repeat("好", 1801)}}}})
+				return
+			}
 			if containsAll(last, "plan-example") && len(body.Tools) == 0 {
 				json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": "[{\"Text\":\"计划检查\",\"Optional\":true}]"}}}})
 				return
@@ -555,6 +563,7 @@ func TestAttachmentUploadAndMultimodalTurn(t *testing.T) {
 			t.Fatal(status)
 		}
 	})
+	t.Run("WeixinChat", func(t *testing.T) { testWeixinChat(t, srv, st, ts, tok, bobTok, pr.DeviceID, taskStarted) })
 	t.Run("Weixin", func(t *testing.T) { testWeixin(t, srv, st, ts, tok, bobTok, pr.DeviceID) })
 	t.Run("Notifications", func(t *testing.T) {
 		endpoint := ts.URL + "/api/v1/notifications"

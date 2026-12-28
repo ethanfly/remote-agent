@@ -5,6 +5,7 @@ import "time"
 const weixinSchema = `CREATE TABLE IF NOT EXISTS weixin_accounts(
  owner TEXT PRIMARY KEY, bot_key TEXT UNIQUE NOT NULL, binding TEXT UNIQUE NOT NULL, payload TEXT NOT NULL,
  worker TEXT NOT NULL DEFAULT '', deadline BIGINT NOT NULL DEFAULT 0);
+ CREATE TABLE IF NOT EXISTS weixin_chats(binding TEXT PRIMARY KEY REFERENCES weixin_accounts(binding) ON DELETE CASCADE, data TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS weixin_claims(message_key TEXT PRIMARY KEY)`
 
 type WeixinAccount struct{ Owner, BotKey, Binding, Payload string }
@@ -30,8 +31,36 @@ func (s *Store) BindWeixin(a WeixinAccount) error {
 	return err
 }
 func (s *Store) RemoveWeixin(owner string) error {
-	_, err := s.db.Exec(s.q("DELETE FROM weixin_accounts WHERE owner=?"), owner)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(s.q("DELETE FROM weixin_chats WHERE binding IN (SELECT binding FROM weixin_accounts WHERE owner=?)"), owner); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(s.q("DELETE FROM weixin_accounts WHERE owner=?"), owner); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) WeixinChat(binding string) (string, error) {
+	var data string
+	err := s.db.QueryRow(s.q("SELECT COALESCE(c.data,'') FROM weixin_accounts a LEFT JOIN weixin_chats c ON a.binding=c.binding WHERE a.binding=?"), binding).Scan(&data)
+	return data, err
+}
+func (s *Store) SaveWeixinChat(binding, old, data string) bool {
+	query := "UPDATE weixin_chats SET data=? WHERE binding=? AND data=?"
+	if old == "" {
+		query = "INSERT INTO weixin_chats(data,binding) SELECT ?,binding FROM weixin_accounts WHERE binding=? AND ?='' ON CONFLICT(binding) DO NOTHING"
+	}
+	res, err := s.db.Exec(s.q(query), data, binding, old)
+	if err != nil {
+		return false
+	}
+	n, err := res.RowsAffected()
+	return err == nil && n == 1
 }
 func (s *Store) LeaseWeixin(binding, worker string) bool {
 	now := time.Now().UnixMilli()

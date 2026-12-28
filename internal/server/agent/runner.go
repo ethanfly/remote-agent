@@ -223,9 +223,14 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 	// Refresh device policy from store so live changes (e.g. full_control) apply mid-turn.
 	if latest, err := c.store.GetDeviceByID(parentCtx, device.ID); err == nil && latest != nil {
 		device = latest
+	} else if parentCtx.Value(wechatApproval{}) != nil {
+		return nil, errors.New("无法核验微信设备权限")
 	}
 	if user == nil {
 		return nil, errors.New("user is required")
+	}
+	if parentCtx.Value(wechatApproval{}) != nil && (device.OwnerID != user.ID || device.RevokedAt != 0 || device.Status == "revoked" || device.Paused || device.Policy.FullControl) {
+		return nil, errors.New("微信设备授权已失效")
 	}
 	if len(args) == 0 {
 		args = json.RawMessage("{}")
@@ -276,6 +281,9 @@ func (c *Coordinator) ExecuteToolWithID(parentCtx context.Context, user *store.U
 		}
 	}
 
+	if parentCtx.Value(wechatApproval{}) != nil {
+		needsApproval = true
+	}
 	// Hard execution deadline so a wedged connection or agent can never hang a
 	// caller forever on context.Background(). Approval wait has its own TTL below.
 	maxSec := device.Policy.Normalize().MaxCommandTimeoutSec
@@ -991,6 +999,12 @@ func (c *Coordinator) RunAgentTurn(ctx context.Context, user *store.User, device
 	c.RunAgentTurnWithAttachments(ctx, user, device, session, userPrompt, modelID, nil)
 }
 
+type wechatApproval struct{}
+
+func WechatContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, wechatApproval{}, true)
+}
+
 // RunAgentTurnWithAttachments runs one agent turn including uploaded images and files.
 func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *store.User, device *store.Device, session *store.ChatSession, userPrompt, modelID string, attachments []store.Attachment, routes ...Route) (success bool) {
 	started := time.Now()
@@ -1216,7 +1230,7 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 	if route.Resume {
 		tools = nil
 		msgs = append(msgs, chatMsg{Role: "user", Content: "根据已有结果和部分回答继续作答。仅输出文字，不执行任何操作。"})
-	} else if !command {
+	} else if !command && ctx.Value(wechatApproval{}) == nil {
 		var mcpSchemas []map[string]any
 		mcpSchemas, mcpDispatch = c.discoverMCPTools(ctx, scope, &mcpStatus)
 		if len(mcpSchemas) > 0 {
@@ -1327,6 +1341,9 @@ func (c *Coordinator) RunAgentTurnWithAttachments(ctx context.Context, user *sto
 				}(session.ID, userPrompt, respText)
 			}
 			c.broker.PublishSession(session.ID, "agent_done", map[string]any{"ok": saveErr == nil})
+			if route.Answer != nil {
+				*route.Answer = respText
+			}
 			return saveErr == nil
 		}
 

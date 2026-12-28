@@ -1,0 +1,323 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"github.com/boombuler/barcode/qr"
+	"github.com/ethanfly/remote-agent/internal/server/agent"
+	"github.com/ethanfly/remote-agent/internal/server/auth"
+	"github.com/ethanfly/remote-agent/internal/store"
+	"image/png"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+func wxImage(content string) string {
+	if content == "" {
+		return ""
+	}
+	code, err := qr.Encode(content, qr.M, qr.Auto)
+	var b bytes.Buffer
+	if err != nil || png.Encode(&b, code) != nil {
+		return ""
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(b.Bytes())
+}
+
+type wxChannel struct {
+	sync.Mutex
+	jobs                              sync.WaitGroup
+	binding, code, pending, challenge string
+	expires, issued                   time.Time
+	attempts                          int
+	running                           string
+}
+type wxMapping struct {
+	Sender   string
+	Projects []string
+	Sessions []string
+	Current  int
+	sealed   string
+}
+
+func (s *Server) wxRead(owner, binding string) (m wxMapping, ok bool) {
+	data, err := s.store.WeixinChat(binding)
+	if err != nil {
+		return m, false
+	}
+	if data == "" {
+		return m, true
+	}
+	buf, _ := base64.StdEncoding.DecodeString(data)
+	raw, err := s.wxBox(owner).Open(nil, nil, buf, []byte("chat:"+binding))
+	if err != nil || json.Unmarshal(raw, &m) != nil {
+		return wxMapping{}, false
+	}
+	m.sealed = data
+	return m, true
+}
+func (s *Server) wxWrite(owner, binding string, m *wxMapping) bool {
+	raw, _ := json.Marshal(m)
+	data := base64.StdEncoding.EncodeToString(s.wxBox(owner).Seal(nil, nil, raw, []byte("chat:"+binding)))
+	if !s.store.SaveWeixinChat(binding, m.sealed, data) {
+		return false
+	}
+	m.sealed = data
+	return true
+}
+func (s *Server) wxView(owner string, c *wxChannel) map[string]any {
+	c.Lock()
+	defer c.Unlock()
+	if c.binding == "" {
+		return nil
+	}
+	m, ok := s.wxRead(owner, c.binding)
+	if !ok {
+		return nil
+	}
+	view := map[string]any{"sender": m.Sender, "projects": m.Projects}
+	if time.Now().Before(c.expires) && m.Sender == "" {
+		view["code"] = c.code
+		view["pending"] = c.pending
+	}
+	return view
+}
+func (s *Server) wxProject(ctx context.Context, owner, id string) (*store.ChatSession, *store.Device, bool) {
+	cs, err := s.store.GetChatSession(ctx, id)
+	if err != nil || cs == nil || cs.UserID != owner || cs.Project == nil {
+		return nil, nil, false
+	}
+	d, err := s.store.GetDeviceByID(ctx, cs.DeviceID)
+	if err != nil || d == nil || d.OwnerID != owner || d.RevokedAt != 0 || d.Status == "revoked" || d.Paused || d.Policy.FullControl || !cs.Project.Valid(d) {
+		return nil, nil, false
+	}
+	u, err := s.store.GetUserByID(ctx, owner)
+	if err != nil || u == nil {
+		return nil, nil, false
+	}
+	role, ok := s.store.GetUserDeviceRole(ctx, u, d)
+	return cs, d, ok && role.CanOperate()
+}
+func (s *Server) wxPair(ctx context.Context, l *wxLogin, owner, action, code string, ids []string) bool {
+	c := &l.chat
+	c.Lock()
+	defer c.Unlock()
+	if !l.bound || l.state.Load() != "connected" || !s.wxOwner(ctx, owner, l.device) {
+		return false
+	}
+	m, ok := s.wxRead(owner, c.binding)
+	if !ok || m.Sender != "" {
+		return false
+	}
+	if action == "pair" {
+		if time.Since(c.issued) < 30*time.Second {
+			return false
+		}
+		c.issued = time.Now()
+		c.expires = c.issued.Add(3 * time.Minute)
+		c.attempts = 0
+		c.code, c.pending, c.challenge = rand.Text()[:10], "", ""
+		return true
+	}
+	if c.pending == "" || time.Now().After(c.expires) || len(ids) == 0 || len(ids) > 10 {
+		return false
+	}
+	if code != c.challenge {
+		c.attempts++
+		if c.attempts >= 5 {
+			c.pending = ""
+		}
+		return false
+	}
+	for _, id := range ids {
+		if _, _, ok := s.wxProject(ctx, owner, id); !ok {
+			return false
+		}
+	}
+	m.Sender = c.pending
+	m.Projects = ids
+	m.Sessions = append([]string(nil), ids...)
+	if !s.wxWrite(owner, c.binding, &m) {
+		return false
+	}
+	c.pending, c.challenge = "", ""
+	s.logger.Info("微信配对确认", "owner", owner, "projects", len(ids))
+	return true
+}
+func (s *Server) weixinChat(ctx context.Context, in WeixinInput, reply func(string) error) error {
+	v, ok := s.wx.users.Load(in.Owner)
+	if !ok {
+		return errWxUnavailable
+	}
+	c := &v.(*wxLogin).chat
+	c.Lock()
+	answer := s.wxDispatch(ctx, c, in, reply)
+	c.Unlock()
+	return wxSend(answer, reply)
+}
+func wxSend(text string, reply func(string) error) error {
+	chars := []rune(text)
+	for len(chars) > 0 {
+		n := min(len(chars), 900)
+		part := string(chars[:n])
+		chars = chars[n:]
+		if strings.TrimSpace(part) != "" {
+			if err := reply(part); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+func (s *Server) wxDispatch(ctx context.Context, c *wxChannel, in WeixinInput, reply func(string) error) string {
+	m, ok := s.wxRead(in.Owner, in.Binding)
+	if !ok || in.Binding != c.binding {
+		return "渠道不可用"
+	}
+	if m.Sender == "" {
+		return c.acceptCode(in)
+	}
+	return s.wxCommand(ctx, c, in, reply, m)
+}
+
+func (c *wxChannel) acceptCode(in WeixinInput) string {
+	if c.code == "" || time.Now().After(c.expires) || c.attempts >= 5 {
+		return ""
+	}
+	c.attempts++
+	if in.Text != c.code {
+		if c.attempts == 5 {
+			c.code = ""
+			return "尝试次数已用完，请在网页重新生成配对码"
+		}
+		return "请发送网页上的配对码"
+	}
+	c.attempts = 0
+	c.pending, c.code, c.challenge = in.Sender, "", rand.Text()[:10]
+	return "请在网页核对并确认：" + c.challenge
+}
+
+func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, reply func(string) error, m wxMapping) string {
+	if in.Sender != m.Sender {
+		return ""
+	}
+	if in.Text == "停止" {
+		if c.running != "" && s.coord.StopTurn(c.running) {
+			return "已请求停止，请核查已执行的操作"
+		}
+		return "没有正在执行的微信任务"
+	}
+	if in.Text == "帮助" {
+		return "设备 · 切换 1 · 会话列表 · 新建 · 继续 1 · 状态 · 停止。直接发送文字对话，工具调用需回网页或设备审批。"
+	}
+	const denied = "项目授权失效、设备暂停或已开启全控，请回网页检查"
+	const failed = "会话保存失败，请回网页核查"
+	if in.Text == "设备" || in.Text == "会话列表" {
+		var lines []string
+		for i, id := range m.Sessions {
+			cs, d, ok := s.wxProject(ctx, in.Owner, id)
+			if !ok {
+				continue
+			}
+			if in.Text == "设备" && i >= len(m.Projects) {
+				break
+			}
+			lines = append(lines, fmt.Sprintf("%d %s / %s · %s", i+1, d.Name, cs.Project.Name, cs.Title))
+		}
+		if len(lines) == 0 {
+			return denied
+		}
+		return strings.Join(lines, "\n")
+	}
+	if c.running != "" {
+		return "正在执行，发送「停止」取消，审批请回网页或设备"
+	}
+	fields := strings.Fields(in.Text)
+	if fields[0] == "切换" || fields[0] == "继续" {
+		if len(fields) != 2 {
+			return "请发送「切换 设备序号」或「继续 会话序号」"
+		}
+		n, err := strconv.Atoi(fields[1])
+		if err != nil || n < 1 || n > len(m.Sessions) || fields[0] == "切换" && n > len(m.Projects) {
+			return "序号无效"
+		}
+		if _, _, ok := s.wxProject(ctx, in.Owner, m.Sessions[n-1]); !ok {
+			return denied
+		}
+		m.Current = n - 1
+		if !s.wxWrite(in.Owner, in.Binding, &m) {
+			return failed
+		}
+		return fmt.Sprintf("已选择会话 %d", n)
+	}
+	cs, d, ok := s.wxProject(ctx, in.Owner, m.Sessions[m.Current])
+	if !ok {
+		return denied
+	}
+	switch in.Text {
+	case "状态":
+		return fmt.Sprintf("空闲 · %s / %s · 会话 %d · %s", d.Name, cs.Project.Name, m.Current+1, cs.Title)
+	case "新建":
+		if len(m.Sessions) >= 100 {
+			return "会话已达上限，请继续已有会话"
+		}
+		next := &store.ChatSession{ID: auth.NewID("chat"), Project: cs.Project, DeviceID: d.ID, UserID: in.Owner, Title: fmt.Sprintf("微信对话 %d", len(m.Sessions)+1)}
+		if s.store.CreateChatSession(ctx, next) != nil {
+			return failed
+		}
+		m.Current = len(m.Sessions)
+		m.Sessions = append(m.Sessions, next.ID)
+		if !s.wxWrite(in.Owner, in.Binding, &m) {
+			return failed
+		}
+		return "已新建并切换到" + next.Title
+	}
+	if len(in.Text) > 8000 || strings.HasPrefix(in.Text, "/") || strings.HasPrefix(in.Text, "批准") || strings.Contains(in.Text, "全控") {
+		return "仅支持普通文本（最多 8000 字节），审批请回网页或设备"
+	}
+	u, err := s.store.GetUserByID(ctx, in.Owner)
+	if err != nil || u == nil {
+		return denied
+	}
+	model, err := s.coord.ResolveModel(ctx, cs.Project.Model)
+	if err != nil || model == nil || model.ProfileID != cs.Project.Model {
+		return "项目模型不可用"
+	}
+	turn, finish := s.coord.BeginTurn(cs.ID)
+	if turn == nil {
+		return "会话忙，请稍后再试"
+	}
+	c.running = cs.ID
+	c.jobs.Add(1)
+	go func() {
+		defer c.jobs.Done()
+		turn, cancel := context.WithCancel(turn)
+		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		var answer string
+		success := s.coord.RunAgentTurnWithAttachments(agent.WechatContext(turn), u, d, cs, in.Text, model.ProfileID, nil, agent.Route{Primary: model, Answer: &answer})
+		if turn.Err() != nil {
+			answer = "本轮已停止"
+		} else if !success || strings.TrimSpace(answer) == "" {
+			answer = "执行失败或无文本回复，请回网页查看会话及审批记录"
+		}
+		c.Lock()
+		stop()
+		finish()
+		c.running = ""
+		c.Unlock()
+		if _, _, ok := s.wxProject(ctx, in.Owner, cs.ID); ok && ctx.Err() == nil {
+			if err := wxSend(answer, reply); err != nil {
+				s.logger.Warn("微信回复失败", "owner", in.Owner)
+			}
+		}
+	}()
+	return ""
+}

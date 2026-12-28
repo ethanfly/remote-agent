@@ -1,5 +1,23 @@
 # Remote Agent 交付记录
 
+## wx-chat 个人微信对话 · 2026-12-28（本地模拟通过）
+
+### 配置与复验
+
+1. 默认关闭。在控制台为本人设备创建项目，指定授权目录及可用模型，关闭全控并解除暂停。打开系统设置 → 机器人渠道 · 个人微信，选设备并获取二维码，用微信扫码确认。如需验证码，在页面输入。二维码过期可重扫，已绑定账号失效时先解绑。选择的登录设备须持续有效。
+2. 连接后生成配对码，3 分钟内向该机器人私聊发送完整配对码。将私聊收到的核对码填回网页，核对发送者，勾选允许读取历史及继续操作的项目会话，点击确认本人并授权。网页从本人最近 100 条会话筛选，可选多台本人设备，最多 10 条，初始使用首个勾选项。每个机器人绑定一个站内用户和一个微信发送者。更换账号或授权范围先解绑再配对。
+3. 发送「帮助」「设备」「切换 1」「会话列表」「继续 1」「新建」「状态」「停止」。设备序号对应授权的设备和项目会话组合，新建复制当前项目配置，含初始授权在内最多 100 条。直接发送普通文本（最多 8000 字节），工具调用回站内或设备审批。停止后核查已执行操作。解绑取消在途轮次、删除本地渠道与映射，保留站内会话和去重记录。
+
+| 能力 | 实现 | 自动验证与边界 |
+|---|---|---|
+| 扫码、状态、解绑 | web/src/App.tsx、WeixinSettings.tsx，internal/server/api/weixin.go，Go barcode v1.0.2 本地生成 PNG | 模拟登录返回 PNG，轮询和注销通过。前端构建通过，手机交互及扫码可读性待验 |
+| 本人确认和隔离 | internal/server/api/weixin_chat.go、internal/server/weixin/message.go。生成间隔 30 秒，私聊和网页核对各限 5 次，待配对仅驻内存 | weixin_pair_test.go、weixin_chat_test.go、message_test.go 验证过期、限速、单次消费、错误核对码、跨用户确认、其他发送者、群聊过滤和非法项目 |
+| 会话与恢复 | internal/store/weixin.go 启动新增 weixin_chats，按绑定 ID 关联，按用户加密，更新比对旧密文。沿用 wx-core 消息占位。回退前解绑，旧版本可保留空表 | SQLite 重建渠道后继续选中会话，重放相同消息未重复回复。断电可能漏答，创建会话后映射写失败可能留下站内会话。配对期间需同一服务实例 |
+| 双向对话及命令 | internal/server/api/weixin_worker.go、weixin_chat.go，internal/server/agent/runner.go、recovery.go | attachment_test.go 和 weixin_chat_test.go 走模拟 iLink 收发、实际 HTTP 站内接口和本地模型，验证命令、回复上下文、1801 字三段、阻塞模型停止、删除会话拒绝 |
+| 权限与审批 | 每轮校验本人、角色、设备、项目、模型。微信禁用 MCP，内置工具强制审批，保留设备本地要求及审计 | 模拟模型请求 fs.list，数据库出现 pending，微信发送批准后仍待审批，停止成功。真实设备审批及执行待验 |
+
+专项 go test ./internal/server/api ./internal/server/weixin -run 'TestAttachmentUploadAndMultimodalTurn/Weixin|TestDirectText|TestWeixinPairLimits' -count=2 通过。npm.cmd --prefix web run build、Node 既有四文件 9/9、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存写入被拒。go test ./... 仅 TestScreenCapturePrimary 和 TestEndToEndControlPlaneAndDaemon 因 Windows BitBlt 与截屏 502 失败（bin/wx-chat-all.log），补充审批断言后排除这两项回归通过（bin/wx-chat-rest.log）。真实微信、手机、外网、真实模型、交互桌面、Linux 实机、PostgreSQL、断电及多实例切换未验。版本随里程碑更新，原生 Agent 对话归后续单元。
+
 ## wx-core 个人微信 iLink 服务端 · 2026-12-28（本地 HTTP 模拟通过）
 
 默认关闭。每位站内用户绑定一个机器人和一台本人设备。沿用稳定的服务端 SecretKey，internal/store/store.go、weixin.go 启动增建 weixin_accounts、weixin_claims，SQLite 实测，PostgreSQL 待验。回退前先解绑，保留表和去重记录。版本随里程碑更新。

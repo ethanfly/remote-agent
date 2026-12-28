@@ -58,6 +58,7 @@ import { ModelsView } from './ModelsView'
 import { FilesView } from './FilesView'
 import { BatchExecModal, ReleaseHistoryModal } from './DeviceOps'
 import { ScreenControlModal } from './ScreenControlModal'
+import { WeixinSettings } from './WeixinSettings'
 import { AlertsSettings } from './AlertsSettings'
 import { saveBlobDownload } from './toolRunner'
 import type {
@@ -800,6 +801,7 @@ export default function App() {
                   onLogout={async () => { await api.logout(); setUser(null) }}
                   flash={flash}
                 />
+                <WeixinSettings key={user.id} devices={devices.filter(d => d.owner_id === user.id)} />
                 {user.role === 'admin' && <AlertsSettings flash={flash} />}
               </div>
             )}
