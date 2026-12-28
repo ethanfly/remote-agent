@@ -201,7 +201,7 @@ func (s *Server) workflowStep(ctx context.Context, t store.Task, u *store.User, 
 			if e != nil || m == nil || m.ProfileID != v.ModelID || m.Model != v.Model || auth.HashToken(m.BaseURL) != v.EndpointHash {
 				return "模型配置已变更，未分析"
 			}
-			answer, e := s.coord.AnalyzeService(ctx, m, code)
+			answer, e := s.coord.AnalyzeService(ctx, m, code, u.ID)
 			if e != nil || answer == "" || scheduleSecret.MatchString(answer) {
 				return "分析不可用"
 			}

@@ -180,7 +180,7 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 				}
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`)
+			_, _ = io.WriteString(w, `{"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_cache_hit_tokens":2},"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]}`)
 		}))
 		defer model.Close()
 		if err := st.CreateModelProfile(ctx, &store.ModelProfile{ID: "scheduled-model", Name: "local", Provider: "vllm", BaseURL: model.URL + "/v1", Model: "fixture", CreatedBy: cs.UserID}); err != nil {
@@ -244,6 +244,33 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 						t.Fatal("missing second device AI turn")
 					}
 					post(aliceAuth.Token, "delete", false, 200)
+					day := time.Now().UTC().Format(time.DateOnly)
+					url := ts.URL + "/api/v1/monitor?from=" + day + "&to=" + day
+					if status, data := doJSON(t, hc, "GET", ts.URL+"/api/v1/monitor?from=2000-01-01&to=2000-01-01", aliceAuth.Token, nil); status != 200 || strings.TrimSpace(string(data)) != "{}" {
+						t.Fatal(status, string(data))
+					}
+					if status, _ := doJSON(t, hc, "POST", url, aliceAuth.Token, map[string]any{"Model": "fixture", "Input": -1, "Cache": 0, "Output": 4}); status != 400 {
+						t.Fatal(status)
+					}
+					price := map[string]any{"Model": "fixture", "Input": 2, "Cache": 1, "Output": 4}
+					for _, token := range []string{bobAuth.Token, aliceAuth.Token, aliceAuth.Token} {
+						want := 200
+						if token == bobAuth.Token {
+							want = 400
+						}
+						if status, data := doJSON(t, hc, "POST", url, token, price); status != want {
+							t.Fatal(status, string(data))
+						}
+					}
+					if status, data := doJSON(t, hc, "GET", url, bobAuth.Token, nil); status != 200 || strings.TrimSpace(string(data)) != "{}" {
+						t.Fatal(status, string(data))
+					}
+					if status, data := doJSON(t, hc, "GET", url, aliceAuth.Token, nil); status != 200 || !bytes.Contains(data, []byte(`"Cost":0.000038`)) || !bytes.Contains(data, []byte(`"Success":1`)) {
+						t.Fatal(status, string(data))
+					}
+					if status, _ := doJSON(t, hc, "GET", url+"&owner=bob", aliceAuth.Token, nil); status != 400 {
+						t.Fatal(status)
+					}
 					pending := tasks[0]
 					pending.ID = "scheduled-cancel"
 					pending.Revision = 0
@@ -305,6 +332,10 @@ func TestV14FeaturesEndToEnd(t *testing.T) {
 						case "TIMEOUT":
 							if result.State != "failed" || !strings.Contains(result.Plan[0].Summary, "done") || len(diagnoses) != 1 {
 								t.Fatal(result.Log)
+							}
+							today := time.Now().UTC().Format(time.DateOnly)
+							if status, data := doJSON(t, hc, "GET", ts.URL+"/api/v1/monitor?from="+today+"&to="+today, aliceAuth.Token, nil); status != 200 || !bytes.Contains(data, []byte(`"Priced":2`)) {
+								t.Fatal(status, string(data))
 							}
 							body := <-diagnoses
 							if strings.Contains(body, "scheduled-summary") || strings.Contains(body, "tools") || !strings.Contains(body, "TIMEOUT") {

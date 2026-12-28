@@ -1,5 +1,6 @@
 ﻿import { useEffect, useRef, useState } from 'react'
 import { req } from './api'
+import { ModelMonitor } from './ModelMonitor'
 import { Schedules } from './Schedules'
 import { Notifications } from './Notifications'
 
@@ -95,6 +96,7 @@ export function TaskCenter({ session, model }: { session: string; model: string 
       <h3>后台任务</h3>
       {target ? <button className="btn btn-ghost" onClick={() => { setTarget(''); history.replaceState(null, '', location.pathname + location.search) }}>查看全部任务</button> : <>
       {open && <Notifications />}
+      {open && !target && <ModelMonitor />}
       {open && !target && <Schedules session={session} show={id=>{setFilter('');setTarget(id)}} />}
       {session ? <>
         <textarea style={{ width: '100%' }} rows={4} disabled={busy} value={draft} onChange={e => { key.current = ''; setPlan([]); setDraft(e.target.value) }} placeholder="使用当前会话与主模型，每行一步，最多 20 步" />

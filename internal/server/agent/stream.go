@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/ethanfly/remote-agent/internal/server/auth"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -348,11 +350,29 @@ func readStream(reader io.Reader, result *chatMsg, emit func(string), idle func(
 }
 
 // AnalyzeService receives only a validated status code, without history or tools.
-func (c *Coordinator) AnalyzeService(ctx context.Context, m *ResolvedLLM, code string) (string, error) {
+func (c *Coordinator) AnalyzeService(ctx context.Context, m *ResolvedLLM, code, owner string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	var result chatMsg
+	start := time.Now()
+	a := &modelAttempt{ID: auth.NewID("req"), Model: m.Model, State: "成功"}
+	ctx = context.WithValue(ctx, attemptKey{}, a)
 	err := c.requestModel(ctx, m, chatCompletionReq{Model: m.Model, MaxTokens: 400, Messages: []chatMsg{{Role: "user", Content: "服务巡检异常，信号为 " + code + "。用中文简述可能原因和只读排查步骤，避免假设具体环境。"}}}, &result, func(string) {})
 	answer, _ := result.Content.(string)
+	a.MS = time.Since(start).Milliseconds()
+	if err != nil {
+		a.State = "失败"
+		if strings.Contains(err.Error(), "超时") || ctx.Err() == context.DeadlineExceeded {
+			a.State = "超时"
+		}
+	}
+	t := ModelTrace{Owner: owner, TotalMS: a.MS, Attempts: []*modelAttempt{a}}
+	if answer != "" {
+		t.FirstMS = &a.MS
+	}
+	b, _ := json.Marshal(t)
+	if c.store.RecordDiagnosis(a.ID, owner, start.UnixMilli(), b) != nil {
+		slog.Warn("巡检模型计量写入失败")
+	}
 	return strings.TrimSpace(answer), err
 }

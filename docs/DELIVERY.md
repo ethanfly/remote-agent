@@ -1,5 +1,27 @@
 # Remote Agent 交付记录
 
+## 1.8c 模型监控与升级回退 · 2026-12-28
+
+本地专项通过，全量回归有两项桌面环境失败。服务端、agentd、Makefile、构建与发布脚本默认值、Web 包、锁文件和 App 版本提示统一至 1.8.0。未发布、未部署。
+
+| 验收项 | 操作与口径 | 实现及实测 |
+|---|---|---|
+| 用户、模型、时间 | 任务中心 → 模型监控，默认最近 7 个 UTC 日，改起止日期后刷新，含首尾，最多 31 天。每个模型名一组，同名供应商合并。按消息创建或巡检开始时间归组，超过五万条报错，不截断展示 | TaskCenter.tsx → ModelMonitor.tsx → 登录态 GET /api/v1/monitor → internal/server/api/monitor.go、internal/store/monitor.go。会话所属用户和 trace.Owner 同时匹配，巡检同样双重校验。ScheduleHTTP 实测另一用户读空、改价失败、越权参数拒绝、过去日期空结果 |
+| 首字、阶段、成功与超时 | 发起对话或项目 AI 后刷新。按实际尝试次数计算成功率、超时率，取消计入分母，熔断跳过不计。协议兼容降级算同一次。调用耗时逐次平均，准备、首字、全程按每步末次模型归属，包含此前重试等待，首字只平均有值样本。非流式取完整文本返回时间 | 复用 agent/recovery.go 的 ModelTrace，agent/stream.go 另记巡检分析，无提示词或回答。TestMonitorRetriesAndMissingUsage 验证超时、取消、恢复探测、熔断与阶段归属。删除会话后相应对话退出统计。范围限保存了追踪的 Remote Agent 对话和新增巡检分析，不含外部原生 CLI 或供应商账单 |
+| Token、缓存、价格 | 输入未缓存、缓存、输出三种人民币单价（每百万 Token），保存后按当前价格回算。缓存属于输入，缺缓存时仅同价或输入为零可估算。未知和部分未知分别标明，无价格不计成本 | POST 同路径只允许本人区间内模型。v14_test.go 的 ScheduleHTTP 通过本机双 WS、SQLite、模拟 HTTP 模型验证输入 10、缓存 2、输出 5，单价 2/1/4 得 0.000038 元，重复保存、负价拒绝及巡检后两次可计费。web/monitor.test.mjs 覆盖未知、零值和部分样本 |
+
+### 本地回归
+
+工作树 bin/go-cache、bin/tmp16c，GOPROXY=off。首次 go test ./... 遇 Windows 商店 pwsh 无法启动（bin/c18full.log）。仅在测试进程 PATH 排除 WindowsApps 后，全量重跑仅 TestScreenCapturePrimary 的 BitBlt 和 TestEndToEndControlPlaneAndDaemon 的截屏 HTTP 502 失败（bin/c18retry.log）。仅跳过这两项复跑通过（bin/c18rest.log）。追加日期与非法价格断言后专项 go test -v ./internal/server/api -run 'TestMonitor|TestV14FeaturesEndToEnd/ScheduleHTTP' 通过（bin/c18target.log）。
+
+node --test web/*.test.mjs 31/31、npm.cmd --prefix web run build（大分块提示）、go vet ./...、git diff --check 通过。Linux amd64 CGO_ENABLED=0 go build ./... 退出 0，用户目录模块版本缓存拒写提示。见 bin/c18web.log、c18build.log、c18vet.log、c18linux.log。未验可交互 Windows 截屏、手机浏览器、真实网络重连、真实供应商用量、PostgreSQL、Linux 实机及生产数据升级回退。
+
+### 1.7 → 1.8 升级与回退
+
+1. 停止接收任务，升级已有 1.8 预览版时先暂停计划、等待或取消在途任务。停止服务，保存原二进制、Web、配置、设备配置和历史目录。SQLite 使用一致性备份并核对完整性，PostgreSQL 使用 pg_dump 并在隔离库验证可恢复。
+2. 更新服务端、Web 和执行端。先单实例启动，internal/store/store.go 自动执行 tasks.go 和 monitor.go 的幂等建表，检查 schedules、service_health、model_prices、diagnosis_usage 和 diagnosis_owner 索引。旧消息不重写，缺少追踪的历史无法补算。巡检计量独立保存，暂无自动清理。核对旧会话、用户隔离、价格保存后刷新，再逐个确认计划与授权。
+3. 回退时暂停所有计划，处理未完成实例，停止新服务并另存当前数据。恢复匹配的旧版程序、资源、配置与升级前数据库快照，核对会话和权限后开放服务。恢复快照会丢失升级后写入，先核对增量并留存。不要让旧版重试新工作流，不在线删表。再次升级前核对已执行任务，避免重复补跑。
+
 ## 1.8b 服务巡检与工作报告 · 2026-12-28（本地模拟）
 
 入口在任务中心 → 定时任务与工作流 · 巡检与报告。选择本人授权设备项目会话、时区、每天或工作日和时间，选择一种独立步骤后确认启用。也可输入“每天09:00 服务巡检”或“工作日18:00 工作报告”生成草案。刷新历史 → 查看运行结果 → 进度日志。沿用 1.8a 的补跑、暂停和取消规则。

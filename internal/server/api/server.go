@@ -261,6 +261,8 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Delete("/sessions/{id}", s.handleDeleteSession)
 			pr.Post("/attachments", s.handleUploadAttachment)
 			pr.Get("/attachments/{id}", s.handleDownloadAttachment)
+			pr.Get("/monitor", s.handleMonitor)
+			pr.Post("/monitor", s.handleMonitor)
 			pr.Get("/schedules", s.handleSchedules)
 			pr.Post("/schedules", s.handleSchedules)
 			pr.Get("/tasks", s.handleTasks)
