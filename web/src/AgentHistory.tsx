@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
+import { NativeChat } from './NativeChat'
 import { req } from './api'
 
 type Meta = { Alias: string; Archived: boolean; Pinned: boolean }
 type Item = { ID: string; Title: string; Project: string; Preview: string; Updated: number; Partial: boolean; Meta: Meta }
 type Page = { Items: Item[] | null; Messages: { Role: string; Text: string }[] | null; More: boolean; Limited: boolean }
 
-export function AgentHistory({ device, provider, roots }: { device: string; provider: string; roots: string[] }) {
+export function AgentHistory({ device, provider, roots, canChat }: { canChat: boolean; device: string; provider: string; roots: string[] }) {
   const [root, setRoot] = useState(roots.find(value => value !== '*') || '')
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
@@ -52,6 +53,7 @@ export function AgentHistory({ device, provider, roots }: { device: string; prov
         </select>
         <button className="btn" disabled={!root} onClick={() => load()}>查询会话</button>
       </div>
+      {!request && canChat && ['codex','claude','pi'].includes(provider) && root && <NativeChat key={JSON.stringify([root, page && id])} device={device} provider={provider} root={page && id ? page.Items?.[0]?.Project || root : root} id={page ? id : ''} />}
       {page?.Limited && <p>达到扫描上限，部分会话未列出。</p>}
       {page && id && <button className="btn" onClick={() => load('', listOffset)}>返回列表</button>}
       {page && !page.Items?.length && <p>此页暂无匹配的会话</p>}

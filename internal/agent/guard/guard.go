@@ -396,6 +396,8 @@ func ClassifyRisk(tool string, args json.RawMessage) (proto.RiskLevel, string) {
 		}
 		return proto.RiskMedium, "executes shell command"
 
+	case proto.AgentChat:
+		return proto.RiskHigh, "Native agent may run tools and access local data. Verify project, model and prompt."
 	case proto.AgentHistory:
 		return proto.RiskMedium, "reads authorized local agent conversation history"
 	case proto.AgentProbe:

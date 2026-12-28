@@ -12,6 +12,7 @@ import (
 )
 
 type Card struct {
+	program string
 	ID      Provider `json:"id"`
 	Desktop bool     `json:"desktop"`
 	CLI     bool     `json:"cli"`
@@ -230,6 +231,7 @@ func scan(ctx context.Context, platform, home string, system []string, check fun
 				continue
 			}
 			card.CLI = true
+			card.program = path
 			card.Version = check(ctx, path)
 			if card.Version != "" {
 				break

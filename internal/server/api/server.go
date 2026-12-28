@@ -43,6 +43,7 @@ const (
 )
 
 type Server struct {
+	native        nativeRuns
 	wx            weixinService
 	notifyMu      sync.Mutex
 	notifications *http.Client
@@ -220,6 +221,7 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Delete("/devices/{id}/grants/{userID}", s.handleDeleteGrant)
 			pr.Post("/devices/{id}/agents/probe", s.handleAgentProbe)
 			pr.Post("/devices/{id}/agents/history", s.handleAgentHistory)
+			pr.Post("/devices/{id}/agents/chat", s.handleNative)
 			pr.Post("/devices/{id}/screen-capture", s.handleScreenCapture)
 			pr.Get("/devices/{id}/screen-preview", s.handleGetScreenPreview)
 			pr.Get("/devices/{id}/screen-preview/image", s.handleScreenPreviewImage)

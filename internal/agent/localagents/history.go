@@ -21,6 +21,7 @@ type HistoryQuery struct {
 	Offset           int
 }
 type Summary struct {
+	native, path                string
 	ID, Project, Title, Preview string
 	Updated                     int64
 	Archived, Partial           bool

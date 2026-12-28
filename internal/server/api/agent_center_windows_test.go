@@ -95,7 +95,9 @@ func TestAgentCenter(t *testing.T) {
 	defer agentCancel()
 	cli := wsclient.New(&agentcfg.Config{
 		ServerURL: ts.URL, DeviceID: paired.DeviceID, DeviceName: "AgentPC", AllowedRoots: []string{workDir},
-	}, paired.DeviceToken, "1.4.0", g, ex, wsclient.Hooks{}, nil)
+	}, paired.DeviceToken, "1.4.0", g, ex, wsclient.Hooks{ConfirmLocal: func(call proto.ToolCallPayload, _ proto.RiskLevel, _ string) bool {
+		return call.Tool == proto.AgentChat
+	}}, nil)
 	go func() { _ = cli.Run(agentCtx) }()
 	waitOnline(t, h, paired.DeviceID, true)
 
@@ -136,18 +138,62 @@ func TestAgentCenter(t *testing.T) {
 	if _, _, _, err := ex.Run(ctx, proto.ToolCallPayload{Tool: proto.AgentProbe, RequesterID: "other", Args: json.RawMessage("{}")}, nil); err == nil {
 		t.Fatal("device accepted other owner")
 	}
-	source := filepath.Join(workDir, "fake.go")
-	if err := os.WriteFile(source, []byte(`package main
- import ("fmt";"os")
- func main(){if len(os.Args)==2 && os.Args[1]=="--version" {fmt.Println("codex-cli 9.8.7 private")}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
+	source := "../../agent/localagents/testdata/fake.go"
 	target := filepath.Join(workDir, ".local", "bin", "codex.exe")
 	if out, err := exec.Command("go", "build", "-o", target, source).CombinedOutput(); err != nil {
 		t.Fatal(err, string(out))
 	}
 	t.Setenv("USERPROFILE", workDir)
 	t.Setenv("HOME", workDir)
+	chat := map[string]string{"Root": workDir, "Provider": "codex", "Key": "native-test-001", "Action": "start", "Prompt": "test $(literal)"}
+	post := func(token string, want int) map[string]any {
+		t.Helper()
+		code, data := doJSON(t, hc, "POST", base+"/agents/chat", token, chat)
+		if code != want {
+			t.Fatal(code, string(data))
+		}
+		var state map[string]any
+		if err := json.Unmarshal(data, &state); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	post(opAuth.Token, 403)
+	post(ownerAuth.Token, 200)
+	post(ownerAuth.Token, 200)
+	waitChat := func(status string) map[string]any {
+		t.Helper()
+		chat["Action"] = "status"
+		for i := 0; i < 100; i++ {
+			state := post(ownerAuth.Token, 200)
+			if state["Status"] == status {
+				return state
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		t.Fatal(post(ownerAuth.Token, 200))
+		return nil
+	}
+	state := waitChat("已完成")
+	if state["Text"] != "hello" || len(state["ID"].(string)) != 64 {
+		t.Fatal(state)
+	}
+	chat["ID"] = state["ID"].(string)
+	chat["Action"] = "start"
+	chat["Prompt"] = "wait"
+	post(ownerAuth.Token, 409)
+	chat["Key"] = "native-test-002"
+	post(ownerAuth.Token, 200)
+	if waitChat("回答中")["Text"] != "hello" {
+		t.Fatal("snapshot")
+	}
+	chat["Key"] = "native-test-003"
+	chat["Action"] = "start"
+	post(ownerAuth.Token, 409)
+	chat["Key"] = "native-test-002"
+	chat["Action"] = "stop"
+	post(ownerAuth.Token, 200)
+	waitChat("已停止")
 	historyURL := base + "/agents/history"
 	query := map[string]any{"Provider": "pi", "Root": workDir}
 	history := func(token string, want int) string {
@@ -214,6 +260,44 @@ func TestAgentCenter(t *testing.T) {
 	if strings.Contains(string(audit), "9.8.7") || strings.Count(string(audit), "agent inventory checked") != 2 {
 		t.Fatal(string(audit))
 	}
+	t.Run("NativeWeixin", func(t *testing.T) {
+		pol.FullControl = false
+		update()
+		cs := store.ChatSession{ID: "native-project", UserID: d.OwnerID, DeviceID: d.ID, Title: "project", Project: &store.Project{Name: "native", Root: workDir}}
+		if err := st.CreateChatSession(ctx, &cs); err != nil {
+			t.Fatal(err)
+		}
+		send, receive, _ := pairMock(t, srv, ts, ownerAuth.Token, opAuth.Token, d.ID, cs)
+		send(30, "alice", "Agent列表")
+		receive("codex")
+		send(31, "alice", "切换 codex")
+		receive("codex")
+		user, _ := st.GetUserByID(ctx, d.OwnerID)
+		for i := 0; i < 2; i++ {
+			if i == 1 {
+				send(36, "alice", "新建")
+				receive("codex")
+				send(37, "alice", "继续 2")
+				receive("已选择")
+			}
+			send(32+i, "alice", "test $(literal)")
+			receive("已提交")
+			rows, err := st.ListApprovalsForUser(ctx, user, "pending")
+			for n := 0; len(rows) == 0 && n < 80; n++ {
+				time.Sleep(30 * time.Millisecond)
+				rows, err = st.ListApprovalsForUser(ctx, user, "pending")
+			}
+			if err != nil || len(rows) != 1 || rows[0].Tool != proto.AgentChat {
+				t.Fatal(rows, err)
+			}
+			if _, err = coord.ResolveApproval(ctx, rows[0].ID, proto.ApprovalApproved, user.ID, "local_tray"); err != nil {
+				t.Fatal(err)
+			}
+			receive("hello")
+		}
+	})
+	pol.FullControl = true
+	update()
 	agentCancel()
 	waitOnline(t, h, paired.DeviceID, false)
 	probe(ownerAuth.Token, 409)
@@ -225,8 +309,23 @@ func TestAgentCenter(t *testing.T) {
 	waitOnline(t, h, paired.DeviceID, true)
 	probe(ownerAuth.Token, 200)
 	history(ownerAuth.Token, 200)
+	chat["Key"] = "native-test-001"
+	chat["Action"] = "status"
+	if recovered := post(ownerAuth.Token, 200); recovered["ID"] != state["ID"] || recovered["Done"] != true {
+		t.Fatal(recovered)
+	}
+	chat["Action"] = "start"
+	chat["Prompt"] = "test $(literal)"
+	chat["Key"] = "native-test-004"
+	post(ownerAuth.Token, 200)
+	waitChat("执行失败，请检查审批、CLI、登录和会话目录")
+	_, chatAudit := doJSON(t, hc, "GET", ts.URL+"/api/v1/audit?device_id="+d.ID+"&tool=agents.chat", ownerAuth.Token, nil)
+	if strings.Contains(string(chatAudit), "literal") || strings.Contains(string(chatAudit), "hello") || !strings.Contains(string(chatAudit), "native chat completed") {
+		t.Fatal(string(chatAudit))
+	}
 	pol.AgentCenterOwner = ""
 	update()
+	post(ownerAuth.Token, 403)
 	history(ownerAuth.Token, 403)
 	probe(ownerAuth.Token, 403)
 }

@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/boombuler/barcode/qr"
+	"github.com/ethanfly/remote-agent/internal/agent/localagents"
 	"github.com/ethanfly/remote-agent/internal/server/agent"
 	"github.com/ethanfly/remote-agent/internal/server/auth"
 	"github.com/ethanfly/remote-agent/internal/store"
+	"github.com/ethanfly/remote-agent/proto"
 	"image/png"
 	"strconv"
 	"strings"
@@ -31,6 +33,7 @@ func wxImage(content string) string {
 }
 
 type wxChannel struct {
+	native *nativeRun
 	sync.Mutex
 	jobs                              sync.WaitGroup
 	binding, code, pending, challenge string
@@ -38,7 +41,13 @@ type wxChannel struct {
 	attempts                          int
 	running                           string
 }
+type wxNative struct {
+	Pending  bool
+	Provider localagents.Provider
+	ID       string
+}
 type wxMapping struct {
+	Native   map[string]wxNative
 	Sender   string
 	Projects []string
 	Sessions []string
@@ -207,14 +216,23 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 	if in.Sender != m.Sender {
 		return ""
 	}
+	if c.native != nil && in.Text == "状态" {
+		s.native.Lock()
+		defer s.native.Unlock()
+		return c.native.Status
+	}
 	if in.Text == "停止" {
+		if c.native != nil {
+			c.native.cancel()
+			return "已请求停止"
+		}
 		if c.running != "" && s.coord.StopTurn(c.running) {
 			return "已请求停止，请核查已执行的操作"
 		}
 		return "没有正在执行的微信任务"
 	}
 	if in.Text == "帮助" {
-		return "设备 · 切换 1 · 会话列表 · 新建 · 继续 1 · 状态 · 停止。直接发送文字对话，工具调用需回网页或设备审批。"
+		return "Agent列表 · 切换 codex/claude/pi/remote · 设备 · 切换 1 · 会话列表 · 新建 · 继续 1 · 状态 · 停止。直接发送文字对话，工具调用需回网页或设备审批。"
 	}
 	const denied = "项目授权失效、设备暂停或已开启全控，请回网页检查"
 	const failed = "会话保存失败，请回网页核查"
@@ -239,6 +257,31 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 		return "正在执行，发送「停止」取消，审批请回网页或设备"
 	}
 	fields := strings.Fields(in.Text)
+	if len(fields) == 0 {
+		return "请输入文字"
+	}
+	if in.Text == "Agent列表" || in.Text == "代理列表" {
+		_, d, ok := s.wxProject(ctx, in.Owner, m.Sessions[m.Current])
+		if !ok {
+			return denied
+		}
+		if d.Policy.AgentCenterOwner != in.Owner || !s.hub.SupportsTool(d.ID, proto.AgentChat) {
+			return "remote · 原生 Agent 未授权或执行端不可用"
+		}
+		return "remote · codex · claude · pi（需本机安装和逐轮确认），发送「切换 codex」新建"
+	}
+	current := m.Native[m.Sessions[m.Current]]
+	if len(fields) == 2 && fields[0] == "切换" {
+		switch fields[1] {
+		case "remote", "codex", "claude", "pi":
+			current = wxNative{}
+			if fields[1] != "remote" {
+				current.Provider = localagents.Provider(fields[1])
+			}
+			in.Text = "新建"
+			fields = []string{"新建"}
+		}
+	}
 	if fields[0] == "切换" || fields[0] == "继续" {
 		if len(fields) != 2 {
 			return "请发送「切换 设备序号」或「继续 会话序号」"
@@ -264,10 +307,20 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 	case "状态":
 		return fmt.Sprintf("空闲 · %s / %s · 会话 %d · %s", d.Name, cs.Project.Name, m.Current+1, cs.Title)
 	case "新建":
+		if current.Provider != "" && (!nativeAllowed(&store.User{ID: in.Owner}, d, cs.Project.Root) || !s.hub.SupportsTool(d.ID, proto.AgentChat)) {
+			return "原生 Agent 未授权或执行端不可用"
+		}
 		if len(m.Sessions) >= 100 {
 			return "会话已达上限，请继续已有会话"
 		}
 		next := &store.ChatSession{ID: auth.NewID("chat"), Project: cs.Project, DeviceID: d.ID, UserID: in.Owner, Title: fmt.Sprintf("微信对话 %d", len(m.Sessions)+1)}
+		if current.Provider != "" {
+			if m.Native == nil {
+				m.Native = map[string]wxNative{}
+			}
+			m.Native[next.ID] = wxNative{Provider: current.Provider}
+			next.Title = string(current.Provider) + " · " + next.Title
+		}
 		if s.store.CreateChatSession(ctx, next) != nil {
 			return failed
 		}
@@ -284,6 +337,62 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 	u, err := s.store.GetUserByID(ctx, in.Owner)
 	if err != nil || u == nil {
 		return denied
+	}
+	if current.Provider != "" {
+		if current.Pending {
+			return "上次新建结果未确认，请回网页检查历史或明确发送「新建」"
+		}
+		if current.ID == "" {
+			current.Pending = true
+			m.Native[cs.ID] = current
+			if !s.wxWrite(in.Owner, in.Binding, &m) {
+				return failed
+			}
+		}
+		q := localagents.Chat{Device: d.ID, Root: cs.Project.Root, Provider: current.Provider, ID: current.ID, Prompt: in.Text}
+		run := s.startNative(agent.WechatContext(ctx), u, d, q, nativeKey(u, d, "wx/"+in.Binding+"/"+in.ID))
+		if run == nil {
+			if current.Pending {
+				current.Pending = false
+				m.Native[cs.ID] = current
+				if !s.wxWrite(in.Owner, in.Binding, &m) {
+					return failed
+				}
+			}
+			return "设备不可用、未授权或会话忙"
+		}
+		c.native = run
+		c.running = cs.ID
+		c.jobs.Add(1)
+		go func() {
+			defer c.jobs.Done()
+			<-run.done
+			c.Lock()
+			c.native = nil
+			c.running = ""
+			answer := run.Status
+			if c.binding != in.Binding || ctx.Err() != nil {
+				c.Unlock()
+				return
+			}
+			if run.ID != "" {
+				current.Pending = false
+				current.ID = run.ID
+				m.Native[cs.ID] = current
+				if s.wxWrite(in.Owner, in.Binding, &m) {
+					answer = run.Text
+				} else {
+					answer = failed
+				}
+			}
+			c.Unlock()
+			if _, latest, ok := s.wxProject(ctx, in.Owner, cs.ID); ok && nativeAllowed(u, latest, q.Root) {
+				if wxSend(answer, reply) != nil {
+					s.logger.Warn("微信回复失败", "owner", in.Owner)
+				}
+			}
+		}()
+		return "已提交，请在网页审批并在设备确认"
 	}
 	model, err := s.coord.ResolveModel(ctx, cs.Project.Model)
 	if err != nil || model == nil || model.ProfileID != cs.Project.Model {

@@ -1,5 +1,7 @@
 package proto
 
+const AgentChat = "agents.chat"
+
 const AgentHistory = "agents.history"
 
 const AgentProbe = "agents.probe" // private, excluded from AllTools

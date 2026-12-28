@@ -16,67 +16,6 @@ import (
 )
 
 func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.Server, owner, other, device string, started chan bool) {
-	incoming := make(chan string, 12)
-	out := make(chan string, 12)
-	mock := wxTransport(func(r *http.Request) (*http.Response, error) {
-		data := "{}"
-		switch strings.TrimPrefix(r.URL.Path, "/ilink/bot/") {
-		case "get_bot_qrcode":
-			data = `{"qrcode":"local","qrcode_img_content":"scan"}`
-		case "get_qrcode_status":
-			data = `{"status":"confirmed","ilink_bot_id":"bot","bot_token":"fixture","baseurl":"https://ilinkai.weixin.qq.com/"}`
-		case "getupdates":
-			select {
-			case data = <-incoming:
-			case <-r.Context().Done():
-				return nil, r.Context().Err()
-			}
-		case "sendmessage":
-			var body struct{ Msg weixin.Message }
-			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Msg.To != "alice" || body.Msg.ContextToken != "thread" || len(body.Msg.Items) != 1 {
-				t.Error("回复串线")
-				return nil, io.ErrUnexpectedEOF
-			}
-			out <- body.Msg.Items[0].Text.Text
-		default:
-			t.Error("unexpected network request")
-		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}, nil
-	})
-	s.MockWeixin(mock, nil)
-	defer s.StopWeixin()
-	call := func(token, action, code string, ids []string, want int) string {
-		t.Helper()
-		status, raw := doJSON(t, ts.Client(), "POST", ts.URL+"/api/v1/weixin", token, map[string]any{"action": action, "device_id": device, "verify_code": code, "projects": ids})
-		if status != want {
-			t.Fatalf("%s %d %s", action, status, raw)
-		}
-		var v struct {
-			Image string
-			Chat  struct{ Code string }
-		}
-		json.Unmarshal(raw, &v)
-		if action == "login" && !strings.HasPrefix(v.Image, "data:image/png;base64,") {
-			t.Fatal("no QR")
-		}
-		return v.Chat.Code
-	}
-	send := func(n int, from, text string) {
-		incoming <- fmt.Sprintf(`{"get_updates_buf":"%d","msgs":[{"message_id":%d,"from_user_id":%q,"to_user_id":"bot","message_type":1,"message_state":2,"context_token":"thread","item_list":[{"type":1,"text_item":{"text":%q}}]}]}`, n, n, from, text)
-	}
-	receive := func(want string) string {
-		t.Helper()
-		select {
-		case msg := <-out:
-			if !strings.Contains(msg, want) {
-				t.Fatalf("want %s got %s", want, msg)
-			}
-			return msg
-		case <-time.After(6 * time.Second):
-			t.Fatal("timeout: ", want)
-		}
-		return ""
-	}
 	ctx := context.Background()
 	model, err := st.GetDefaultModelProfile(ctx)
 	if err != nil {
@@ -87,24 +26,7 @@ func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.S
 	if status != 201 || json.Unmarshal(raw, &cs) != nil {
 		t.Fatal(string(raw))
 	}
-	ids := []string{cs.ID}
-	call(owner, "login", "", nil, 200)
-	call(owner, "poll", "", nil, 200)
-	code := call(owner, "pair", "", nil, 200)
-	if len(code) != 10 {
-		t.Fatal("missing code")
-	}
-	call(owner, "pair", "", nil, 409)
-	send(1, "alice", "hello")
-	receive("配对码")
-	send(2, "alice", code)
-	challenge := strings.Split(receive("核对"), "：")[1]
-	send(3, "mallory", code)
-	call(other, "confirm", challenge, ids, 409)
-	call(owner, "confirm", "invalid", ids, 409)
-	call(owner, "confirm", challenge, []string{"unknown"}, 409)
-	call(owner, "confirm", challenge, ids, 200)
-	call(owner, "confirm", challenge, ids, 409)
+	send, receive, mock := pairMock(t, s, ts, owner, other, device, cs)
 	send(4, "mallory", "新建")
 	send(5, "alice", "设备")
 	receive("微信项目")
@@ -176,5 +98,88 @@ func testWeixinChat(t *testing.T, s *api.Server, st *store.Store, ts *httptest.S
 	}
 	send(12, "alice", "你好")
 	receive("授权失效")
-	call(owner, "logout", "", nil, 200)
+}
+func pairMock(t *testing.T, s *api.Server, ts *httptest.Server, owner, other, device string, cs store.ChatSession) (func(int, string, string), func(string) string, http.RoundTripper) {
+	incoming := make(chan string, 12)
+	out := make(chan string, 12)
+	mock := wxTransport(func(r *http.Request) (*http.Response, error) {
+		data := "{}"
+		switch strings.TrimPrefix(r.URL.Path, "/ilink/bot/") {
+		case "get_bot_qrcode":
+			data = `{"qrcode":"local","qrcode_img_content":"scan"}`
+		case "get_qrcode_status":
+			data = `{"status":"confirmed","ilink_bot_id":"bot","bot_token":"fixture","baseurl":"https://ilinkai.weixin.qq.com/"}`
+		case "getupdates":
+			select {
+			case data = <-incoming:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		case "sendmessage":
+			var body struct{ Msg weixin.Message }
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Msg.To != "alice" || body.Msg.ContextToken != "thread" || len(body.Msg.Items) != 1 {
+				t.Error("回复串线")
+				return nil, io.ErrUnexpectedEOF
+			}
+			out <- body.Msg.Items[0].Text.Text
+		default:
+			t.Error("unexpected network request")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data))}, nil
+	})
+	s.MockWeixin(mock, nil)
+	t.Cleanup(s.StopWeixin)
+	call := func(token, action, code string, ids []string, want int) string {
+		t.Helper()
+		status, raw := doJSON(t, ts.Client(), "POST", ts.URL+"/api/v1/weixin", token, map[string]any{"action": action, "device_id": device, "verify_code": code, "projects": ids})
+		if status != want {
+			t.Fatalf("%s %d %s", action, status, raw)
+		}
+		var v struct {
+			Image string
+			Chat  struct{ Code string }
+		}
+		json.Unmarshal(raw, &v)
+		if action == "login" && !strings.HasPrefix(v.Image, "data:image/png;base64,") {
+			t.Fatal("no QR")
+		}
+		return v.Chat.Code
+	}
+	send := func(n int, from, text string) {
+		incoming <- fmt.Sprintf(`{"get_updates_buf":"%d","msgs":[{"message_id":%d,"from_user_id":%q,"to_user_id":"bot","message_type":1,"message_state":2,"context_token":"thread","item_list":[{"type":1,"text_item":{"text":%q}}]}]}`, n, n, from, text)
+	}
+	receive := func(want string) string {
+		t.Helper()
+		select {
+		case msg := <-out:
+			if !strings.Contains(msg, want) {
+				t.Fatalf("want %s got %s", want, msg)
+			}
+			return msg
+		case <-time.After(6 * time.Second):
+			t.Fatal("timeout: ", want)
+		}
+		return ""
+	}
+
+	ids := []string{cs.ID}
+	call(owner, "login", "", nil, 200)
+	call(owner, "poll", "", nil, 200)
+	code := call(owner, "pair", "", nil, 200)
+	if len(code) != 10 {
+		t.Fatal("missing code")
+	}
+	call(owner, "pair", "", nil, 409)
+	send(1, "alice", "hello")
+	receive("配对码")
+	send(2, "alice", code)
+	challenge := strings.Split(receive("核对"), "：")[1]
+	send(3, "mallory", code)
+	call(other, "confirm", challenge, ids, 409)
+	call(owner, "confirm", "invalid", ids, 409)
+	call(owner, "confirm", challenge, []string{"unknown"}, 409)
+	call(owner, "confirm", challenge, ids, 200)
+	call(owner, "confirm", challenge, ids, 409)
+	t.Cleanup(func() { call(owner, "logout", "", nil, 200) })
+	return send, receive, mock
 }

@@ -58,12 +58,12 @@ function Inventory({ device, reason }: { device: Device; reason: string }) {
             <div>会话读取{card.read ? '已检测到记录目录' : '未检测到记录目录'} · 写入{card.write ? '可用' : '未开放'}</div>
           </> : <div className="muted">待探测</div>}
           {!reason && (device.capabilities?.includes('agents.history')
-            ? <button className="btn" onClick={() => setSelected(selected === key ? undefined : key as keyof typeof providers)}>{selected === key ? '收起历史' : '历史会话'}</button>
+            ? <button className="btn" onClick={() => setSelected(selected === key ? undefined : key as keyof typeof providers)}>{selected === key ? '收起历史' : ['codex','claude','pi'].includes(key) ? '原生对话与历史' : '历史会话' }</button>
             : <div>更新执行端后可查看历史</div>)}
         </article>
       })}
     </div>
     {selected && !reason && <><h4>{providers[selected]} · 历史会话</h4>
-      <AgentHistory key={selected} device={id} provider={selected} roots={device.allowed_roots || []} /></>}
+      <AgentHistory canChat={!!device.capabilities?.includes('agents.chat')} key={selected} device={id} provider={selected} roots={device.allowed_roots || []} /></>}
   </>
 }

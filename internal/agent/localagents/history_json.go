@@ -128,6 +128,7 @@ func (r *reader) readFile(path, source string) error {
 			continue
 		}
 		if s.ID == "" {
+			s.native, s.path = native, path
 			s.ID = r.key(source, native, s.Project)
 			if r.ID != "" && r.ID != s.ID {
 				return nil

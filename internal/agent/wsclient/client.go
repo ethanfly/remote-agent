@@ -497,34 +497,13 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 		return
 	}
 
-	if call.Tool == proto.AgentHistory {
+	if call.Tool == proto.AgentHistory || call.Tool == proto.AgentChat {
 		var scope struct{ Device string }
 		if json.Unmarshal(call.Args, &scope) != nil || scope.Device != c.cfg.DeviceID {
 			sendErr("denied", "wrong device", nil)
 			return
 		}
 	}
-	localRisk, reason := guard.ClassifyRisk(call.Tool, call.Args)
-	needsApproval, requireLocal := guard.NeedsApproval(call.Tool, localRisk, c.guard.Policy())
-	if call.Tool == proto.ToolInputControl {
-		// Defense-in-depth: never execute mouse/keyboard without a valid local
-		// time-boxed grant, regardless of approval_token or full_control policy.
-		if !c.HasActiveInputGrant() {
-			sendErr("denied", "remote input.control denied: no active local control grant (start control from screen preview; may be expired or emergency-stopped)", nil)
-			return
-		}
-	} else if requireLocal && (localRisk == proto.RiskHigh || localRisk == proto.RiskCritical) {
-		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, localRisk, reason) {
-			sendErr("denied", "local policy requires on-device confirmation for "+string(localRisk)+" operation: "+reason, nil)
-			return
-		}
-	} else if needsApproval && call.ApprovalToken == "" {
-		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, localRisk, reason) {
-			sendErr("denied", "local policy denied unapproved "+string(localRisk)+" operation: "+reason, nil)
-			return
-		}
-	}
-
 	var callCtx context.Context
 	var cancel context.CancelFunc
 	if call.TimeoutMS > 0 {
@@ -533,7 +512,11 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 	} else {
 		callCtx, cancel = context.WithCancel(parentCtx)
 	}
-	buf := NewRingBuffer(512)
+	capacity := 512
+	if call.Tool == proto.AgentChat {
+		capacity = 1
+	} // Native chunks are complete snapshots.
+	buf := NewRingBuffer(capacity)
 	ac := &activeCall{cancel: cancel, buf: buf}
 
 	c.mu.Lock()
@@ -555,6 +538,31 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 		c.mu.Unlock()
 	}()
 
+	localRisk, reason := guard.ClassifyRisk(call.Tool, call.Args)
+	needsApproval, requireLocal := guard.NeedsApproval(call.Tool, localRisk, c.guard.Policy())
+	if call.Tool == proto.ToolInputControl {
+		// Defense-in-depth: never execute mouse/keyboard without a valid local
+		// time-boxed grant, regardless of approval_token or full_control policy.
+		if !c.HasActiveInputGrant() {
+			sendErr("denied", "remote input.control denied: no active local control grant (start control from screen preview; may be expired or emergency-stopped)", nil)
+			return
+		}
+	} else if call.Tool == proto.AgentChat || requireLocal && (localRisk == proto.RiskHigh || localRisk == proto.RiskCritical) {
+		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, localRisk, reason) {
+			sendErr("denied", "local policy requires on-device confirmation for "+string(localRisk)+" operation: "+reason, nil)
+			return
+		}
+	} else if needsApproval && call.ApprovalToken == "" {
+		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, localRisk, reason) {
+			sendErr("denied", "local policy denied unapproved "+string(localRisk)+" operation: "+reason, nil)
+			return
+		}
+	}
+
+	if callCtx.Err() != nil || c.paused.Load() {
+		sendErr("cancelled", "cancelled before execution", nil)
+		return
+	}
 	onChunk := func(stream, data string) {
 		seq := ac.seq.Add(1)
 		payload := proto.ToolChunkPayload{

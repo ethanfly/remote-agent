@@ -79,6 +79,21 @@ func (te *ToolError) Error() string { return te.Message }
 
 func (e *Executor) Run(ctx context.Context, call proto.ToolCallPayload, onChunk ChunkCallback) (json.RawMessage, *int, bool, error) {
 	switch call.Tool {
+	case proto.AgentChat:
+		var q localagents.Chat
+		roots := e.guard.Roots()
+		authorized := func() bool {
+			return call.RequesterID != "" && call.RequesterID == e.guard.Policy().AgentCenterOwner && slices.Equal(roots, e.guard.Roots())
+		}
+		if !authorized() || json.Unmarshal(call.Args, &q) != nil {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "chat disabled"}
+		}
+		result, err := localagents.RunChat(ctx, q, roots, authorized, func(s string) { onChunk("stdout", s) })
+		if err != nil || !authorized() {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "native chat unavailable"}
+		}
+		raw, err := json.Marshal(result)
+		return raw, nil, false, err
 	case proto.AgentHistory:
 		var q localagents.HistoryQuery
 		if call.RequesterID == "" || call.RequesterID != e.guard.Policy().AgentCenterOwner || json.Unmarshal(call.Args, &q) != nil {

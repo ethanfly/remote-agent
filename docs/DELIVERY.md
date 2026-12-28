@@ -1,5 +1,21 @@
 # Remote Agent 交付记录
 
+## 1.7chat 原生对话 · 2026-12-28（本地模拟通过）
+
+| 验收项 | 实现与复验证据 |
+| --- | --- |
+| 新建和继续 | internal/agent/localagents/chat.go 使用可信 CLI 路径及工作目录。Codex exec --json 和 exec resume 指定 UUID，Claude -p stream-json 和 --resume，Pi RPC prompt、get_state 和已核验的 --session 文件，Pi 禁用工具和扩展。消息用标准输入，模型用受限参数。成功后复查 JSONL，设备、提供方、来源、原生 ID 和目录合成历史键。TestChat 在临时 HOME 编译 testdata/fake.go，三种协议分别验证首次与第二次参数、原文、返回键、越界目录、跨设备、无效模型和找不到会话时拒绝。 |
+| 授权与审计 | 设备本人在策略中启用 Agent 中心。私有 agents.chat 经高风险审批策略，每轮另需本机 ConfirmLocal，缺少托盘确认能力拒绝执行。TestAgentCenter 覆盖共享操作者 403、撤权、本机确认缺失、审批及审计无提示词或回答。测试中本机确认用钩子模拟。 |
+| 网页与恢复 | 设备详情 → Agent 中心 → 原生对话与历史，选择授权目录、填写可选模型，直接新建或打开历史详情续聊。NativeChat.tsx 通过 POST /api/v1/devices/{id}/agents/chat 的 start、status、stop 获取脱敏快照，约 700 ms 轮询。Codex 按已完成回答项更新，Claude 和 Pi 按文本增量更新。标签页 sessionStorage 仅记作用域和轮次键。nativeSession.test.mjs 验证隔离和停止后保留原会话。TestAgentCenter 经 HTTP、SQLite、WS 和假 Codex 验证中途快照、停止、重连后读取已完成轮次。 |
+| 幂等、互斥与取消 | 用户、设备与请求键派生审计调用 ID，同键同参复用，参数冲突和并发续聊 409。服务端按会话互斥，设备按提供方与原生 UUID 加锁。TestChat 验证收到片段时并发拒绝和取消假进程，TestAgentCenter 覆盖 HTTP 重放和冲突。服务进程最多缓存 512 轮，完成后保留一小时，回答上限 128 KiB，提示词 8000 字节。服务重启后通过设备历史恢复已落盘对话，运行快照仅在当前服务进程有效。 |
+| 微信 | 沿用 wx-chat 配对和项目授权，默认 remote。「Agent列表」「切换 codex」「切换 claude」「切换 pi」「切换 remote」「新建」「会话列表」「继续 2」「状态」「停止」。切换提供方后首条文字触发新建，沿用本机默认模型。映射加密保存，首次执行结果不明时需核对历史并显式新建。TestAgentCenter/NativeWeixin 以 iLink HTTP mock 验证配对、切换 Codex、两轮审批、假 CLI 回复、新建和继续原会话。 |
+
+### 复验与遗留
+
+- 工作树 bin/go-cache、bin/tmp16c 用作 Go 缓存和临时目录，测试进程 PATH 排除无法执行的 WindowsApps 别名。go test ./internal/agent/localagents ./internal/server/api -run "^(TestChat|TestAgentCenter)$" -count=1 -v 通过，见 bin/chat-target.log。
+- go test ./... 有两项失败，TestScreenCapturePrimary 的 Windows BitBlt 失败，TestEndToEndControlPlaneAndDaemon 的同一截屏请求返回 502，见 bin/chat-final.log。仅跳过这两项复跑成功，见 bin/chat-rest.log。git diff --check、go vet ./...、npm.cmd --prefix web run build、node --test web/*.test.mjs（11 项）通过。Linux amd64、CGO_ENABLED=0 的 go build ./... 退出 0，Go 提示用户目录模块元数据缓存写入被拒。
+- 真实 CLI 版本、账号与厂商历史变体、原生审批及托盘交互、微信实号、手机浏览器、执行中设备长断网、Linux 实机及 PostgreSQL 待验。微信全链路模拟使用 Codex，Claude 和 Pi 由设备端协议夹具覆盖。沿用现有版本元数据。
+
 ## wx-chat 个人微信对话 · 2026-12-28（本地模拟通过）
 
 ### 配置与复验
