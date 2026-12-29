@@ -9,6 +9,34 @@ import (
 	"testing"
 )
 
+func TestStandaloneCodex(t *testing.T) {
+	home := t.TempDir()
+	base := filepath.Join(home, ".codex", "packages", "standalone")
+	for _, dir := range []string{filepath.Join(base, "releases", "0.180.0-x86_64-pc-windows-msvc"), filepath.Join(home, "project")} {
+		bin := filepath.Join(dir, "bin", "codex.exe")
+		if err := os.MkdirAll(filepath.Dir(bin), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bin, []byte("fixture"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(base, "current")
+		if err := os.Symlink(dir, link); err != nil {
+			t.Skip(err)
+		}
+		want := bin
+		if filepath.Base(dir) == "project" {
+			want = ""
+		}
+		if got := standaloneCodex(home); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestProbeLayouts(t *testing.T) {
 	for _, platform := range []string{"windows", "linux"} {
 		t.Run(platform, func(t *testing.T) {

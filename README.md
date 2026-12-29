@@ -8,7 +8,7 @@
 
 自托管多设备控制平面 · FreeHand 与经典双引擎 · Computer Use 桌面助手 · 运行中实时引导与排队 · 个人微信协同
 
-[![Release](https://img.shields.io/badge/release-v1.17.0-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
+[![Release](https://img.shields.io/badge/release-v1.17.1-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
 [![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![React](https://img.shields.io/badge/React-19-20232a?style=flat-square&logo=react&logoColor=61dafb)](web/package.json)
 [![Node](https://img.shields.io/badge/Node.js-22+-43853d?style=flat-square&logo=nodedotjs&logoColor=white)](Dockerfile)
@@ -577,6 +577,7 @@ docker compose up -d server
 
 - 选择历史会话后，输入框会使用该会话原来的项目目录。新版执行端默认展示最近 20 条消息，可向前加载；搜索、置顶、别名、归档标记仅影响本站。部分记录仅支持摘要或只读，见 [兼容矩阵](docs/AGENT-MATRIX.md)。
 - 全盘授权的新版执行端可在历史目录填 `*` 跨盘查询；新建会话使用具体的工作目录，默认取设备用户主目录。每轮原生对话仍需设备本机确认，Linux 需图形确认环境。原生对话与网页模型、沙箱会话独立。
+- Windows 支持通过 `~/.codex/packages/standalone/current` 识别独立版 Codex。新建会话请使用 Git 仓库或已受信任的项目目录，保留 CLI 自身的项目安全检查。
 - 浏览消息时向上滚动会暂停自动跟随。点击浮动「回到最新」直接滚到底部并恢复跟随，无需重连。
 
 ### 交互终端（浏览器原生 PTY）
@@ -941,7 +942,7 @@ go test -p 2 ./... -count=1
 
 ### Make 与 Windows 构建脚本
 
-仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.17.0`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
+仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.17.1`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
 
 ```bash
 make web            # 安装前端依赖并构建 web/dist

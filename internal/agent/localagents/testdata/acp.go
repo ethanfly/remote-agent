@@ -48,7 +48,11 @@ func main() {
 			if _, err := os.Stat("wrong-vendor"); err == nil {
 				name = "opencode"
 			}
-			result = msg{"protocolVersion": 1, "agentInfo": msg{"name": name}, "agentCapabilities": msg{"loadSession": true, "sessionCapabilities": caps}}
+			identity := name
+			if name == "valimart" {
+				identity = "Valimart Harness"
+			}
+			result = msg{"protocolVersion": 1, "agentInfo": msg{"name": identity}, "agentCapabilities": msg{"loadSession": true, "sessionCapabilities": caps}}
 		case "session/list":
 			if p["cwd"] != root {
 				return

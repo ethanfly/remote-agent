@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 
 import type { Message, PendingInput, ToolCallRecord } from './types'
 import { api } from './api'
 import { connectEvents } from './events'
-import { batchChunks, combineRows, liveWindow, mergeAssistant } from './stream'
+import { batchChunks, combineRows, liveWindow, mergeAssistant, refreshTail } from './stream'
 import { parseAgentDoneContinued, parsePendingInputs, parsePendingInputsEvent } from './liveInput'
 
 type Setter<T> = Dispatch<SetStateAction<T>>
@@ -26,6 +26,8 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
     let request: AbortController | undefined
     let revision = 0
     let retry = 0
+    let loaded = false
+    let live: Set<string> | undefined
     const drafts = new Map<string, Message>()
     const parts = batchChunks((id, content) => {
       const part = { ...drafts.get(id)!, content }
@@ -47,13 +49,18 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
         if (controller.signal.aborted) return
         if (!cursor && current === revision) setAgentBusy({ active: !!detail.turn_active, label: 'Agent' })
         if (!cursor) setPendingInputs(parsePendingInputs(detail.pending_inputs))
-        setBefore(detail.next_cursor)
-        load.current = () => void refresh(detail.next_cursor)
+        if (cursor || !loaded) {
+          setBefore(detail.next_cursor)
+          load.current = () => void refresh(detail.next_cursor)
+        }
+        const changed = live
+        live = undefined
+        loaded = true
         setMessages(prev => {
           const pending = prev.filter(m => !m.id.startsWith('opt-') || !detail.messages.some(row => row.role === 'user' && row.content === m.content))
-          return combineRows(detail.messages, pending, !!cursor)
+          return changed ? refreshTail(pending, detail.messages, changed) : combineRows(detail.messages, pending, true)
         })
-        setCalls(prev => combineRows(detail.tool_calls, prev, !!cursor))
+        setCalls(prev => changed ? refreshTail(prev, detail.tool_calls, changed) : combineRows(detail.tool_calls, prev, true))
       } catch (err) {
         if (controller.signal.aborted) return
         setError((err as Error).message)
@@ -68,14 +75,20 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
       chunks.cancel()
       drafts.clear()
       const draft = JSON.parse(e.data) as Message | null
-      setMessages(prev => [...prev.filter(m => m.id.startsWith('opt-') && m.session_id === activeSessionId), ...(draft ? [draft] : [])])
-      setCalls([])
-      setBefore('')
+      live = new Set<string>()
+      if (draft) live.add(draft.id)
+      const reconnect = loaded
+      setMessages(prev => {
+        const kept = prev.filter(m => m.session_id === activeSessionId && (reconnect || m.id.startsWith('opt-')))
+        return draft ? mergeAssistant(kept, draft, false) : kept
+      })
+      if (!reconnect) setCalls([])
       void refresh()
     })
     es.addEventListener('assistant_delta', e => {
       revision++
       const part = JSON.parse(e.data) as Message
+      live?.add(part.id)
       if (!drafts.has(part.id)) setAgentBusy(cur => cur.active ? cur : { active: true, label: 'Agent' })
       drafts.set(part.id, part)
       parts.push(part.id, part.content)
@@ -114,6 +127,7 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
     })
     es.addEventListener('message', (e) => {
       const msg = JSON.parse((e as MessageEvent).data) as Message
+      live?.add(msg.id)
       parts.flush()
       if (msg.role === 'tool') return
       setMessages((prev) => {
@@ -132,19 +146,23 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
     })
     es.addEventListener('tool_created', (e) => {
       const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
+      live?.add(tc.id)
       setCalls((prev) => (prev.some((c) => c.id === tc.id) ? prev : liveWindow(prev, [...prev, tc])))
     })
     es.addEventListener('tool_start', (e) => {
       const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
+      live?.add(tc.id)
       setCalls(prev => liveWindow(prev, combineRows(prev, [{ ...tc, output_text: '' }], true)))
     })
     es.addEventListener('tool_chunk', (e) => {
       const ch = JSON.parse((e as MessageEvent).data) as { call_id: string; data: string }
+      live?.add(ch.call_id)
       chunks.push(ch.call_id, ch.data)
     })
     es.addEventListener('tool_done', e => {
       chunks.flush()
       const tc = JSON.parse(e.data) as ToolCallRecord
+      live?.add(tc.id)
       setCalls(prev => liveWindow(prev, combineRows(prev, [tc], true)))
     })
     return () => {

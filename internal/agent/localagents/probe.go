@@ -172,6 +172,22 @@ func npmEntries(id Provider, platform, home string, dirs []string) []string {
 	return paths
 }
 
+// Official standalone installs point bin and current through Windows junctions.
+// Pin the resolved executable to a direct child of the user's releases tree;
+// keep the normal symlink checks on the actual path passed to the process.
+func standaloneCodex(home string) string {
+	base := filepath.Join(home, ".codex", "packages", "standalone")
+	target, err := os.Readlink(filepath.Join(base, "current"))
+	if err != nil || !filepath.IsAbs(target) || filepath.Clean(target) != target || !strings.EqualFold(filepath.Dir(target), filepath.Join(base, "releases")) {
+		return ""
+	}
+	path := filepath.Join(target, "bin", "codex.exe")
+	if !trustedFile(path, true) {
+		return ""
+	}
+	return path
+}
+
 func scan(ctx context.Context, platform, home string, system []string, check func(context.Context, string) string) ([]Card, error) {
 	var cards []Card
 	for _, d := range Catalog() {
@@ -195,6 +211,11 @@ func scan(ctx context.Context, platform, home string, system []string, check fun
 			}
 			if d.WindowsCLI != "" {
 				paths = append(paths, filepath.Join(local, d.WindowsCLI))
+			}
+			if d.ID == Codex {
+				if path := standaloneCodex(home); path != "" {
+					paths = append(paths, path)
+				}
 			}
 			app := map[Provider]string{Codex: "Codex", Claude: "Claude", OpenCode: "OpenCode", Antigravity: "Antigravity", Valimart: d.Label}[d.ID]
 			if app != "" {

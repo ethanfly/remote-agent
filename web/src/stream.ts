@@ -28,6 +28,16 @@ export function liveWindow<T>(previous: T[], next: T[]) {
   return next.slice(-Math.max(300, previous.length))
 }
 
+// A new SSE snapshot replaces the live tail. Keep older pages mounted, and
+// prefer events received while the corresponding HTTP request was in flight.
+export function refreshTail<T extends { id: string; created_at: number }>(previous: T[], page: T[], live: Set<string>) {
+  const rows = new Map(previous.map(row => [row.id, row]))
+  for (const row of page) {
+    if (!live.has(row.id) || !rows.has(row.id)) rows.set(row.id, row)
+  }
+  return Array.from(rows.values()).sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+}
+
 export function batchChunks(consume: (id: string, text: string) => void) {
   const pending = new Map<string, string>()
   let timer: ReturnType<typeof setTimeout> | undefined

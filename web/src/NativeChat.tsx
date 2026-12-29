@@ -98,6 +98,7 @@ export function NativeChat({ device, provider, root, id, label, readOnly, disabl
     <VirtualList rows={rows} session={slot} header={header} empty={!rows.length && <div className="native-empty">
       <h3>{id ? '暂无可展示的正文' : `与 ${label} 开始对话`}</h3>
       <p>{readOnly || '请选择历史会话，或确认工作目录后发送第一条消息。'}</p>
+      {!readOnly && !id && provider === 'codex' && <p>Codex 建议使用设备上的 Git 仓库或已受信任的项目目录。</p>}
       {!readOnly && <p>请在设备上登录 CLI。原生 Agent 可调用本机工具，每轮需在设备上确认。</p>}
     </div>} renderRow={({ data }) => data.Role === 'user' ? <div className="chat-row chat-row-user"><div className="msg-bubble msg-user">{data.Text}</div></div>
       : <div className="chat-row"><div className="msg-assistant-wrap"><div className="msg-author">{label}</div><div className="msg-bubble msg-assistant"><Markdown text={data.Text} /></div></div></div>}>

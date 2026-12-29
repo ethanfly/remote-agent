@@ -20,7 +20,7 @@ test('用量未知、零命中和供应商缓存字段', () => {
   assert.match(usageText({prompt_cache_hit_tokens: 4}), /缓存命中 4/)
 })
 
-import { batchChunks, combineRows } from './src/stream.ts'
+import { batchChunks, combineRows, refreshTail } from './src/stream.ts'
 import { connectEvents } from './src/events.ts'
 
 test('按 ID 合并页面，保留最新状态并限制缓存', () => {
@@ -33,6 +33,17 @@ test('按 ID 合并页面，保留最新状态并限制缓存', () => {
   assert.equal(older.length, 330)
   assert.equal(older.at(-1).id, '329')
   assert.equal(older.at(-1).status, 'done')
+})
+
+test('重连时保留已加载页面，补齐终稿，优先采用请求期间的事件', () => {
+  const history = Array.from({ length: 350 }, (_, i) => ({ id: String(i), created_at: i }))
+  const page = [{ id: '348', created_at: 348, content: '终稿' }, { id: '349', created_at: 349, content: '过时' }, { id: '350', created_at: 350 }]
+  const rows = refreshTail(history, page, new Set(['349']))
+  assert.equal(rows.length, 351)
+  assert.equal(rows[0], history[0])
+  assert.equal(rows[348].content, '终稿')
+  assert.equal(rows[349], history[349])
+  assert.equal(rows[350], page[2])
 })
 
 test('75ms 分片合并、终稿刷新与取消', async () => {

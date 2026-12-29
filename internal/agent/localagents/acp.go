@@ -140,7 +140,7 @@ func (q Chat) acp(ctx context.Context, program string, prev Summary, emit func(s
 	}()
 	init, err := c.call("initialize", object{"protocolVersion": 1, "clientCapabilities": object{}})
 	agent := strings.ToLower(str(field(init, "agentInfo"), "name"))
-	identity := agent == string(q.Provider) || q.Provider == Antigravity && (agent == "agy" || agent == "antigravity cli") || q.Provider == Valimart && (agent == "valimart-harness" || agent == "Valimart Harness")
+	identity := agent == string(q.Provider) || q.Provider == Antigravity && (agent == "agy" || agent == "antigravity cli") || q.Provider == Valimart && (agent == "valimart-harness" || agent == "valimart harness")
 	if err != nil || init["protocolVersion"] != float64(1) || !identity {
 		return Answer{}, chatDenied
 	}
