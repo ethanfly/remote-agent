@@ -278,6 +278,9 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Get("/sessions", s.handleListSessions)
 			pr.Post("/sessions", s.handleCreateSession)
 			pr.Get("/sessions/{id}", s.handleGetSession)
+			// Sandbox-generated deliverables live in the bind-mounted workspace directory;
+			// stream them directly from the host without touching the container.
+			pr.Get("/sessions/{id}/sandbox-file", s.handleSandboxFileDownload)
 			pr.Get("/chat/input-prefs", s.handleChatInputPrefs)
 			pr.Put("/chat/input-prefs", s.handleChatInputPrefs)
 			pr.Delete("/sessions/{id}/pending-inputs/{inputID}", s.handleCancelPendingInput)

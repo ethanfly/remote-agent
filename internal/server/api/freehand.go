@@ -3,7 +3,11 @@ package api
 import (
 	"errors"
 	"io"
+	"mime"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -11,6 +15,60 @@ import (
 	"github.com/ethanfly/remote-agent/internal/server/agent"
 	"github.com/ethanfly/remote-agent/internal/store"
 )
+
+func (s *Server) handleSandboxFileDownload(w http.ResponseWriter, r *http.Request) {
+	cs, _, _, ok := s.loadSessionAccess(w, r, chi.URLParam(r, "id"))
+	if !ok {
+		return
+	}
+	p := r.URL.Query().Get("path")
+	if len(p) > 2048 {
+		writeError(w, http.StatusBadRequest, "文件路径过长")
+		return
+	}
+	abs, err := s.coord.ResolveFreeHandWorkspaceFile(cs.ID, p)
+	if err != nil {
+		code := http.StatusBadRequest
+		if strings.Contains(err.Error(), "未找到该文件") {
+			code = http.StatusNotFound
+		}
+		writeError(w, code, err.Error())
+		return
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "文件不可读")
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		writeError(w, http.StatusBadRequest, "目标不是有效文件")
+		return
+	}
+	name := filepath.Base(abs)
+	ext := strings.ToLower(filepath.Ext(name))
+	ctype := mime.TypeByExtension(ext)
+	if ctype == "" {
+		ctype = "application/octet-stream"
+	}
+	inline := r.URL.Query().Get("inline") == "1"
+	switch ctype {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp":
+		// Safe to render inline inside <img>.
+	default:
+		inline = false
+	}
+	disp := "attachment"
+	if inline {
+		disp = "inline"
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("Content-Disposition", disp+`; filename="sandbox-file"; filename*=UTF-8''`+url.PathEscape(name))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, no-store")
+	http.ServeContent(w, r, name, st.ModTime(), f)
+}
 
 // handleFreeHandInternalExec is called by the Python bridge sidecar (authenticated with bridge key).
 func (s *Server) handleFreeHandInternalExec(w http.ResponseWriter, r *http.Request) {

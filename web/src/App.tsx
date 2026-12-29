@@ -1,6 +1,8 @@
 import { chooseRestoredId, chooseRestoredModel, readUiPrefs, writeUiPrefs } from './uiState'
 import { applySessionRunning, mergeSessionList, readSessionRunning, recordSessionRunning, type SessionRunningOverride } from './sessionStatus'
 import { analysisDraft } from './terminalSelection'
+import { RemoteFileContext, RemoteExtraFiles } from './RemoteFileCards'
+import { extractRemoteFileRefs } from './deviceFiles'
 import { AgentCenter } from './AgentCenter'
 import { Projects } from './Projects'
 import { Choice, choiceItems } from './Choice'
@@ -2029,7 +2031,15 @@ function ConsoleView({
                         )}
                       </div>
                       <div className="msg-bubble msg-assistant">
-                        <Markdown text={m.content} />
+                        <RemoteFileContext.Provider value={{
+                          deviceId: activeSession?.device_id || device?.id,
+                          sessionId: m.session_id || activeSessionId,
+                          target: targetChoice,
+                          flash,
+                        }}>
+                          <Markdown text={m.content} />
+                          <RemoteExtraFiles refs={extractRemoteFileRefs(m.content, { sessionTarget: targetChoice }).extra} />
+                        </RemoteFileContext.Provider>
                         {m.trace?.Context && <small style={{ overflowWrap: 'anywhere' }}>{m.trace.Context}</small>}
                         {m.trace && !m.trace.Command && <details style={{ overflowWrap: 'anywhere', fontSize: 12 }}>
                           <summary>本步 {m.trace.TotalMS} ms · 首字 {m.trace.FirstMS == null ? '—' : m.trace.FirstMS + ' ms'} · 请求详情</summary>

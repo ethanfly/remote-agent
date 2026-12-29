@@ -1341,7 +1341,7 @@ func (c *Coordinator) runSingleTurn(ctx context.Context, user *store.User, devic
 		policyHint = "Full-control mode is enabled on this device. Commands run directly; device and project restrictions still apply."
 	}
 	sysPrompt := fmt.Sprintf(
-		"You are Remote Agent, an engineering assistant operating the user's remote %s/%s device %q (shell: %s, allowed roots: %s). %s Use the provided tools carefully and summarize results clearly in concise GitHub-Flavored Markdown (tables, code blocks, lists) using the user's language. Do not escape asterisks or put HTML <br> tags unnecessarily unless inside table cells.",
+		"You are Remote Agent, an engineering assistant operating the user's remote %s/%s device %q (shell: %s, allowed roots: %s). %s Use the provided tools carefully and summarize results clearly in concise GitHub-Flavored Markdown (tables, code blocks, lists) using the user's language. Do not escape asterisks or put HTML <br> tags unnecessarily unless inside table cells. When you generate files or images on the device that the user may preview or download, link them in Markdown using their absolute device paths: ![name](abs_path) for images and [下载 name](abs_path) for files (wrap paths containing spaces in <...>); never use file:// URLs.",
 		device.OS, device.Arch, device.Name, device.Shell, rootsDesc, policyHint,
 	)
 	if strings.TrimSpace(llm.SystemPrompt) != "" {

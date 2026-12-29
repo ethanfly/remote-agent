@@ -8,7 +8,7 @@
 
 自托管多设备控制平面 · FreeHand 与经典双引擎 · Computer Use 桌面助手 · 运行中实时引导与排队 · 个人微信协同
 
-[![Release](https://img.shields.io/badge/release-v1.16.0-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
+[![Release](https://img.shields.io/badge/release-v1.16.1-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
 [![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![React](https://img.shields.io/badge/React-19-20232a?style=flat-square&logo=react&logoColor=61dafb)](web/package.json)
 [![Node](https://img.shields.io/badge/Node.js-22+-43853d?style=flat-square&logo=nodedotjs&logoColor=white)](Dockerfile)
@@ -561,6 +561,11 @@ docker compose up -d server
 - **集中「选项」面板**：点击「选项」弹出设置面板。桌面端浮在输入框正上方，手机端（≤680px）变为带遮罩与安全区留白的底部抽屉；点击遮罩、按 `Escape` 或点「完成」关闭。所有下拉仍使用项目自带 `Choice` 组件（禁用原生 `<select>`）。
   - 面板内集中了：**主模型**（项目会话模型跟随项目设置）、**运行中发送方式**（`引导对话` / `排队执行`，自动保存到账号）、**Agent 引擎**、**bash 执行位置**（仅未运行的空闲会话可修改，运行中禁用切换）、**本次备用模型**（启用后发送时需确认上下文共享）以及 **文件 / 图片上传** 入口。
 - **附件**：点击工具栏回形针或选项面板内的「文件 / 图片」按钮上传，也可以直接在输入框 `Ctrl+V` 粘贴截图，或拖拽文件到窗口。单文件最大 **20 MB**（推送下发上限 20 MB），单张图片最大 **12 MB**。文本类文件会在服务端提取预览文本注入模型上下文（开启设备推送时全文内联上限 120 KB）；图片按 JPEG 缩略图以多模态内容发送给支持视觉的模型，同时原图也会落盘到执行环境。
+- **AI 生成的文件 / 图片直接预览与下载（无需手动进文件管理找路径）**：
+  - 模型回复中用 `![说明](绝对路径)` 引用的设备或沙箱图片会直接渲染为**内联缩略图卡片**，点击可打开大图灯箱（支持 `Esc` 关闭、新窗口打开），点「下载原图」直接保存到当前浏览器所在电脑（中文文件名原样保留）。
+  - 模型用 `[名称](绝对路径)` 链接或正文反引号 / 裸写的绝对路径（如 `` `/root/xxx.png` ``、`D:\out\report.pdf`）提到的产出文件，会自动渲染为**文件卡片**（或图片缩略图）显示在回复内/末尾，提供「预览」与「下载」按钮；文本类文件（CSV/MD/JSON/代码/日志等）支持在线查看文本预览，已用链接内嵌过的路径不会重复出现在末尾列表。
+  - 兼容 `file://` URL、URL 百分号编码、尖括号包裹的空格路径以及 Windows 反斜杠路径；常见图片/压缩包/音视频/Office 文档/PDF 等扩展名的裸路径也会自动识别。
+  - **底层通道与权限**：远程设备文件复用受管工具 `fs.read_base64` 分块读取（单块 768 KB，预览上限 20 MB、下载上限 512 MB），完全遵循设备目录白名单、审批策略与操作审计；FreeHand 沙箱文件由服务端新增接口 `GET /api/v1/sessions/{id}/sandbox-file?path=...` 直接流式返回（无需 `docker exec`，严格限制在当前会话宿主挂载目录 `/fhdata/workspace/<session_id>/` 内，拦截 `..` 目录穿越和指向工作区外的软链接，支持 `?inline=1` 内联安全图片预览，其余类型强制 attachment 下载防 XSS）。提示词已同步要求模型生成产物时保存到工作目录并用绝对路径 Markdown 链接引用（不再使用 `file://`）。
 - **附件真正写入执行环境（Windows / Linux / 沙箱通用）**：
   - **远程设备目标**（经典引擎与 FreeHand 一致，含 FreeHand 运行中的 `steer` 插话）：附件统一通过受管工具 `fs.write_base64` 写入设备执行目录下的 `remote-agent-uploads/<附件ID前12位>-<安全文件名>`（默认根目录为设备默认工作目录；项目会话自动映射到项目根目录，天然落在目录白名单内），返回解析后的**绝对路径**。不再使用写死 `%USERPROFILE%` 的 PowerShell base64 脚本（旧方式在 Linux 必败、非 `*` 白名单被拒、图片失败静默）。≤1.8 MB 单块原子写入，更大文件先分块写入 `.part` 再 `fs.rename` 原子改名（单块 base64 后约 2.35 MB，低于客户端 2 MB 追加限制与 4 MB WebSocket 帧上限），中途失败自动清理残留 `.part`。全程走设备目录白名单、审批策略与审计（`full_control` 且开启写入自动放行时立即落盘）。
   - **沙箱目标**（FreeHand `bash_target=sandbox`）：bash 实际在服务端 Docker 沙箱容器中执行，与远程设备文件系统不互通。附件由服务端原子写入会话宿主工作目录 `remote-agent-uploads/`，该目录已挂载到容器的 `/fhdata/workspace/<session_id>`，因此**无需启动容器或 `docker exec`** 即可落盘，直接把容器内绝对路径 `/fhdata/workspace/<session_id>/remote-agent-uploads/<安全文件名>` 告知模型。
@@ -928,7 +933,7 @@ go test -p 2 ./... -count=1
 
 ### Make 与 Windows 构建脚本
 
-仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.16.0`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
+仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.16.1`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
 
 ```bash
 make web            # 安装前端依赖并构建 web/dist

@@ -403,7 +403,7 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 
 	var envNote strings.Builder
 	if target == TargetSandbox {
-		envNote.WriteString("The sandbox has bash, coreutils and python3 preinstalled. Files on the user's remote device are not visible inside the sandbox.")
+		envNote.WriteString("The sandbox has bash, coreutils and python3 preinstalled. Files on the user's remote device are not visible inside the sandbox. Save all user-requested deliverables (images, archives, documents, reports) inside the current working directory /fhdata/workspace/" + session.ID + "/ (never only in /tmp or container-internal paths), then link them in your final answer with their exact container absolute path using Markdown: ![name](/fhdata/workspace/...) for images and [下载 name](/fhdata/workspace/...) for files. Do not use file:// URLs.")
 		if os.Getenv("FREEHAND_SANDBOX_NETWORK") != "bridge" {
 			envNote.WriteString(" This sandbox has no external network access.")
 		}
@@ -411,6 +411,9 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 		envNote.WriteString("Important shell syntax rules for this device: commands run on Windows via PowerShell/pwsh. Write PowerShell syntax (e.g. Get-ChildItem, Select-String, Get-Content, Test-Path), NOT bash syntax. Avoid bash-only operators and quoting. On PowerShell 5 `curl` is an alias — always call `curl.exe` for HTTP requests.")
 	} else {
 		envNote.WriteString("The remote target device is a Unix-like system; run POSIX sh/bash compatible commands.")
+	}
+	if target != TargetSandbox {
+		envNote.WriteString(" When you generate files or images on the remote device that the user should preview or download, always give their absolute device paths in Markdown links in your final answer: ![name](abs_path) for images and [下载 name](abs_path) for files (use <...> around paths containing spaces). Never use file:// URLs.")
 	}
 	if policy.FullControl && target == TargetDevice {
 		envNote.WriteString(" This device is in full-control mode (commands run directly without per-command prompts).")

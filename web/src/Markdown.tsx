@@ -1,5 +1,7 @@
 import React, { useState } from 'react'
 import { IconCheck, IconCopy } from './Icons'
+import { matchMarkdownImageAt, matchMarkdownLinkAt } from './deviceFiles'
+import { RemoteInlineRef } from './RemoteFileCards'
 
 type Align = 'left' | 'center' | 'right' | undefined
 
@@ -75,35 +77,45 @@ function renderInline(text: string, keyPrefix = 'i'): React.ReactNode[] {
       continue
     }
 
-    // 4. Images ![alt](url)
+    // 4. Images ![alt](url) — remote device/sandbox paths render preview cards
     if (ch === '!' && text[i + 1] === '[') {
-      const m = text.slice(i).match(/^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/)
-      if (m) {
-        const href = safeURL(m[2])
+      const im = matchMarkdownImageAt(text.slice(i))
+      if (im) {
+        const href = safeURL(im.dest)
+        flush()
         if (href) {
-          flush()
           out.push(
             <img
               key={`${keyPrefix}-img-${k++}`}
               src={href}
-              alt={unescapeMD(m[1])}
+              alt={unescapeMD(im.alt)}
               className="md-img"
               loading="lazy"
             />
           )
-          i += m[0].length
-          continue
+        } else {
+          out.push(
+            <RemoteInlineRef
+              key={`${keyPrefix}-rimg-${k++}`}
+              raw={im.dest}
+              label={unescapeMD(im.alt)}
+              isImageMarkdown
+              fallback={im.alt || im.dest}
+            />
+          )
         }
+        i += im.length
+        continue
       }
     }
 
-    // 5. Links [label](url)
+    // 5. Links [label](url) — remote device/sandbox paths render file chips
     if (ch === '[') {
-      const m = text.slice(i).match(/^\[((?:\\.|[^\]])+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/)
-      if (m) {
-        const href = safeURL(m[2])
+      const lm = matchMarkdownLinkAt(text.slice(i))
+      if (lm) {
+        const href = safeURL(lm.dest)
+        flush()
         if (href) {
-          flush()
           out.push(
             <a
               key={`${keyPrefix}-a-${k++}`}
@@ -112,12 +124,22 @@ function renderInline(text: string, keyPrefix = 'i'): React.ReactNode[] {
               rel="noopener noreferrer"
               className="md-link"
             >
-              {renderInline(m[1], `${keyPrefix}-al-${k}`)}
+              {renderInline(lm.label, `${keyPrefix}-al-${k}`)}
             </a>
           )
-          i += m[0].length
-          continue
+        } else {
+          out.push(
+            <RemoteInlineRef
+              key={`${keyPrefix}-ra-${k++}`}
+              raw={lm.dest}
+              label={unescapeMD(lm.label)}
+              isImageMarkdown={false}
+              fallback={lm.label}
+            />
+          )
         }
+        i += lm.length
+        continue
       }
     }
 
@@ -607,14 +629,14 @@ function renderBlocks(lines: string[], keyPrefix: string): React.ReactNode[] {
     }
     const pKey = `${keyPrefix}-p-${bk++}`
     blocks.push(
-      <p key={pKey} className="md-p">
+      <div key={pKey} className="md-p">
         {pLines.map((pl, pi) => (
           <React.Fragment key={pi}>
             {pi > 0 && <br />}
             {renderInline(pl.replace(/\s{2,}$/, ''), `${pKey}-${pi}`)}
           </React.Fragment>
         ))}
-      </p>
+      </div>
     )
   }
 
