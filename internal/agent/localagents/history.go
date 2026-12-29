@@ -19,18 +19,22 @@ type HistoryQuery struct {
 	Provider         Provider
 	Device, Root, ID string
 	Offset           int
+	Latest           bool
 }
 type Summary struct {
 	native, path                string
 	ID, Project, Title, Preview string
 	Updated                     int64
 	Archived, Partial           bool
+	ReadOnly                    bool
 }
 type Message struct{ Role, Text string }
 type History struct {
 	Items         []Summary
 	Messages      []Message
 	More, Limited bool
+	Start         int
+	DefaultRoot   string
 }
 
 var hidden = regexp.MustCompile(`(?is)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)|(?:authorization|bearer|cookie|password|passwd|api[_-]?key|access[_-]?key|secret|token|密码|密钥)["']?\s*[:= ]+[^\r\n]*|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]{6,}|[a-z0-9_-]{32,}|://[^/\s]+@|<(?:think|thinking|reasoning)>.*?(?:</(?:think|thinking|reasoning)>|$)`)
@@ -97,6 +101,14 @@ func within(root, p string) bool {
 	return e == nil && filepath.IsLocal(rel) && plainDir(p)
 }
 
+// A wildcard is accepted only for history browsing, never for CLI execution.
+func (r *reader) includes(p string) bool {
+	if r.Root == "*" {
+		return plainDir(p)
+	}
+	return within(r.Root, p)
+}
+
 type reader struct {
 	HistoryQuery
 	History
@@ -124,8 +136,12 @@ func (r *reader) message(s *Summary, role, kind, value string) {
 		return
 	}
 	if len(r.Messages) >= 20 {
-		r.More = true
-		return
+		if !r.Latest {
+			r.More = true
+			return
+		}
+		copy(r.Messages, r.Messages[1:])
+		r.Messages = r.Messages[:19]
 	}
 	if len(value) > 16384 {
 		s.Partial = true
@@ -143,13 +159,16 @@ func ReadHistory(ctx context.Context, q HistoryQuery, roots []string) (History, 
 	}
 	allowed := false
 	for _, root := range roots {
-		if root == "*" && plainDir(q.Root) || filepath.IsAbs(root) && within(root, q.Root) {
+		if root == "*" && (q.Root == "*" || plainDir(q.Root)) || filepath.IsAbs(root) && within(root, q.Root) {
 			allowed = true
 			break
 		}
 	}
 	if !allowed {
 		return History{}, denied
+	}
+	if q.Root == "*" {
+		r.DefaultRoot = home
 	}
 	for _, source := range storage(d) {
 		p := filepath.Join(home, source)
@@ -167,6 +186,14 @@ func ReadHistory(ctx context.Context, q HistoryQuery, roots []string) (History, 
 	}
 	if ctx.Err() != nil || q.ID != "" && len(r.Items) != 1 {
 		return History{}, denied
+	}
+	if q.Latest {
+		r.Start = max(0, r.count-len(r.Messages))
+	} else {
+		r.Start = q.Offset
+	}
+	for i, s := range r.Items {
+		r.Items[i].ReadOnly = s.Partial || s.Archived || (usesACP(q.Provider) && s.path != d.History) || (!usesACP(q.Provider) && !uuid.MatchString(s.native)) || !plainDir(s.Project)
 	}
 	sort.SliceStable(r.Items, func(i, j int) bool { return r.Items[i].Updated > r.Items[j].Updated })
 	return r.History, nil

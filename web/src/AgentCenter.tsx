@@ -1,73 +1,90 @@
 import { useEffect, useState } from 'react'
 import { AgentInstall } from './AgentInstall'
 import { AgentHistory } from './AgentHistory'
+import { Choice } from './Choice'
+import { IconRefresh } from './Icons'
 import { inventoryState } from './inventoryState'
-import { req } from './api'
+import { api, req } from './api'
 import type { Device } from './types'
+import './native.css'
 
-const providers = {
+const providers: Record<string, string> = {
   pi: 'Pi', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode',
   antigravity: 'Antigravity CLI', valimart: 'Valimart Harness',
 }
 type Card = { id: string; cli: boolean; desktop: boolean; version: string; read: boolean; write: boolean }
+type Props = { device: Device; refreshDevices: () => Promise<void>; back: () => void }
 
-export function AgentCenter({ device }: { device: Device }) {
-  const { reason, key } = inventoryState(device)
-  return <details className="workspace-fold" style={{ marginTop: 12 }}>
-    <summary>Agent 中心</summary>
-    <Inventory key={key} device={device} reason={reason} />
-  </details>
+export function AgentCenter(props: Props) {
+  return <Inventory key={inventoryState(props.device).key} {...props} />
 }
 
-function Inventory({ device, reason }: { device: Device; reason: string }) {
-  const id = device.id
-  const [selected, setSelected] = useState<keyof typeof providers>()
+function Inventory({ device, refreshDevices, back }: Props) {
+  const { reason, enabled } = inventoryState(device)
+  const [selected, select] = useState('')
   const [cards, setCards] = useState<Card[]>([])
   const [error, setError] = useState('')
-  const [request, setRequest] = useState<AbortController>()
-  useEffect(() => () => request?.abort(), [request])
-  async function refresh() {
-    setSelected(undefined)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [manage, setManage] = useState(false)
+  const [revision, refresh] = useState(0)
+  const caps = device.capabilities || []
+  const available = cards.filter(c => c.cli || c.desktop || c.read || c.write)
+  const card = available.find(c => c.id === selected) || available.find(c => c.write) || available[0]
+  useEffect(() => {
+    if (reason) return
     const controller = new AbortController()
-    setRequest(controller)
+    setError('')
+    setLoading(true)
+    req<Card[]>(`/api/v1/devices/${encodeURIComponent(device.id)}/agents/probe`, {
+      method: 'POST', signal: controller.signal,
+    }).then(result => {
+      if (!controller.signal.aborted) setCards(result)
+    }).catch(err => {
+      if (!controller.signal.aborted) setError(err.message)
+    }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
+  }, [device.id, reason, revision])
+
+  async function toggle() {
+    if (enabled && !confirm(`停用 ${device.name} 的设备 Agent？会话记录仍保留在设备上。`)) return
+    setSaving(true)
     setError('')
     try {
-      setCards(await req<Card[]>('/api/v1/devices/' + encodeURIComponent(id) + '/agents/probe', {
-        method: 'POST', signal: controller.signal,
-      }))
-    } catch (err) {
-      setCards([])
-      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : '刷新失败')
-    } finally {
-      setRequest(undefined)
-    }
+      await api.updateDevice(device.id, { policy: { ...device.policy, agent_center_owner: enabled ? '' : device.owner_id } })
+      await refreshDevices()
+    } catch (err) { setError((err as Error).message) } finally { setSaving(false) }
   }
-  return <>
-    <div className="row" style={{ flexWrap: 'wrap' }}>
-      <button className="btn" disabled={!!reason || !!request} onClick={refresh}>{request ? '等待审批或探测中…' : '刷新状态'}</button>
-      {request && <button className="btn" onClick={() => request.abort()}>取消</button>}
-      <span role="status">{reason || error}</span>
+  const toggleButton = <button className={`btn btn-sm ${enabled ? '' : 'btn-primary'}`} disabled={saving} onClick={toggle}>{enabled ? '停用设备 Agent' : '启用设备 Agent'}</button>
+  return <section className="console-main native-center">
+    <div className="native-bar">
+      <button className="btn btn-sm" onClick={back}>← AI 对话</button>
+      <strong className="native-device" title={device.name}>{device.name}</strong>
+      {!reason && <>
+        <Choice label="设备 Agent" className="compact" value={card?.id || ''} placeholder="选择 Agent"
+          items={available.map(c => ({ value: c.id, label: providers[c.id], hint: c.version || (c.desktop ? '桌面版' : '本机记录'), badge: c.write ? '可对话' : '只读' }))}
+          onChange={value => { select(value); setManage(false) }} />
+        <button className="btn btn-sm" disabled={loading} title="重新检测已安装的 Agent" onClick={() => refresh(n => n + 1)}><IconRefresh size={14} />刷新</button>
+        <button className="btn btn-sm" aria-expanded={manage} onClick={() => setManage(!manage)}>{manage ? '收起管理' : '管理 Agent'}</button>
+      </>}
     </div>
-    <div style={{ display: 'grid', gap: 8, marginTop: 10, gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%,170px),1fr))' }}>
-      {Object.entries(providers).map(([key, label]) => {
-        const card = cards.find(item => item.id === key)
-        return <article key={key} className="card" style={{ padding: 12 }}>
-          <strong>{label}</strong>
-          {card ? <>
-            <div>{card.version ? 'CLI 就绪 · ' + card.version : card.cli ? 'CLI 版本未验证' : '未检测到 CLI'}</div>
-            <div className="muted">桌面版{card.desktop ? '已检测到' : '未检测到'} · 登录未知</div>
-            <div>会话读取{card.read ? '已检测到记录目录' : '未检测到记录目录'} · 对话{card.write ? '已检测到入口，发送时核验' : '缺少兼容 CLI 或需更新执行端'}</div>
-          </> : <div className="muted">待探测</div>}
-          {!reason && (device.capabilities?.includes('agents.history')
-            ? <button className="btn" onClick={() => setSelected(selected === key ? undefined : key as keyof typeof providers)}>{selected === key ? '收起历史' : device.capabilities?.includes('agents.chat') ? '原生对话与历史' : '历史会话' }</button>
-            : <div>更新执行端后可查看历史</div>)}
-          {!reason && (device.capabilities?.includes('agents.install') && device.capabilities.includes('agents.preview')
-            ? <AgentInstall device={id} provider={key} installed={() => void refresh()} />
-            : <div>更新执行端后可检查安装包</div>)}
-        </article>
-      })}
-    </div>
-    {selected && !reason && <><h4>{providers[selected]} · 历史会话</h4>
-      <AgentHistory canChat={!!device.capabilities?.includes('agents.chat')} key={selected} device={id} provider={selected} roots={device.allowed_roots || []} /></>}
-  </>
+    {error && <div role="alert" className="alert alert-err">{error}</div>}
+    {reason ? <div className="native-empty"><h3>设备 Agent</h3><p>{reason}</p>{toggleButton}</div> : <>
+      {loading && <div className="native-status" role="status">正在检测设备上的 Agent，可能需要审批…</div>}
+      {(manage || (!loading && !card)) && <div className="native-management">
+        <div className="row-between"><strong>{card ? '安装状态与升级' : '暂无可用的 Agent，请检查安装或登录状态'}</strong>{toggleButton}</div>
+        <div className="native-cards">{Object.entries(providers).map(([id, label]) => {
+          const c = cards.find(c => c.id === id)
+          return <article className="card" key={id}>
+            <strong>{label}</strong>
+            <p className="muted">{c?.version ? `CLI ${c.version}` : c?.cli ? 'CLI 版本未验证' : '未检测到 CLI'}{c?.desktop && ' · 桌面版'}{c?.read && ' · 有记录目录'}</p>
+            {caps.includes('agents.install') && caps.includes('agents.preview') && <AgentInstall device={device.id} provider={id} installed={() => refresh(n => n + 1)} />}
+          </article>
+        })}</div>
+      </div>}
+      {card && <div className="console-wrap" style={manage ? { display: 'none' } : undefined}>
+        <AgentHistory key={card.id} device={device} provider={card.id} label={providers[card.id]} canChat={card.write && caps.includes('agents.chat')} />
+      </div>}
+    </>}
+  </section>
 }

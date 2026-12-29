@@ -75,8 +75,9 @@ func (c *Client) handleTerminal(parent context.Context, f proto.Frame) {
 
 func (c *Client) runTerminal(parent, ctx context.Context, link *terminalLink, id string, r proto.TerminalRequest) {
 	s := &c.terminals
+	reason := ""
 	send := func(state string, seq int64, data []byte) bool {
-		frame, err := proto.NewFrame(proto.FrameTerminalEvent, id, "", 0, proto.TerminalEvent{State: state, Session: r.Session, Seq: seq, Data: data})
+		frame, err := proto.NewFrame(proto.FrameTerminalEvent, id, "", 0, proto.TerminalEvent{State: state, Reason: reason, Session: r.Session, Seq: seq, Data: data})
 		return err == nil && ctx.Err() == nil && c.writeFrame(parent, frame) == nil
 	}
 	end := func(reason string) { send(reason, 0, nil) }
@@ -101,6 +102,10 @@ func (c *Client) runTerminal(parent, ctx context.Context, link *terminalLink, id
 		}
 		grant, err := c.confirmTerminal(parent, r.Owner, r.Session, 2*time.Hour, confirm)
 		if err != nil {
+			reason = "policy"
+			if err == errTerminalLimit {
+				reason = "limit"
+			}
 			end("denied")
 			return
 		}
@@ -111,6 +116,7 @@ func (c *Client) runTerminal(parent, ctx context.Context, link *terminalLink, id
 	}
 	control, err := s.attach(r.Owner, r.Session, a.Op == "takeover")
 	if err != nil {
+		reason = "attach"
 		end("denied")
 		return
 	}
@@ -123,12 +129,14 @@ func (c *Client) runTerminal(parent, ctx context.Context, link *terminalLink, id
 	}
 	s.mu.Unlock()
 	if session == nil || control.Err() != nil {
+		reason = "expired"
 		end("denied")
 		return
 	}
 	if a.Op == "open" {
 		console, err = s.startConsole(r.Session, control, a.Cols, a.Rows)
 		if err != nil {
+			reason = "pty"
 			session.cancel()
 			end("denied")
 			return
@@ -185,6 +193,7 @@ func (c *Client) runTerminal(parent, ctx context.Context, link *terminalLink, id
 				if control.Err() != nil {
 					continue
 				}
+				reason = "replay"
 				end("denied")
 				return
 			}

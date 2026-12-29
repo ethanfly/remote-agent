@@ -42,6 +42,7 @@ func (s *Server) handleAgentHistory(w http.ResponseWriter, r *http.Request) {
 		Provider                 localagents.Provider
 		Root, ID, Search, Filter string
 		Offset                   int
+		Latest                   bool
 		Meta                     *historyMeta
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
@@ -51,7 +52,13 @@ func (s *Server) handleAgentHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project := store.Project{Name: "history", Root: in.Root}
-	if _, err := localagents.Lookup(in.Provider); err != nil || !project.Valid(d) || in.Root == "" || len(in.Search) > 256 || in.Offset < 0 || in.Offset > 1000000 || in.ID != "" && (len(in.ID) != 64 || !localagents.ValidSessionID(in.ID)) || in.Meta != nil && (in.ID == "" || len(in.Meta.Alias) > 160) {
+	validScope := func(dev *store.Device) bool {
+		if in.Root == "*" {
+			return len(dev.AllowedRoots) == 1 && dev.AllowedRoots[0] == "*"
+		}
+		return in.Root != "" && project.Valid(dev)
+	}
+	if _, err := localagents.Lookup(in.Provider); err != nil || !validScope(d) || in.Latest && (in.ID == "" || in.Offset != 0) || len(in.Search) > 256 || in.Offset < 0 || in.Offset > 1000000 || in.ID != "" && (len(in.ID) != 64 || !localagents.ValidSessionID(in.ID)) || in.Meta != nil && (in.ID == "" || len(in.Meta.Alias) > 160) {
 		writeError(w, 400, "请检查授权项目和会话参数")
 		return
 	}
@@ -59,7 +66,7 @@ func (s *Server) handleAgentHistory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, "请连接并更新执行端")
 		return
 	}
-	q := localagents.HistoryQuery{Device: d.ID, Provider: in.Provider, Root: in.Root, ID: in.ID, Offset: in.Offset}
+	q := localagents.HistoryQuery{Device: d.ID, Provider: in.Provider, Root: in.Root, ID: in.ID, Offset: in.Offset, Latest: in.Latest}
 	args, _ := json.Marshal(q)
 	rec, err := s.coord.AgentHistory(r.Context(), user, d, args)
 	if err != nil || rec.Status != proto.CallStatusSucceeded {
@@ -67,7 +74,7 @@ func (s *Server) handleAgentHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	latest, err := s.store.GetDeviceByID(r.Context(), d.ID)
-	if err != nil || !authorized(latest) || !project.Valid(latest) {
+	if err != nil || !authorized(latest) || !validScope(latest) {
 		writeError(w, 403, "授权已撤销")
 		return
 	}
@@ -112,5 +119,5 @@ func (s *Server) handleAgentHistory(w http.ResponseWriter, r *http.Request) {
 		items = items[:min(len(items), 20)]
 		page.Messages = nil
 	}
-	writeJSON(w, 200, map[string]any{"Items": items, "More": page.More, "Limited": page.Limited, "Messages": page.Messages})
+	writeJSON(w, 200, map[string]any{"Items": items, "More": page.More, "Limited": page.Limited, "Messages": page.Messages, "Start": page.Start, "DefaultRoot": page.DefaultRoot})
 }

@@ -12,6 +12,7 @@ import (
 )
 
 var errTerminalDenied = errors.New("终端授权已失效或连接已被接管")
+var errTerminalLimit = errors.New("交互终端已达到并发上限")
 
 type terminalSessions struct {
 	links map[string]*terminalLink
@@ -87,8 +88,11 @@ func (c *Client) confirmTerminal(parent context.Context, owner, id string, ttl t
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if generation != s.generation || !eligible() || s.active[id] != nil || len(s.active) >= 4 {
+	if generation != s.generation || !eligible() || s.active[id] != nil {
 		return nil, errTerminalDenied
+	}
+	if len(s.active) >= 4 {
+		return nil, errTerminalLimit
 	}
 	if s.active == nil {
 		s.active = make(map[string]*terminalSession)

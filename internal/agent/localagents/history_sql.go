@@ -74,7 +74,7 @@ func (r *reader) database(p, source string) error {
 		if err = rows.Scan(&id, &s.Project, &s.Title, &t); err != nil {
 			return err
 		}
-		if !ValidSessionID(id) || !within(r.Root, s.Project) {
+		if !ValidSessionID(id) || !r.includes(s.Project) {
 			continue
 		}
 		s.native, s.path = id, source
@@ -177,7 +177,7 @@ func (r *reader) workspace(raw []byte) (string, error) {
 			path = strings.TrimPrefix(path, "/")
 		}
 		path = filepath.FromSlash(path)
-		if !within(r.Root, path) {
+		if !r.includes(path) {
 			return "", os.ErrPermission
 		}
 		projects = append(projects, path)

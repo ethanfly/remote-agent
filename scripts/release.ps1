@@ -4,7 +4,7 @@
 #   .\scripts\release.ps1 -Version 1.9.1 -Publish -ServerUrl https://agent.example.com
 #   .\scripts\release.ps1 -Version 1.9.1 -Publish -ServerUrl $env:RA_SERVER_URL -Cookie $env:RA_SESSION -PushAll
 param(
-    [string]$Version = "1.16.1",
+    [string]$Version = "1.17.0",
     [switch]$SkipTests,
     [string[]]$Platforms = @("windows/amd64", "linux/amd64"),
     [switch]$BuildServer,

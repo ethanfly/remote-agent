@@ -9,6 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"os"
 	"os/exec"
@@ -78,6 +81,24 @@ func (s *Server) goBin() string {
 	return "go"
 }
 
+// The linker overwrites main.Version, so verify the source before stamping it.
+func checkAgentSource(dir, version string) error {
+	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(dir, "cmd", "agentd", "main.go"), nil, 0)
+	if err == nil {
+		if obj := file.Scope.Lookup("Version"); obj != nil && obj.Kind == ast.Var {
+			if decl, ok := obj.Decl.(*ast.ValueSpec); ok && len(decl.Values) == 1 {
+				if lit, ok := decl.Values[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					v, err := strconv.Unquote(lit.Value)
+					if err == nil && v != "" && v == strings.TrimPrefix(version, "v") {
+						return nil
+					}
+				}
+			}
+		}
+	}
+	return fmt.Errorf("构建源码版本与服务端 v%s 不匹配，请先同步 AGENT_BUILD_DIR", version)
+}
+
 func (s *Server) autoBuildPreflight() error {
 	if _, ok := s.loadSigningKey(); !ok {
 		return errors.New("尚未配置签名密钥：请先生成签名密钥，或设置 AGENT_UPDATE_PRIVKEY")
@@ -93,7 +114,7 @@ func (s *Server) autoBuildPreflight() error {
 	if abs, err := exec.LookPath(bin); err != nil || abs == "" {
 		return fmt.Errorf("未找到 Go 编译器：%s（请安装 Go 或设置 GO_BIN）", bin)
 	}
-	return nil
+	return checkAgentSource(dir, s.version)
 }
 
 func parseNumericVersion(v string) ([3]int, bool) {

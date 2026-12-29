@@ -19,7 +19,13 @@ export function combineRows<T extends { id: string }>(older: T[], newer: T[], pa
   const rows = new Map(older.map(row => [row.id, row]))
   for (const row of newer) rows.set(row.id, row)
   const all = Array.from(rows.values())
-  return paging ? all.slice(0, 300) : all.slice(-300)
+  // A manually loaded page must never evict the live tail. Keep the expanded
+  // window until this session closes, bounding automatic stream growth.
+  return paging ? all : all.slice(-300)
+}
+
+export function liveWindow<T>(previous: T[], next: T[]) {
+  return next.slice(-Math.max(300, previous.length))
 }
 
 export function batchChunks(consume: (id: string, text: string) => void) {

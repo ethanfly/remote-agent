@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 
 import type { Message, PendingInput, ToolCallRecord } from './types'
 import { api } from './api'
 import { connectEvents } from './events'
-import { batchChunks, combineRows, mergeAssistant } from './stream'
+import { batchChunks, combineRows, liveWindow, mergeAssistant } from './stream'
 import { parseAgentDoneContinued, parsePendingInputs, parsePendingInputsEvent } from './liveInput'
 
 type Setter<T> = Dispatch<SetStateAction<T>>
@@ -15,7 +15,6 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [pendingInputs, setPendingInputs] = useState<PendingInput[]>([])
-  const [generation, restart] = useState(0)
   const load = useRef<() => void>(() => {})
   useEffect(() => {
     setBefore('')
@@ -31,7 +30,7 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
     const parts = batchChunks((id, content) => {
       const part = { ...drafts.get(id)!, content }
       drafts.delete(id)
-      setMessages(prev => mergeAssistant(prev, part, true).slice(-300))
+      setMessages(prev => liveWindow(prev, mergeAssistant(prev, part, true)))
     })
     const chunks = batchChunks((id, text) => {
       setCalls(prev => prev.map(c => c.id === id ? { ...c, output_text: ((c.output_text || '') + text).slice(-262144) } : c))
@@ -118,7 +117,7 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
       parts.flush()
       if (msg.role === 'tool') return
       setMessages((prev) => {
-        if (msg.role === 'assistant') return mergeAssistant(prev, msg, false).slice(-300)
+        if (msg.role === 'assistant') return liveWindow(prev, mergeAssistant(prev, msg, false))
         if (prev.some((m) => m.id === msg.id)) return prev
         if (msg.role === 'user') {
           const optIdx = prev.findIndex((m) => m.id.startsWith('opt-') && m.content === msg.content)
@@ -128,16 +127,16 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
             return next
           }
         }
-        return [...prev, msg].slice(-300)
+        return liveWindow(prev, [...prev, msg])
       })
     })
     es.addEventListener('tool_created', (e) => {
       const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
-      setCalls((prev) => (prev.some((c) => c.id === tc.id) ? prev : [...prev, tc].slice(-300)))
+      setCalls((prev) => (prev.some((c) => c.id === tc.id) ? prev : liveWindow(prev, [...prev, tc])))
     })
     es.addEventListener('tool_start', (e) => {
       const tc = JSON.parse((e as MessageEvent).data) as ToolCallRecord
-      setCalls(prev => combineRows(prev, [{ ...tc, output_text: '' }]))
+      setCalls(prev => liveWindow(prev, combineRows(prev, [{ ...tc, output_text: '' }], true)))
     })
     es.addEventListener('tool_chunk', (e) => {
       const ch = JSON.parse((e as MessageEvent).data) as { call_id: string; data: string }
@@ -146,7 +145,7 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
     es.addEventListener('tool_done', e => {
       chunks.flush()
       const tc = JSON.parse(e.data) as ToolCallRecord
-      setCalls(prev => combineRows(prev, [tc]))
+      setCalls(prev => liveWindow(prev, combineRows(prev, [tc], true)))
     })
     return () => {
       es.close()
@@ -155,6 +154,6 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
       chunks.cancel()
       parts.cancel()
     }
-  }, [activeSessionId, activeDeviceId, refreshSessions, generation, setMessages, setCalls, setAgentBusy, setMemoryHint])
-  return { generation, status, before, loading, error, pendingInputs, older: () => load.current(), latest: () => restart(n => n + 1) }
+  }, [activeSessionId, activeDeviceId, refreshSessions, setMessages, setCalls, setAgentBusy, setMemoryHint])
+  return { status, before, loading, error, pendingInputs, older: () => load.current() }
 }

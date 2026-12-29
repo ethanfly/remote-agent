@@ -21,22 +21,21 @@ export function ToolOutput({ call, render }: { call: ToolCallRecord; render: (to
   return render(call.tool, text)
 }
 
-// Retain the measured height when expensive Markdown and tool views leave the viewport.
+// Mount on approach, then let the browser skip offscreen layout. Unmounting
+// on every crossing lost expanded tool state and changed the scroll range.
 function VirtualRow({ initial, children, id }: { id: string; initial: boolean; children: () => ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
   const [visible, show] = useState(initial)
-  const height = useRef(120)
   useLayoutEffect(() => {
+    if (visible) return
     const node = ref.current!
     const observer = new IntersectionObserver(entries => {
-      const entry = entries[entries.length - 1]
-      if (!entry.isIntersecting && node.offsetHeight) height.current = node.offsetHeight
-      show(entry.isIntersecting)
-    }, { root: node.closest('.console-scroll'), rootMargin: '600px' })
+      if (entries.some(entry => entry.isIntersecting)) show(true)
+    }, { root: node.closest('.console-scroll'), rootMargin: '1200px' })
     observer.observe(node)
     return () => observer.disconnect()
-  }, [])
-  return <div ref={ref} data-row={id} style={{ height: visible ? undefined : height.current }}>{visible && children()}</div>
+  }, [visible])
+  return <div ref={ref} data-row={id} style={{ height: visible ? undefined : 120 }}>{visible && children()}</div>
 }
 
 export function VirtualList<T extends { data: { id: string } }>({ rows, header, session, empty, renderRow, children }: {
@@ -44,41 +43,60 @@ export function VirtualList<T extends { data: { id: string } }>({ rows, header, 
 }) {
   const root = useRef<HTMLDivElement>(null)
   const follow = useRef(true)
-  const anchor = useRef<{ id: string; offset: number } | null>(null)
+  const [away, setAway] = useState(false)
+  const first = useRef<HTMLElement | null>(null)
+  const jump = () => {
+    const node = root.current!
+    follow.current = true
+    node.scrollTop = node.scrollHeight
+    setAway(false)
+  }
   useLayoutEffect(() => {
     const node = root.current!
-    const remember = () => {
-      const top = node.getBoundingClientRect().top
-      const visible = Array.from(node.querySelectorAll<HTMLElement>('[data-row]')).find(row => row.getBoundingClientRect().bottom > top)
-      anchor.current = visible ? { id: visible.dataset.row!, offset: visible.offsetTop - node.scrollTop } : null
-    }
-    const onScroll = () => {
-      follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 32
-      if (!follow.current) remember()
-    }
-    node.addEventListener('scroll', onScroll, { passive: true })
     follow.current = true
+    setAway(false)
+    const onScroll = () => {
+      follow.current = node.scrollHeight - node.scrollTop - node.clientHeight <= 2
+      setAway(!follow.current)
+    }
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0 && node.scrollTop > 0) follow.current = false
+    }
+    node.addEventListener('wheel', onWheel, { passive: true })
+    node.addEventListener('scroll', onScroll, { passive: true })
     const pin = () => {
-      if (follow.current) node.scrollTop = node.querySelector('[data-row]') ? node.scrollHeight : 0
-      else if (anchor.current) {
-        const row = node.querySelector<HTMLElement>('[data-row="' + CSS.escape(anchor.current.id) + '"]')
-        if (row) node.scrollTop = row.offsetTop - anchor.current.offset
-      }
+      if (follow.current && node.querySelector('[data-row]')) node.scrollTop = node.scrollHeight
     }
     const observer = new ResizeObserver(pin)
+    observer.observe(node)
     observer.observe(node.firstElementChild!)
     pin()
     return () => {
       observer.disconnect()
+      node.removeEventListener('wheel', onWheel)
       node.removeEventListener('scroll', onScroll)
     }
   }, [session])
-  return <div className="console-scroll" ref={root} style={{ overflowAnchor: 'none' }}>
-    <div className="timeline">
-      {header}
-      {empty}
-      {rows.map((row, i) => <VirtualRow key={row.data.id} id={row.data.id} initial={i >= rows.length - 6}>{() => renderRow(row)}</VirtualRow>)}
-      {children}
+  useLayoutEffect(() => {
+    const node = root.current!
+    const next = node.querySelector<HTMLElement>('[data-row]')
+    // At scrollTop=0 the browser suppresses automatic scroll anchoring.
+    if (next && first.current && first.current !== next && node.contains(first.current) && node.scrollTop === 0) {
+      follow.current = false
+      node.scrollTop = first.current.offsetTop - next.offsetTop
+      setAway(true)
+    }
+    first.current = next
+  }, [rows])
+  return <div className="timeline-frame">
+    <div className="console-scroll" ref={root}>
+      <div className="timeline">
+        {header}
+        {empty}
+        {rows.map((row, i) => <VirtualRow key={row.data.id} id={row.data.id} initial={i >= rows.length - 10}>{() => renderRow(row)}</VirtualRow>)}
+        {children}
+      </div>
     </div>
+    {away && <button className="btn jump-latest" onClick={jump}><span aria-hidden>↓</span> 回到最新</button>}
   </div>
 }

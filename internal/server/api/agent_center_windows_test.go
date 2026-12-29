@@ -306,6 +306,7 @@ func TestAgentCenter(t *testing.T) {
 	var page struct {
 		Items    []struct{ ID string }
 		Messages []any
+		Start    int
 		More     bool
 	}
 	raw := history(ownerAuth.Token, 200)
@@ -320,6 +321,12 @@ func TestAgentCenter(t *testing.T) {
 	}
 	history(ownerAuth.Token, 200) // replaying the same metadata is idempotent
 	delete(query, "Meta")
+	query["Latest"] = true
+	raw = history(ownerAuth.Token, 200)
+	if json.Unmarshal([]byte(raw), &page) != nil || len(page.Messages) != 20 || page.More || page.Start != 1 {
+		t.Fatal(raw)
+	}
+	delete(query, "Latest")
 	query["Offset"] = 20
 	raw = history(ownerAuth.Token, 200)
 	if json.Unmarshal([]byte(raw), &page) != nil || len(page.Messages) != 1 || page.More {

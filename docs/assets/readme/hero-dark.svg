@@ -55,7 +55,7 @@
     <circle cx="462" cy="72" r="3.5" fill="#6FD39B">
       <animate attributeName="opacity" values="1;0.35;1" dur="2s" repeatCount="indefinite"/>
     </circle>
-    <text x="472" y="76" font-size="12.5" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" font-weight="600" fill="#6FD39B">v1.16.1</text>
+    <text x="472" y="76" font-size="12.5" font-family="ui-monospace,'SFMono-Regular','Cascadia Code',Consolas,'Liberation Mono',monospace" font-weight="600" fill="#6FD39B">v1.17.0</text>
     <text x="48" y="153" font-size="25" font-weight="700" fill="#F4F3EF">把整台电脑，装进你的浏览器</text>
     <text x="48" y="184" font-size="14" fill="#A6A39B">自托管多设备控制平面 · Computer Use · FreeHand 引擎</text>
     

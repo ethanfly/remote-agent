@@ -30,10 +30,16 @@ type TabControls = {
   paste: () => void
 }
 
-const shellNameFor = (os?: string) => (os === 'windows' ? 'PowerShell' : os === 'linux' ? 'bash' : 'Shell')
+const shellNameFor = (os?: string) => (os === 'windows' ? 'cmd.exe' : os === 'linux' ? 'sh' : 'Shell')
+
+const deniedReasons: Record<string, string> = {
+  limit: '已达到 4 个终端上限，请先关闭不用的会话',
+  pty: '设备无法启动终端，请检查系统 PTY 支持、Shell 和用户主目录',
+  attach: '终端已失效或正在其他窗口使用', expired: '终端已失效，请重新连接', replay: '恢复输出失败，请重新连接',
+}
 
 const finishedText: Record<string, (requireLocal: boolean) => string> = {
-  denied: r => (r ? '本机拒绝或授权不可用' : '连接被拒绝（请检查设备权限策略）'),
+  denied: r => (r ? '本机拒绝或授权不可用' : '设备拒绝连接，请检查执行端版本与本机目录授权'),
   revoked: () => '会话已主动结束',
   expired: () => '会话已到期结束',
   ended: () => '远端 Shell 已退出',
@@ -229,7 +235,8 @@ function TerminalTab({ device, deviceOS, requireLocal = false, analyze, active, 
           stopped = true
           const isTaken = event.State === 'taken'
           setTaken(isTaken)
-          change(finishedText[event.State](requireLocal), false, isTaken ? 'busy' : 'down')
+          const reason = event.State === 'denied' && Object.hasOwn(deniedReasons, event.Reason) ? deniedReasons[event.Reason] : ''
+          change(reason || finishedText[event.State](requireLocal), false, isTaken ? 'busy' : 'down')
           socket = undefined
           ws.close()
         }

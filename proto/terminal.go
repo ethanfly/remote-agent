@@ -48,6 +48,7 @@ type TerminalRequest struct {
 
 type TerminalEvent struct {
 	State   string
+	Reason  string `json:",omitempty"`
 	Session string `json:",omitempty"`
 	Seq     int64  `json:",omitempty"`
 	Data    []byte `json:",omitempty"`

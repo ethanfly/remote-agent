@@ -783,6 +783,7 @@ export default function App() {
             setMessages={setMessages}
             memoryHint={memoryHint}
             refreshSessions={() => refreshSessions(activeDeviceId)}
+            refreshDevices={refreshDevices}
             onAutoCreatedSession={(id) => { autoCreatedSessionRef.current = id }}
             onSessionUpdated={(updated) => setSessions((prev) => prev.map((s) => (s.id === updated.id ? { ...updated, running: s.running } : s)))}
             onDeleteSession={handleDeleteSession}
@@ -1151,6 +1152,7 @@ function ConsoleView({
   setMessages,
   memoryHint,
   refreshSessions,
+  refreshDevices,
   onAutoCreatedSession,
   onSessionUpdated,
   onDeleteSession,
@@ -1177,6 +1179,7 @@ function ConsoleView({
   setMessages: React.Dispatch<React.SetStateAction<Message[]>>
   memoryHint: string
   refreshSessions: () => Promise<void>
+  refreshDevices: () => Promise<void>
   onAutoCreatedSession: (id: string) => void
   onSessionUpdated: (cs: ChatSession) => void
   onDeleteSession: (sid: string) => Promise<void>
@@ -1193,6 +1196,7 @@ function ConsoleView({
   const freehandEnabled = !!fhStatus?.enabled
   const defaultEngine = freehandEnabled && fhStatus?.default_engine !== 'classic' ? 'freehand' : 'classic'
   const [mode, setMode] = useState<'chat' | 'tool'>(hasLLM ? 'chat' : 'tool')
+  const [native, setNative] = useState(false)
   const [draftConfig, setDraftConfig] = useState<{engine: 'classic' | 'freehand'; target: 'device' | 'sandbox'}>()
   const [savingConfig, setSavingConfig] = useState(false)
   const storedEngine = activeSessionId ? activeSession?.agent_engine : draftConfig?.engine
@@ -1369,7 +1373,7 @@ function ConsoleView({
     resize()
     window.addEventListener('resize', resize)
     return () => window.removeEventListener('resize', resize)
-  }, [prompt, mode, device?.name, device?.status, engineChoice, targetChoice])
+  }, [prompt, mode, native, device?.name, device?.status, engineChoice, targetChoice])
 
   const doUpload = useCallback(async (localId: string, file: File) => {
     setPendingAtts((prev) =>
@@ -1482,7 +1486,7 @@ function ConsoleView({
   }, [device, refreshSessions, setActiveSessionId, flash, project, activeSessionId, engineChoice, targetChoice])
 
   useEffect(() => {
-    if (!device) return
+    if (!device || native) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'n' && e.key !== 'N') return
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
@@ -1495,7 +1499,7 @@ function ConsoleView({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [device, createNewSession])
+  }, [device, createNewSession, native])
 
   const lastAssistantId = useMemo(() => {
     for (let i = timeline.length - 1; i >= 0; i--) {
@@ -1770,7 +1774,7 @@ function ConsoleView({
 
   const terminalReason = project || !device.policy?.full_control || device.allowed_roots?.length !== 1 || device.allowed_roots[0] !== '*'
     ? '受限工作区已禁用交互终端' : device.paused ? '设备已暂停' : device.status !== 'online' ? '设备离线'
-    : !device.capabilities?.includes('terminal.v1') ? '设备不支持交互终端' : ''
+    : !device.capabilities?.includes('terminal.v1') ? '执行端未上报终端能力，请确认本机 allowed_roots 为 ["*"] 并更新、重启执行端' : ''
   const modelItems = models.map(m => ({ value: m.id, label: m.name, hint: [m.endpoint_name || m.provider, m.model].join(' · '), badge: m.is_default ? '默认' : undefined }))
   const selectedModelLabel = models.find(m => m.id === selectedModelId)?.name || meta?.llm_model || (models.length ? models[0].name : '默认模型')
   const composerSummaryText = [
@@ -1781,6 +1785,10 @@ function ConsoleView({
   const targetReady = device.status !== 'revoked' && (sandboxSelected || (device.status === 'online' && !device.paused))
   const canSend = !(agentBusy.active ? (device?.my_role === 'viewer' || Boolean(activeSessionId && !activeSession)) : configLocked)
     && !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && targetReady
+
+  if (native && device.owner_id === userId) {
+    return <AgentCenter device={device} refreshDevices={refreshDevices} back={() => setNative(false)} />
+  }
 
   return (
     <div
@@ -1887,6 +1895,9 @@ function ConsoleView({
           </div>
 
           <div className="session-actions">
+          {device.owner_id === userId && <button className="btn btn-sm" onClick={() => setNative(true)} title="选择设备已安装的 Agent、管理和续聊">
+            <IconCpu size={14} /> 设备 Agent
+          </button>}
           <Projects key={device.id} device={device} sessions={allSessions} active={project} models={models}
             select={setActiveSessionId} refresh={refreshSessions} fail={message => flash(message, 'err')}
             prepare={command => { setMode('tool'); setTool('shell.exec'); setCmd(command) }} />
@@ -1924,11 +1935,10 @@ function ConsoleView({
         </div>
 
         {/* Timeline */}
-        <VirtualList key={history.generation} session={activeSessionId} rows={timeline} header={activeSessionId && (
-          <div className="row-between muted">
+        <VirtualList key={activeSessionId} session={activeSessionId} rows={timeline} header={activeSessionId && (
+          <div className="row-between muted" style={{ minHeight: 30 }}>
             <span>{history.status} {history.error}</span>
             {history.before && <button className="btn btn-sm" disabled={history.loading} onClick={history.older}>加载更早记录</button>}
-            <button className="btn btn-sm" disabled={history.loading} onClick={history.latest}>回到最新</button>
           </div>
         )} empty={<>
             {timeline.length === 0 && (
@@ -3180,7 +3190,6 @@ function DevicesView({
                 </div>
               )}
 
-              {d.owner_id === userId && <AgentCenter key={d.id} device={d} />}
               {d.policy?.full_control && (
                 <div style={{ marginTop: 10 }}>
                   <span className="pill pill-critical">完全控制已开启 · 危险操作免授权</span>
@@ -3935,10 +3944,6 @@ function DeviceSettingsModal({
             </div>
             <input type="checkbox" checked={Boolean(policy.screen_capture_owner_only)} onChange={(e) => setPolicy({ ...policy, screen_capture_owner_only: e.target.checked })} />
           </label>
-          {isOwner && <label className="toggle">
-            <div>启用 Agent 中心<div className="muted">仅设备所有者可刷新本机安装状态和 CLI 版本</div></div>
-            <input type="checkbox" checked={policy.agent_center_owner === device.owner_id} onChange={e => setPolicy({ ...policy, agent_center_owner: e.target.checked ? device.owner_id : '' })} />
-          </label>}
           <label className="toggle">
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}><IconMouse size={14} /> 允许远程键鼠控制（allow_remote_input）</div>

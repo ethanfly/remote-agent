@@ -45,6 +45,7 @@ func (r *reader) files(base, source string) error {
 			r.Items = append(r.Items, candidate.Items...)
 			if r.ID != "" {
 				r.Messages = candidate.Messages
+				r.count = candidate.count
 				r.More = candidate.More
 			}
 		}
@@ -113,7 +114,7 @@ func (r *reader) readFile(path, source string) error {
 			}
 		}
 		if cwd != "" && cwd != s.Project {
-			if s.Project != "" || !within(r.Root, cwd) {
+			if s.Project != "" || !r.includes(cwd) {
 				return nil
 			}
 			s.Project = cwd

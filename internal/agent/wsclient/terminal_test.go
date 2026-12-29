@@ -145,6 +145,17 @@ func TestTerminalGrant(t *testing.T) {
 	}
 }
 
+func TestTerminalLimit(t *testing.T) {
+	c := terminalClient(t)
+	defer c.terminals.stopAll()
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		_, err := c.confirmTerminal(t.Context(), "alice", id, time.Minute, func() bool { return true })
+		if id == "e" && err != errTerminalLimit || id != "e" && err != nil {
+			t.Fatal(id, err)
+		}
+	}
+}
+
 func TestTerminalEmergencyStop(t *testing.T) {
 	c := terminalClient(t)
 	open := func() (*terminalSession, error) {

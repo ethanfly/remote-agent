@@ -1,0 +1,36 @@
+.native-center { overflow: hidden; font-size: 13px; }
+.native-bar, .native-send, .native-work, .native-history-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.native-bar { padding: 9px 16px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.native-device { flex: 1; min-width: 50px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.native-center .input { font-size: 13px; padding: 7px 9px; min-width: 0; }
+.native-empty { margin: auto; text-align: center; padding: 24px; color: var(--muted); overflow-wrap: anywhere; }
+.native-empty h3 { font-size: 19px; color: var(--ink); }
+.native-management { flex: 1; overflow: auto; padding: 16px 16px 96px; }
+.native-cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,255px),1fr)); gap: 12px; margin-top: 16px; }
+.native-status { padding: 6px 16px; color: var(--muted); }
+.native-center .native-rail { gap: 8px; overflow-y: auto; }
+.native-rail .session-list { min-height: 90px; }
+.native-rail .session-new-btn { justify-content: center; flex-shrink: 0; }
+.native-filters { display: grid; gap: 7px; font-size: 12px; color: var(--muted); }
+.native-filters label input { margin-top: 4px; }
+.native-filters .choice { width: 100px; }
+.native-item { display: grid; gap: 4px; flex-shrink: 0; width: 100%; text-align: left; color: var(--ink); font-size: 13px; padding: 10px; border-radius: var(--r-sm); }
+.native-item > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.native-item span, .native-item small { font-size: 11px; color: var(--muted); }
+.native-item:hover, .native-item.active { background: var(--surface-hover); }
+.native-item.active strong { color: var(--accent); }
+.native-work { flex: 1; white-space: nowrap; }
+.native-work input { flex: 1; }
+.native-history-head { justify-content: space-between; overflow-wrap: anywhere; flex-wrap: wrap; }
+.native-send { justify-content: space-between; }
+.native-send .input { max-width: 210px; flex: 1; }
+.native-send small { color: var(--muted); max-width: 48%; overflow-wrap: anywhere; }
+.native-mask { display: none; }
+@media (max-width: 1023px) {
+  .native-bar { gap: 5px; padding: 7px 8px; }
+  .native-bar .choice { max-width: 39vw; }
+  .native-center > .native-bar .native-device { display: none; }
+  .native-center .native-rail { display: none; }
+  .native-center .native-rail.open { display: flex; position: absolute; z-index: 26; inset: 0 auto 0 0; background: var(--elevated); width: min(84vw,320px); padding-bottom: calc(var(--nav-h) + env(safe-area-inset-bottom) + 12px); }
+  .native-mask { display: block; position: absolute; z-index: 25; inset: 0; background: #0005; }
+}

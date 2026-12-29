@@ -8,7 +8,7 @@
 
 自托管多设备控制平面 · FreeHand 与经典双引擎 · Computer Use 桌面助手 · 运行中实时引导与排队 · 个人微信协同
 
-[![Release](https://img.shields.io/badge/release-v1.16.1-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
+[![Release](https://img.shields.io/badge/release-v1.17.0-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
 [![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![React](https://img.shields.io/badge/React-19-20232a?style=flat-square&logo=react&logoColor=61dafb)](web/package.json)
 [![Node](https://img.shields.io/badge/Node.js-22+-43853d?style=flat-square&logo=nodedotjs&logoColor=white)](Dockerfile)
@@ -571,9 +571,17 @@ docker compose up -d server
   - **沙箱目标**（FreeHand `bash_target=sandbox`）：bash 实际在服务端 Docker 沙箱容器中执行，与远程设备文件系统不互通。附件由服务端原子写入会话宿主工作目录 `remote-agent-uploads/`，该目录已挂载到容器的 `/fhdata/workspace/<session_id>`，因此**无需启动容器或 `docker exec`** 即可落盘，直接把容器内绝对路径 `/fhdata/workspace/<session_id>/remote-agent-uploads/<安全文件名>` 告知模型。
   - **提示词契约**：每个附件都明确列出「已写入当前 bash 执行环境的绝对路径」或「未能写入的具体原因」；落盘失败时模型被要求如实说明原因，绝不假装文件已在设备上。
 
+### 设备 Agent 与历史会话
+
+在 **AI 对话 → 设备 Agent** 中，设备所有者可启用或停用该功能，选择设备上的 Pi、Codex、Claude Code、OpenCode、Antigravity CLI 或 Valimart Harness。点击「管理 Agent」可检查安装状态和签名升级包。未检测到兼容 CLI 时仍可浏览已有记录。
+
+- 选择历史会话后，输入框会使用该会话原来的项目目录。新版执行端默认展示最近 20 条消息，可向前加载；搜索、置顶、别名、归档标记仅影响本站。部分记录仅支持摘要或只读，见 [兼容矩阵](docs/AGENT-MATRIX.md)。
+- 全盘授权的新版执行端可在历史目录填 `*` 跨盘查询；新建会话使用具体的工作目录，默认取设备用户主目录。每轮原生对话仍需设备本机确认，Linux 需图形确认环境。原生对话与网页模型、沙箱会话独立。
+- 浏览消息时向上滚动会暂停自动跟随。点击浮动「回到最新」直接滚到底部并恢复跟随，无需重连。
+
 ### 交互终端（浏览器原生 PTY）
 
-在 **设备详情 / 设备卡片工具栏** 点击「交互终端」（仅 **设备本人** 且满足 `full_control=true`、`allowed_roots=["*"]`、`terminal_owner=本人`、非项目会话且设备在线支持 `terminal.v1` 时显示）。
+在 **AI 对话工具栏** 点击「交互终端」（仅 **设备本人** 且满足 `full_control=true`、服务端及本机 `allowed_roots=["*"]`、`terminal_owner=本人`、非项目会话且设备在线支持 `terminal.v1` 时可用）。Windows 使用 `cmd.exe`，Linux 使用 `/bin/sh`。列举盘符不会获得不受限的终端权限；本人修改本机目录授权后需重启执行端。
 
 - **免客户端授权弹窗（默认）**：终端授权与设备策略 **「高危操作仅限本机弹窗确认」**（`require_local_high_risk`）保持一致——该开关**关闭**（默认，所有未开启此开关的设备）时，网页打开终端**直连 Shell，不再在远程客户端弹窗等人点击**，也不再要求 Linux 桌面具备 `zenity`；管理员主动打开该开关时，每次新开会话仍会在设备本机弹窗确认。即使免本机弹窗，服务端仍强制校验设备归属、`terminal_owner`、`full_control`、目录 `["*"]`、Origin、未暂停/未吊销，每秒复查登录会话与策略，且 agentd 仍要求本地配对授予的 `allowed_roots` 含 `*`。
 - **时长**：单个 PTY 会话最长 **2 小时**（不再受单条命令 `max_command_timeout_sec` 300 秒限制，WebSocket 也不再 6 分钟硬断）；保留 10 秒 ping 保活、每秒权限复查与本机急停立即断开。本机开启的输入控制授权仍独立受 `InputNeedsLocalConfirmation` 约束。
@@ -933,7 +941,7 @@ go test -p 2 ./... -count=1
 
 ### Make 与 Windows 构建脚本
 
-仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.16.1`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
+仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.17.0`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
 
 ```bash
 make web            # 安装前端依赖并构建 web/dist
@@ -947,6 +955,8 @@ make clean          # 清理 bin 与 web/dist
 Windows PowerShell 环境也可使用 [scripts/build.ps1](scripts/build.ps1)，通过 `-Version` 指定客户端版本、`-ServerVersion` 指定服务端版本。
 
 ### 图标与客户端发布
+
+- 服务端在线构建前会检查 `AGENT_BUILD_DIR/cmd/agentd/main.go` 中的源码版本与运行中的服务端版本。部署时同步同一提交的 `go.mod`、`go.sum`、`cmd/agentd`、`internal/agent`、`internal/winicon` 和 `proto` 及其依赖，防止给过期源码打上新版本号。
 
 - 网页、PWA、Windows 客户端托盘和可执行文件图标统一源自 [web/public/icon.svg](web/public/icon.svg)。修改 SVG 后在仓库根目录执行 `go run ./cmd/genicon` 重新生成 ICO 和 `internal/winicon` 资源并一起提交；`go test ./cmd/genicon` 会校验它们是否一致。
 - 客户端发布脚本 [scripts/release.ps1](scripts/release.ps1) 仅在显式指定 `-Publish` 时才上传发布包，发布目标必须用 `-ServerUrl` 或环境变量 `RA_SERVER_URL` 指定；`-PushAll` 会向在线设备推送更新。上传签名私钥应通过环境变量提供，切勿写入脚本或提交到仓库。

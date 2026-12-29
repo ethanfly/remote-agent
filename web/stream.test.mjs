@@ -30,8 +30,9 @@ test('按 ID 合并页面，保留最新状态并限制缓存', () => {
   assert.equal(recent[0].id, '30')
   assert.equal(recent.at(-1).status, 'done')
   const older = combineRows(rows.slice(0, 40), recent, true)
-  assert.equal(older.length, 300)
-  assert.equal(older.at(-1).id, '299')
+  assert.equal(older.length, 330)
+  assert.equal(older.at(-1).id, '329')
+  assert.equal(older.at(-1).status, 'done')
 })
 
 test('75ms 分片合并、终稿刷新与取消', async () => {

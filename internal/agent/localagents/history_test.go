@@ -47,6 +47,14 @@ func TestHistory(t *testing.T) {
 				}
 			}
 			q := HistoryQuery{Device: "pc", Root: root, Provider: d.ID}
+			all := q
+			all.Root = "*"
+			if _, err := ReadHistory(t.Context(), all, roots); err == nil {
+				t.Fatal("expanded restricted scope")
+			}
+			if p, err := ReadHistory(t.Context(), all, []string{"*"}); err != nil || len(p.Items) != len(storage(d)) || p.DefaultRoot != home {
+				t.Fatal(p, err)
+			}
 			page, err := ReadHistory(t.Context(), q, roots)
 			if err != nil || len(page.Items) != len(storage(d)) || len(page.Messages) > 0 {
 				t.Fatalf("%+v %v", page, err)

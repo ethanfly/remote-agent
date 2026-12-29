@@ -1,9 +1,27 @@
 package api
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestCheckAgentSource(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cmd", "agentd", "main.go")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"1.13.0", "1.17.0", ""} {
+		if err := os.WriteFile(path, []byte("package main\n// var Version = \"1.17.0\"\nvar Version = \""+v+"\""), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if (checkAgentSource(dir, "1.17.0") == nil) != (v == "1.17.0") {
+			t.Fatal(v)
+		}
+	}
+}
 
 func TestSuggestClientVersion(t *testing.T) {
 	cases := []struct{ server, latest, want string }{

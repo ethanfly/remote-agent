@@ -5,6 +5,7 @@ const AgentPreview = "agents.preview"
 const AgentChat = "agents.chat"
 
 const AgentHistory = "agents.history"
+const AgentHistoryV2 = "agents.history.v2" // multi-drive scope and latest page
 
 const AgentProbe = "agents.probe" // private, excluded from AllTools
 
