@@ -68,16 +68,22 @@ func (c *Client) confirmTerminal(parent context.Context, owner, id string, ttl t
 	eligible := func() bool {
 		policy := c.guard.Policy()
 		return s.localAll && !c.paused.Load() && !c.revoked.Load() && c.guard.AllowAll() && policy.FullControl &&
-			policy.TerminalOwner == owner && parent.Err() == nil
+			policy.TerminalOwner == owner && parent.Err() == nil &&
+			(!policy.TerminalNeedsLocalConfirmation() || confirm != nil)
 	}
-	if owner == "" || id == "" || len(id) > 128 || len(owner) > 128 || ttl <= 0 || ttl > 5*time.Minute || confirm == nil {
+	if owner == "" || id == "" || len(id) > 128 || len(owner) > 128 || ttl <= 0 || ttl > 24*time.Hour {
 		return nil, errTerminalDenied
 	}
 	s.mu.Lock()
 	generation := s.generation
 	s.mu.Unlock()
-	if !eligible() || !confirm() {
+	if !eligible() {
 		return nil, errTerminalDenied
+	}
+	if c.guard.Policy().TerminalNeedsLocalConfirmation() {
+		if confirm == nil || !confirm() {
+			return nil, errTerminalDenied
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -87,8 +93,9 @@ func (c *Client) confirmTerminal(parent context.Context, owner, id string, ttl t
 	if s.active == nil {
 		s.active = make(map[string]*terminalSession)
 	}
-	limit := time.Duration(c.guard.Policy().Normalize().MaxCommandTimeoutSec) * time.Second
-	ctx, cancel := context.WithTimeout(parent, min(limit, ttl))
+	// Interactive PTY lifetime is bounded by session ttl and policy/pause/revoke
+	// revocation, not by the per-command MaxCommandTimeoutSec shell limit.
+	ctx, cancel := context.WithTimeout(parent, ttl)
 	session := &terminalSession{owner: owner, ctx: ctx, cancel: cancel, output: NewRingBuffer(64)}
 	if c.logger != nil {
 		session.logger = c.logger.With("owner", owner, "session", id)

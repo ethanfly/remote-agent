@@ -24,7 +24,7 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-func terminalFixture(t *testing.T, ctx context.Context) (*store.Store, *httptest.Server) {
+func terminalFixture(t *testing.T, ctx context.Context, policyJSON ...string) (*store.Store, *httptest.Server) {
 	check := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -38,7 +38,11 @@ func terminalFixture(t *testing.T, ctx context.Context) (*store.Store, *httptest
 		check(db.CreateUser(ctx, &store.User{ID: id, Username: id, Role: "admin"}))
 		check(db.CreateUserSession(ctx, &store.UserSession{ID: id, UserID: id, TokenHash: auth.HashToken(id), ExpiresAt: time.Now().Add(time.Minute).UnixMilli()}))
 	}
-	_, err = db.RawDB().ExecContext(ctx, `INSERT INTO devices (id,owner_id,name,hostname,os,arch,version,shell,token_hash,allowed_roots_json,policy_json,status,paused,last_seen_at,created_at,revoked_at) VALUES ('dev','owner','pc','','windows','amd64','','','fixture','["*"]','{"full_control":true,"terminal_owner":"owner"}','offline',0,0,1,0)`)
+	policy := `{"full_control":true,"terminal_owner":"owner"}`
+	if len(policyJSON) > 0 && policyJSON[0] != "" {
+		policy = policyJSON[0]
+	}
+	_, err = db.RawDB().ExecContext(ctx, `INSERT INTO devices (id,owner_id,name,hostname,os,arch,version,shell,token_hash,allowed_roots_json,policy_json,status,paused,last_seen_at,created_at,revoked_at) VALUES ('dev','owner','pc','','windows','amd64','','','fixture','["*"]',?,'offline',0,0,1,0)`, policy)
 	check(err)
 	device, err := db.GetDeviceByID(ctx, "dev")
 	check(err)
@@ -171,15 +175,13 @@ func TestTerminalDaemon(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Default policy has require_local_high_risk=false: interactive terminal opens
+	// immediately without any local client prompt (ConfirmLocal hook is nil).
 	_, ts := terminalFixture(t, ctx)
 	g := guard.New([]string{"*"}, proto.DefaultDevicePolicy())
 	registered := make(chan struct{}, 1)
-	var attempts atomic.Int32
 	client := wsclient.New(&config.Config{ServerURL: ts.URL, DeviceID: "dev"}, "fixture", "local", g, executor.New(g), wsclient.Hooks{
 		OnRegistered: func(proto.RegisteredPayload) { registered <- struct{}{} },
-		ConfirmLocal: func(call proto.ToolCallPayload, risk proto.RiskLevel, reason string) bool {
-			return call.RequesterID == "owner" && risk == proto.RiskCritical && call.Tool == proto.TerminalCapability && attempts.Add(1) > 1
-		},
 	}, nil)
 	done := make(chan struct{})
 	go func() { defer close(done); _ = client.Run(ctx) }()
@@ -206,11 +208,6 @@ func TestTerminalDaemon(t *testing.T) {
 		var event proto.TerminalEvent
 		check(wsjson.Read(ctx, ws, &event))
 		return ws, event
-	}
-	denied, event := dial(proto.TerminalAction{Op: "open"})
-	denied.CloseNow()
-	if event.State != "denied" {
-		t.Fatal(event.State)
 	}
 	first, event := dial(proto.TerminalAction{Op: "open"})
 	defer first.CloseNow()
@@ -290,7 +287,81 @@ func TestTerminalDaemon(t *testing.T) {
 	}
 	expired, event := dial(proto.TerminalAction{Op: "resume", Session: session})
 	expired.CloseNow()
-	if event.State != "denied" || attempts.Load() != 2 {
+	if event.State != "denied" {
 		t.Fatal("revoked session reopened")
+	}
+}
+
+func TestTerminalDaemonLocalConfirmWhenRequired(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("platform unsupported")
+	}
+	dir := t.TempDir()
+	t.Setenv("USERPROFILE", dir)
+	t.Setenv("HOME", dir)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Explicit opt-in require_local_high_risk=true keeps on-device confirmation.
+	_, ts := terminalFixture(t, ctx, `{"full_control":true,"terminal_owner":"owner","require_local_high_risk":true}`)
+	g := guard.New([]string{"*"}, proto.DefaultDevicePolicy())
+	registered := make(chan struct{}, 1)
+	var attempts atomic.Int32
+	client := wsclient.New(&config.Config{ServerURL: ts.URL, DeviceID: "dev"}, "fixture", "local", g, executor.New(g), wsclient.Hooks{
+		OnRegistered: func(proto.RegisteredPayload) { registered <- struct{}{} },
+		ConfirmLocal: func(call proto.ToolCallPayload, risk proto.RiskLevel, reason string) bool {
+			if call.RequesterID != "owner" || risk != proto.RiskCritical || call.Tool != proto.TerminalCapability {
+				return false
+			}
+			return attempts.Add(1) > 1
+		},
+	}, nil)
+	done := make(chan struct{})
+	go func() { defer close(done); _ = client.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(4 * time.Second):
+			t.Error("daemon did not stop")
+		}
+	}()
+	select {
+	case <-registered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	dial := func(a proto.TerminalAction) (*websocket.Conn, proto.TerminalEvent) {
+		t.Helper()
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/devices/dev/terminal", &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": {sessionCookieName + "=owner"}, "Origin": {ts.URL}}})
+		check(err)
+		a.Cols = 80
+		a.Rows = 24
+		check(wsjson.Write(ctx, ws, a))
+		var event proto.TerminalEvent
+		check(wsjson.Read(ctx, ws, &event))
+		return ws, event
+	}
+	denied, event := dial(proto.TerminalAction{Op: "open"})
+	denied.CloseNow()
+	if event.State != "denied" {
+		t.Fatal(event.State)
+	}
+	allowed, event := dial(proto.TerminalAction{Op: "open"})
+	if event.State != "ready" {
+		t.Fatal(event.State)
+	}
+	check(wsjson.Write(ctx, allowed, proto.TerminalAction{Op: "revoke"}))
+	for event.State != "revoked" {
+		check(wsjson.Read(ctx, allowed, &event))
+	}
+	allowed.CloseNow()
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 local prompts, got %d", attempts.Load())
 	}
 }

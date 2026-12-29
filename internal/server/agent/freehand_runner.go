@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -436,27 +435,10 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 	if route.Resume {
 		text = "请根据当前对话上下文继续完成上次未完成的任务。"
 	}
-	images := make([]map[string]string, 0)
-	for i := range attachments {
-		a := &attachments[i]
-		if a.Kind == "image" {
-			p := a.StoragePath
-			if a.ThumbPath != "" {
-				if _, err := os.Stat(a.ThumbPath); err == nil {
-					p = a.ThumbPath
-				}
-			}
-			if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 && len(images) < 12 {
-				images = append(images, map[string]string{"b64": base64.StdEncoding.EncodeToString(raw)})
-			}
-		} else {
-			tb := a.TextPreview
-			if tb != "" {
-				text += fmt.Sprintf("\n\n### 用户上传的文件附件：%s (%s, %.1f KB)\n```\n%s\n```", a.Name, a.MIME, float64(a.Size)/1024, tb)
-			} else {
-				text += fmt.Sprintf("\n\n[用户上传了文件附件 %s (%s, %.1f KB)]", a.Name, a.MIME, float64(a.Size)/1024)
-			}
-		}
+	attachNote, images := c.buildFreeHandAttachmentDelivery(ctx, m, user, device, session, target, attachments, 12)
+	if attachNote != "" {
+		text += attachNote
+		envNote.WriteString("\nUser-uploaded attachments for this turn are already synced to the active bash execution environment (unless explicitly marked failed); their exact absolute paths are listed in the user message. Read and process them directly at those paths instead of searching other directories.")
 	}
 
 	// Seed history from stored messages on first FreeHand turn (when transcript.json doesn't exist yet).

@@ -1897,16 +1897,17 @@ function ConsoleView({
           <TaskCenter key={JSON.stringify([activeSessionId, selectedModelId])} session={activeSessionId || ''} model={selectedModelId || ''} />
           {device.owner_id === userId && device.policy?.terminal_owner === userId && (
             !terminalReason && terminalDevice === device.id ? <React.Suspense fallback="加载终端…">
-              <TerminalPanel key={device.id} device={device.id} dismiss={() => setTerminalDevice('')} analyze={draft => {
+              <TerminalPanel key={device.id} device={device.id} deviceName={device.name} deviceOS={device.os}
+                requireLocal={Boolean(device.policy?.require_local_high_risk)} dismiss={() => setTerminalDevice('')} analyze={draft => {
                 setMode('chat')
                 setPrompt(previous => previous ? previous + '\n' + draft : draft)
                 flash('已加入草稿，请检查敏感信息后发送', 'info')
               }} />
             </React.Suspense> :
             <button type="button" className="btn btn-sm terminal-entry" disabled={!!terminalReason}
-              title={terminalReason || `申请 ${device.name} 的交互终端`} aria-label={terminalReason || '申请交互终端'}
+              title={terminalReason || `打开 ${device.name} 的交互终端（设备本人直连）`} aria-label={terminalReason || '打开交互终端'}
               onClick={() => setTerminalDevice(device.id)}>
-              <IconTerminal size={14} /><span><span className="terminal-long">申请交互</span>终端</span>
+              <IconTerminal size={14} /><span><span className="terminal-long">交互</span>终端</span>
             </button>
           )}
           </div>
@@ -3875,8 +3876,8 @@ function DeviceSettingsModal({
         </div>
 
         {isOwner && <label className="toggle">
-          <div>允许本人申请交互终端
-            <div className="muted">每个会话需本机单独确认，最长 5 分钟。受限目录和不支持终端的设备无法连接。</div>
+          <div>允许本人使用交互终端
+            <div className="muted">仅限设备本人直连（需完全控制、目录范围为 *）。本机弹窗确认遵循下方「高危操作仅限本机弹窗确认」开关：关闭即免客户端点击授权，开启则每次打开需在客户端确认。会话最长保留 2 小时，本机急停立即断开。</div>
           </div>
           <input type="checkbox" checked={policy.terminal_owner === device.owner_id}
             disabled={!policy.terminal_owner && (!policy.full_control || rootsText.trim() !== '*')}

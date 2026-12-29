@@ -163,7 +163,9 @@ type DevicePolicy struct {
 	ScreenCaptureOwnerOnly bool `json:"screen_capture_owner_only"`
 	// AgentCenterOwner binds opt-in to the current device owner. Empty disables probing.
 	AgentCenterOwner string `json:"agent_center_owner,omitempty"`
-	// TerminalOwner allows requests only. Each session still needs local approval.
+	// TerminalOwner binds interactive terminal access to this device owner.
+	// Whether opening a session also needs an on-screen local confirmation
+	// follows RequireLocalHighRisk (consistent with high-risk shell commands).
 	TerminalOwner string `json:"terminal_owner,omitempty"`
 
 	// AllowRemoteInput allows time-boxed remote mouse/keyboard sessions on this
@@ -179,6 +181,14 @@ const UnattendedInputCapability = "input.unattended"
 
 func (p DevicePolicy) InputNeedsLocalConfirmation(userID string) bool {
 	return p.RequireLocalHighRisk && (userID == "" || p.UnattendedInputOwner != userID)
+}
+
+// TerminalNeedsLocalConfirmation reports whether opening an interactive
+// terminal session also requires clicking confirm on the client machine.
+// TerminalOwner already restricts terminals to the device owner, so when
+// RequireLocalHighRisk is off ("危险操作免授权") no local popup is needed.
+func (p DevicePolicy) TerminalNeedsLocalConfirmation() bool {
+	return p.RequireLocalHighRisk
 }
 
 func DefaultDevicePolicy() DevicePolicy {

@@ -249,7 +249,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		capabilities = append(capabilities, proto.UnattendedInputCapability)
 	}
-	if c.terminals.localAll && c.hooks.ConfirmLocal != nil && (runtime.GOOS == "windows" || runtime.GOOS == "linux") {
+	if c.terminals.localAll && (runtime.GOOS == "windows" || runtime.GOOS == "linux") {
 		capabilities = append(capabilities, proto.TerminalCapability)
 	}
 	regFrame, err := proto.NewFrame(proto.FrameRegister, "", "", 0, proto.RegisterPayload{

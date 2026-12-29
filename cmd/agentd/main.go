@@ -34,7 +34,7 @@ import (
 	"github.com/ethanfly/remote-agent/proto"
 )
 
-var Version = "1.15.0"
+var Version = "1.16.0"
 
 type multiFlag []string
 

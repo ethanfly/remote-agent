@@ -69,7 +69,9 @@ func (s *Server) handleTerminal(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(32768)
-	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Minute)
+	// Lifetime is governed by disconnect, explicit revoke, policy revocation and
+	// ping keepalive (checked every second below), not a fixed 6-minute timer.
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	hash, _ := ctx.Value(ctxSessionHashKey).(string)
 	authorized := func() bool {

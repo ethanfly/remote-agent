@@ -89,6 +89,9 @@ func TestTerminalReplayTakeover(t *testing.T) {
 }
 func TestTerminalGrant(t *testing.T) {
 	c := terminalClient(t)
+	p := c.guard.Policy()
+	p.RequireLocalHighRisk = true
+	c.guard.SetPolicy(p)
 	restricted := New(nil, "", "", guard.New([]string{t.TempDir()}, c.guard.Policy()), nil, Hooks{}, nil)
 	restricted.guard.SetRoots([]string{"*"})
 	if _, err := restricted.confirmTerminal(t.Context(), "alice", "test", time.Minute, func() bool { return true }); err == nil {
@@ -108,6 +111,7 @@ func TestTerminalGrant(t *testing.T) {
 	}
 	policy := c.guard.Policy()
 	policy.TerminalOwner = "alice"
+	policy.RequireLocalHighRisk = true
 	c.guard.SetPolicy(policy)
 	open := func(confirm func() bool) (*terminalSession, error) {
 		return c.confirmTerminal(context.Background(), "alice", "one", 20*time.Millisecond, confirm)
@@ -171,5 +175,41 @@ func TestTerminalEmergencyStop(t *testing.T) {
 	}
 	if _, _, err = c.terminals.replay("one", controller, 0); err == nil {
 		t.Fatal("old controller regained access")
+	}
+}
+
+func TestTerminalGrantWithoutLocalPrompt(t *testing.T) {
+	c := terminalClient(t)
+	p := c.guard.Policy()
+	p.RequireLocalHighRisk = false
+	p.MaxCommandTimeoutSec = 1 // per-command shell limit must not cap PTY lifetime
+	c.guard.SetPolicy(p)
+
+	// confirm callback is supplied but must NOT be invoked when policy waives local prompts.
+	grant, err := c.confirmTerminal(context.Background(), "alice", "no-prompt", 30*time.Minute, func() bool {
+		t.Fatal("local confirmation must be skipped when RequireLocalHighRisk is false")
+		return false
+	})
+	if err != nil {
+		t.Fatalf("expected direct owner grant without local prompt, got %v", err)
+	}
+	defer c.terminals.stopAll()
+	deadline, ok := grant.ctx.Deadline()
+	if !ok || time.Until(deadline) < 29*time.Minute {
+		t.Fatalf("session lifetime should follow ttl (30m), not MaxCommandTimeoutSec: ok=%v remaining=%v", ok, time.Until(deadline))
+	}
+	c.terminals.stopAll()
+	// Nil confirm is accepted without local prompt requirement.
+	grant2, err := c.confirmTerminal(context.Background(), "alice", "no-prompt-2", time.Minute, nil)
+	if err != nil || grant2 == nil {
+		t.Fatalf("nil confirm should be accepted without local prompt requirement: %v", err)
+	}
+	c.terminals.stopAll()
+
+	// Turning policy back on immediately restores local confirmation requirement.
+	p.RequireLocalHighRisk = true
+	c.guard.SetPolicy(p)
+	if _, err := c.confirmTerminal(context.Background(), "alice", "needs-prompt", time.Minute, nil); err == nil {
+		t.Fatal("nil confirm must be rejected when RequireLocalHighRisk is true")
 	}
 }

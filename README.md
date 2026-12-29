@@ -8,7 +8,7 @@
 
 自托管多设备控制平面 · FreeHand 与经典双引擎 · Computer Use 桌面助手 · 运行中实时引导与排队 · 个人微信协同
 
-[![Release](https://img.shields.io/badge/release-v1.15.0-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
+[![Release](https://img.shields.io/badge/release-v1.16.0-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
 [![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![React](https://img.shields.io/badge/React-19-20232a?style=flat-square&logo=react&logoColor=61dafb)](web/package.json)
 [![Node](https://img.shields.io/badge/Node.js-22+-43853d?style=flat-square&logo=nodedotjs&logoColor=white)](Dockerfile)
@@ -42,7 +42,7 @@
 - **运行中继续发送（`steer` / `queue`）**：AI 正在干活时不锁输入框。可随时注入引导纠偏，或把后续任务排队依次自动执行，输入框与设置页均可切换。
 - **看见画面再动手（Computer Use）**：视觉模型分析屏幕给出单步建议，45 秒限时键鼠授权 + 确认时画面变化复核 + 每步网页确认。普通对话与微信**永远没有键鼠工具**。
 - **实时优先**：SSE 流式回复、工具输出实时追加、会话级 `session_running` 跨标签同步；整条队列链式执行时运行状态与 Loading 不闪断。
-- **细粒度权限与审计**：目录白名单、只读/操作/所有者角色分级、风险分级审批、交互终端本机确认、敏感字段脱敏审计。
+- **细粒度权限与审计**：目录白名单、只读/操作/所有者角色分级、风险分级审批、交互终端策略控制、敏感字段脱敏审计。
 - **多入口协同**：网页 PWA、个人微信机器人（指令切换设备与项目会话）、定时任务与多步后台任务。
 - **安全自更新**：Ed25519 签名的客户端发布与推送升级，启动发现未完成的升级版本不一致时自动回滚旧二进制。
 
@@ -560,7 +560,21 @@ docker compose up -d server
 - **单行精简工具栏（桌面端与手机端统一）**：工具栏固定为一行，不再平铺多个下拉框导致换行拥挤——左侧依次是「附件（回形针）」「选项（含当前 `引导` / `排队` 模式徽章）」与一行省略的当前配置只读摘要（模型、引擎·执行位置、备用模型），右侧是「停止」（仅 AI 忙碌时出现）与「发送」。
 - **集中「选项」面板**：点击「选项」弹出设置面板。桌面端浮在输入框正上方，手机端（≤680px）变为带遮罩与安全区留白的底部抽屉；点击遮罩、按 `Escape` 或点「完成」关闭。所有下拉仍使用项目自带 `Choice` 组件（禁用原生 `<select>`）。
   - 面板内集中了：**主模型**（项目会话模型跟随项目设置）、**运行中发送方式**（`引导对话` / `排队执行`，自动保存到账号）、**Agent 引擎**、**bash 执行位置**（仅未运行的空闲会话可修改，运行中禁用切换）、**本次备用模型**（启用后发送时需确认上下文共享）以及 **文件 / 图片上传** 入口。
-- **附件**：点击工具栏回形针或选项面板内的「文件 / 图片」按钮上传，也可以直接在输入框 `Ctrl+V` 粘贴截图，或拖拽文件到窗口。单文件最大 **20 MB**，单张图片最大 **12 MB**。文本类文件会在服务端提取预览文本注入模型上下文；图片按多模态内容发送给支持视觉的模型。
+- **附件**：点击工具栏回形针或选项面板内的「文件 / 图片」按钮上传，也可以直接在输入框 `Ctrl+V` 粘贴截图，或拖拽文件到窗口。单文件最大 **20 MB**（推送下发上限 20 MB），单张图片最大 **12 MB**。文本类文件会在服务端提取预览文本注入模型上下文（开启设备推送时全文内联上限 120 KB）；图片按 JPEG 缩略图以多模态内容发送给支持视觉的模型，同时原图也会落盘到执行环境。
+- **附件真正写入执行环境（Windows / Linux / 沙箱通用）**：
+  - **远程设备目标**（经典引擎与 FreeHand 一致，含 FreeHand 运行中的 `steer` 插话）：附件统一通过受管工具 `fs.write_base64` 写入设备执行目录下的 `remote-agent-uploads/<附件ID前12位>-<安全文件名>`（默认根目录为设备默认工作目录；项目会话自动映射到项目根目录，天然落在目录白名单内），返回解析后的**绝对路径**。不再使用写死 `%USERPROFILE%` 的 PowerShell base64 脚本（旧方式在 Linux 必败、非 `*` 白名单被拒、图片失败静默）。≤1.8 MB 单块原子写入，更大文件先分块写入 `.part` 再 `fs.rename` 原子改名（单块 base64 后约 2.35 MB，低于客户端 2 MB 追加限制与 4 MB WebSocket 帧上限），中途失败自动清理残留 `.part`。全程走设备目录白名单、审批策略与审计（`full_control` 且开启写入自动放行时立即落盘）。
+  - **沙箱目标**（FreeHand `bash_target=sandbox`）：bash 实际在服务端 Docker 沙箱容器中执行，与远程设备文件系统不互通。附件由服务端原子写入会话宿主工作目录 `remote-agent-uploads/`，该目录已挂载到容器的 `/fhdata/workspace/<session_id>`，因此**无需启动容器或 `docker exec`** 即可落盘，直接把容器内绝对路径 `/fhdata/workspace/<session_id>/remote-agent-uploads/<安全文件名>` 告知模型。
+  - **提示词契约**：每个附件都明确列出「已写入当前 bash 执行环境的绝对路径」或「未能写入的具体原因」；落盘失败时模型被要求如实说明原因，绝不假装文件已在设备上。
+
+### 交互终端（浏览器原生 PTY）
+
+在 **设备详情 / 设备卡片工具栏** 点击「交互终端」（仅 **设备本人** 且满足 `full_control=true`、`allowed_roots=["*"]`、`terminal_owner=本人`、非项目会话且设备在线支持 `terminal.v1` 时显示）。
+
+- **免客户端授权弹窗（默认）**：终端授权与设备策略 **「高危操作仅限本机弹窗确认」**（`require_local_high_risk`）保持一致——该开关**关闭**（默认，所有未开启此开关的设备）时，网页打开终端**直连 Shell，不再在远程客户端弹窗等人点击**，也不再要求 Linux 桌面具备 `zenity`；管理员主动打开该开关时，每次新开会话仍会在设备本机弹窗确认。即使免本机弹窗，服务端仍强制校验设备归属、`terminal_owner`、`full_control`、目录 `["*"]`、Origin、未暂停/未吊销，每秒复查登录会话与策略，且 agentd 仍要求本地配对授予的 `allowed_roots` 含 `*`。
+- **时长**：单个 PTY 会话最长 **2 小时**（不再受单条命令 `max_command_timeout_sec` 300 秒限制，WebSocket 也不再 6 分钟硬断）；保留 10 秒 ping 保活、每秒权限复查与本机急停立即断开。本机开启的输入控制授权仍独立受 `InputNeedsLocalConfirmation` 约束。
+- **全新界面**：石墨黑 `#141413` 底、暖白 `#f2f1ed` 字、品牌朱橙 `#f0642b` 条形光标与激活线，完整 ANSI 配色与等宽字体（Cascadia Code / JetBrains Mono / Consolas）。桌面为悬浮圆角工作台窗口，手机（≤680px）为全屏贴边并适配 `safe-area` 刘海与底部安全区。
+- **多标签与自动连接**：打开面板即自动创建并连接第一个终端（一次点击直达 Shell），最多 **4 个并行标签**；标签带实时状态圆点（绿在线 / 琥珀连接中 / 红断开），支持单独关闭标签、尾部 `+` 新建、`A-`/`A+` 调字号（11–20 记忆保存）。顶栏「会话」可查看并接管远端保留的会话；最小化到右下角浮动胶囊不会杀掉远端 Shell，只有主动关闭标签或点右上角 `×` 才会结束会话。断线自动按 `resume` 指数退避恢复并重放缺失序号输出，被其他窗口接管后可一键「重新接管」。
+- **顺手工具**：「选区交给 AI」把鼠标选中的终端片段拼接上下文并过滤常见私钥/密码/令牌后送入聊天草稿（不自动发送）；「文本选取」把最近 100 行转成可选文本供触屏长按；支持复制（`Ctrl+Shift+C`）、粘贴（`Ctrl+Shift+V` 或剪贴板按钮，超长自动分片发送）、清屏、重连。底部可开关立体键帽快捷键栏（`Esc`、`Tab`、`Ctrl+C/D/Z/L/A/E/U`、方向键、`回车`、`粘贴` 等），触屏或窄屏默认展开。终端审计只记录 `event`/`session` 元数据，**绝不记录输入与输出内容**。
 - **运行中切换会话**：切换会话不会中断后台正在运行的轮次；切回时 `GET /sessions/{id}` 的 `turn_active` 与 `pending_inputs` 会完整恢复 Loading、停止按钮和待发面板。
 
 ### 斜杠指令
@@ -589,13 +603,13 @@ docker compose up -d server
 - 微信和网页**共用同一套设备执行策略**。开启「完全控制」后已配对微信可直接执行高危命令；关闭后按自动放行级别、风险分级与本机确认设置处理。
 - 微信侧**不能**自行批准高危审批、不能修改设备权限或策略。
 - 微信入口使用非链式单轮运行锁：某会话正在执行（无论由网页还是微信发起）时，微信新指令不会插入网页队列，也不会抢占当前轮次。
-- 微信和网页普通对话都**不会获得 `input.control` 键鼠工具**。急停、目录白名单、截屏与键鼠授权、交互终端本机确认、审计脱敏对微信同样生效。微信账号失控时，请立即在设备管理中「暂停设备」并在设置中解绑微信。
+- 微信和网页普通对话都**不会获得 `input.control` 键鼠工具**，也不能通过网页/微信对话开启交互终端（交互终端入口仅限网页本人直连且独立于聊天引擎）。急停、目录白名单、截屏与键鼠授权、审计脱敏对微信同样生效。微信账号失控时，请立即在设备管理中「暂停设备」并在设置中解绑微信。
 
 ### 后台任务、定时任务与告警
 
 - **多步任务（任务中心）**：把复杂目标拆成有序步骤后台执行，每步可审查状态与输出。后台任务同样占用设备单轮执行锁。
 - **定时任务（计划任务）**：按 Cron / 周期在指定设备上执行提示词或脚本，运行状态通过用户级 SSE 同步到网页侧栏。
-- **原生 Agent 中心**：桥接本机已安装的 Codex、Claude Code 等原生编程助手（兼容矩阵见 [docs/AGENT-MATRIX.md](docs/AGENT-MATRIX.md)），交互终端与原生 Agent 启动仍受设备本机确认和目录范围限制。
+- **原生 Agent 中心**：桥接本机已安装的 Codex、Claude Code 等原生编程助手（兼容矩阵见 [docs/AGENT-MATRIX.md](docs/AGENT-MATRIX.md)），原生 Agent 启动仍受设备本机确认和目录范围限制（交互终端是否需本机确认由 `require_local_high_risk` 决定，见[交互终端](#交互终端浏览器原生-pty)）。
 - **告警通知与维护备份**：管理员可配置告警渠道、查看告警事件，并在系统维护中触发数据库备份和审计清理。设备长期离线、磁盘异常、任务失败可触发通知（PWA 也支持 Web Push 订阅）。
 
 ---
@@ -827,7 +841,7 @@ data: {"items":[{"id":"in_abc","session_id":"chat_xxx","mode":"queue","status":"
 ### 设备端实时通道与内部接口
 
 - **执行端 WebSocket**：`agentd` 连接 `/ws/agent`（协议 `v1.0`），使用配对时签发的 `device_token` 鉴权，双向传输工具调用、流式输出分片、审批回执、截屏帧、心跳与更新指令。反向代理必须允许 WebSocket Upgrade。
-- **内部回调**：`/api/v1/internal/freehand/exec`、`ov-tool`、`cancel-exec` 与 `/api/v1/internal/freehand/context/{token}` 仅供同机 FreeHand 桥接进程通过回环地址调用（带 `X-FreeHand-Bridge-Key` 鉴权），**必须按 Nginx 示例在公网入口返回 404**。
+- **内部回调**：`/api/v1/internal/freehand/exec`、`ov-tool`、`cancel-exec` 与 `/api/v1/internal/freehand/context/{token}` 仅供同机 FreeHand 桥接进程通过回环地址调用（带 `X-FreeHand-Bridge-Key` 鉴权）。未携带有效桥接密钥的请求到达 Go 服务时由**鉴权中间件直接拒绝并返回 `401`**；同时仍建议按 Nginx 示例对公网 `/api/v1/internal/` 前置返回 `404` 做双层收敛。
 
 ---
 
@@ -877,7 +891,7 @@ data: {"items":[{"id":"in_abc","session_id":"chat_xxx","mode":"queue","status":"
 - [ ] 反向代理已配置 WebSocket Upgrade、SSE 关闭缓冲与 `gzip off`，且 `/api/v1/internal/` 对公网返回 `404`。
 - [ ] `agentd pair` 显式传了 `--root` 限定工作目录，**没有**裸用默认 `["*"]` 全盘授权。
 - [ ] 成员按最小权限分配 `viewer` / `operator`；默认设备策略保持风险分级与审批，未对不可信成员开启「完全控制」。
-- [ ] 交互终端本机确认按预期开启（仅 `full_control` 且单一 `["*"]` 根目录的非项目会话提供交互终端入口）。Linux 通过 SSH 在线安装客户端时，当前安装器不校验 SSH 主机密钥指纹，对主机身份有严格要求时请通过已验证的 SSH 会话手动安装。
+- [ ] 交互终端策略符合预期：入口仅对 `owner_id == terminal_owner == 本人`、`full_control=true`、单一 `["*"]` 根目录的非项目会话开放；默认 `require_local_high_risk=false` 免本机弹窗直连，若设备位于他人可触达的桌面且希望每次弹窗确认，请在策略中开启「高危操作仅限本机弹窗确认」。Linux 通过 SSH 在线安装客户端时，当前安装器不校验 SSH 主机密钥指纹，对主机身份有严格要求时请通过已验证的 SSH 会话手动安装。
 - [ ] 理解 FreeHand 沙箱与 Docker socket 的风险边界：不向外网暴露 `18097` 端口和 Docker daemon；不需要沙箱时保持 `FREEHAND_SANDBOX_NETWORK=none` 或关闭 FreeHand。
 - [ ] 备份策略已验证可恢复（定期测试从备份恢复 SQLite / PostgreSQL 与密钥文件）。
 - [ ] 理解数据出境边界：对话内容、上传文件、工具输出以及 Computer Use 屏幕截图会发送给你配置的模型服务商。发送前检查敏感信息。
@@ -914,7 +928,7 @@ go test -p 2 ./... -count=1
 
 ### Make 与 Windows 构建脚本
 
-仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.15.0`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
+仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.16.0`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
 
 ```bash
 make web            # 安装前端依赖并构建 web/dist

@@ -82,15 +82,24 @@ func (c *Client) runTerminal(parent, ctx context.Context, link *terminalLink, id
 	end := func(reason string) { send(reason, 0, nil) }
 	a := r.Action
 	if a.Op == "open" {
-		args, _ := json.Marshal(map[string]string{"owner": r.Owner, "session": r.Session})
-		deadline := time.Now().Add(time.Minute)
-		grant, err := c.confirmTerminal(parent, r.Owner, r.Session, 5*time.Minute, func() bool {
-			if ctx.Err() != nil || c.hooks.ConfirmLocal == nil || c.HasActiveInputGrant() {
-				return false
+		var confirm func() bool
+		if c.guard.Policy().TerminalNeedsLocalConfirmation() {
+			args, _ := json.Marshal(map[string]string{"owner": r.Owner, "session": r.Session})
+			deadline := time.Now().Add(time.Minute)
+			confirm = func() bool {
+				// Policy may relax while the prompt is pending; never require a
+				// local click when the current policy no longer asks for one.
+				if !c.guard.Policy().TerminalNeedsLocalConfirmation() {
+					return ctx.Err() == nil
+				}
+				if ctx.Err() != nil || c.hooks.ConfirmLocal == nil || c.HasActiveInputGrant() {
+					return false
+				}
+				call := proto.ToolCallPayload{CallID: r.Session, RequesterID: r.Owner, Tool: proto.TerminalCapability, Args: args, RiskLevel: proto.RiskCritical}
+				return c.hooks.ConfirmLocal(call, proto.RiskCritical, "允许设备所有者使用不限制目录的交互终端？最长 2 小时，可在本机急停。") && !c.HasActiveInputGrant() && ctx.Err() == nil && time.Now().Before(deadline)
 			}
-			call := proto.ToolCallPayload{CallID: r.Session, RequesterID: r.Owner, Tool: proto.TerminalCapability, Args: args, RiskLevel: proto.RiskCritical}
-			return c.hooks.ConfirmLocal(call, proto.RiskCritical, "允许设备所有者使用不限制目录的交互终端？最长 5 分钟，可在本机急停。") && !c.HasActiveInputGrant() && ctx.Err() == nil && time.Now().Before(deadline)
-		})
+		}
+		grant, err := c.confirmTerminal(parent, r.Owner, r.Session, 2*time.Hour, confirm)
 		if err != nil {
 			end("denied")
 			return

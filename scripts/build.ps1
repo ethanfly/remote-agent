@@ -1,6 +1,6 @@
 # Build script for Windows (produces Windows agentd.exe + Linux/Windows server binaries)
 param(
-    [string]$Version = "1.15.0",
+    [string]$Version = "1.16.0",
     [string]$ServerVersion = ""
 )
 $ErrorActionPreference = "Stop"

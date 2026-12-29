@@ -2,10 +2,8 @@ package agent
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"os"
 	"sync"
 	"time"
 
@@ -519,27 +517,34 @@ func (c *Coordinator) deliverFreeHandSteers(sessionID, runID string, ids []strin
 			continue
 		}
 
+		steerText := it.Content
+		images := make([]map[string]string, 0)
+		if len(it.Attachments) > 0 {
+			var turnUser *store.User
+			var turnDevice *store.Device
+			var turnSession *store.ChatSession
+			turnTarget := TargetDevice
+			m.turnsMu.Lock()
+			if at := m.turns[sessionID]; at != nil && at.runID == runID {
+				turnUser, turnDevice, turnSession, turnTarget = at.user, at.device, at.session, at.execTarget
+			}
+			m.turnsMu.Unlock()
+			if turnUser != nil && turnDevice != nil && turnSession != nil {
+				// Deliver attachments to the same execution target (device or sandbox)
+				// as this FreeHand turn before the model sees the steered message.
+				pushCtx, pushCancel := context.WithTimeout(context.Background(), 90*time.Second)
+				note, imgs := c.buildFreeHandAttachmentDelivery(pushCtx, m, turnUser, turnDevice, turnSession, turnTarget, it.Attachments, 12)
+				pushCancel()
+				steerText += note
+				images = imgs
+			}
+		}
 		payload := map[string]any{
 			"action":     "enqueue",
 			"session_id": sessionID,
 			"run_id":     runID,
 			"steer_id":   it.ID,
-			"text":       it.Content,
-		}
-		images := make([]map[string]string, 0)
-		for _, a := range it.Attachments {
-			if a.Kind != "image" || len(images) >= 12 {
-				continue
-			}
-			p := a.StoragePath
-			if a.ThumbPath != "" {
-				if _, err := os.Stat(a.ThumbPath); err == nil {
-					p = a.ThumbPath
-				}
-			}
-			if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
-				images = append(images, map[string]string{"b64": base64.StdEncoding.EncodeToString(raw)})
-			}
+			"text":       steerText,
 		}
 		if len(images) > 0 {
 			payload["images"] = images
