@@ -59,8 +59,8 @@ func (c *terminalConsole) startNative(dir string) error {
 	if err != nil {
 		return err
 	}
-	// Explicit console devices keep a service's redirected standard streams out of the shell.
-	args, err := windows.UTF16PtrFromString(windows.EscapeArg(shell) + " /D /C " + windows.EscapeArg(shell) + " /D /K <CONIN$ >CONOUT$ 2>&1")
+	// Let ConPTY bind all three standard handles, including those inherited by child processes.
+	args, err := windows.UTF16PtrFromString(windows.EscapeArg(shell) + " /D")
 	if err != nil {
 		return err
 	}
@@ -81,6 +81,9 @@ func (c *terminalConsole) startNative(dir string) error {
 	}
 	var startup windows.StartupInfoEx
 	startup.Cb = uint32(unsafe.Sizeof(startup))
+	// Explicit NULL handles prevent Windows from copying any redirected
+	// daemon handles. The console subsystem supplies the ConPTY handles.
+	startup.Flags = windows.STARTF_USESTDHANDLES
 	startup.ProcThreadAttributeList = attributes.List()
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {

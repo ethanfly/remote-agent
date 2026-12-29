@@ -10,6 +10,17 @@ import (
 	"time"
 )
 
+func TestValimartBundle(t *testing.T) {
+	home := t.TempDir()
+	cli := filepath.Join(home, "AppData", "Local", "Programs", "Valimart Harness", "opencode-cli.exe")
+	if !valimartBundle(home, cli, "valimart v5.0.16\n", "5.0.16") ||
+		valimartBundle(home, cli, "opencode v5.0.16", "5.0.16") ||
+		valimartBundle(home, cli, "valimart v5.0.16", "5.0.15") ||
+		valimartBundle(home, filepath.Join(home, "opencode-cli.exe"), "valimart v5.0.16", "5.0.16") {
+		t.Fatal("incorrect Valimart bundle identity")
+	}
+}
+
 func TestACP(t *testing.T) {
 	home := t.TempDir()
 	bin := filepath.Join(home, ".local", "bin")

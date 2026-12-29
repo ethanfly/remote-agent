@@ -80,12 +80,14 @@ func RunChat(parent context.Context, q Chat, roots []string, allowed func() bool
 	if err != nil {
 		return Answer{}, chatDenied
 	}
-	cards, err := scan(ctx, runtime.GOOS, home, trustedPath(home, os.Getenv("PATH")), func(_ context.Context, path string) string { return "found" })
+	// Use the same verified CLI as inventory when a desktop launcher and
+	// a working CLI are both present. Avoid launching unrelated providers.
+	cards, err := scanProvider(ctx, runtime.GOOS, home, trustedPath(home, os.Getenv("PATH")), version, q.Provider)
 	if err != nil {
 		return Answer{}, err
 	}
 	for _, card := range cards {
-		if card.ID == q.Provider && card.program != "" && allowed() {
+		if card.ID == q.Provider && card.program != "" && card.Version != "" && allowed() {
 			answer, err := q.execute(ctx, card.program, previous, emit)
 			if err != nil {
 				return Answer{}, err

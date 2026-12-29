@@ -268,11 +268,15 @@ func TestTerminalDaemon(t *testing.T) {
 	if event.State != "ready" {
 		t.Fatal("resume failed")
 	}
-	// ConPTY can redraw the input line with cursor movements after resize.
-	// Assert both command results independently of the editor's repaint.
-	check(wsjson.Write(ctx, next, proto.TerminalAction{Op: "input", Data: "echo resumed-fixture\recho resumed-fixture\r"}))
+	// ConPTY can position the cursor instead of writing a newline. Check
+	// two distinct computed results that cannot occur in the echoed input.
+	commands := "echo $((731*83))\recho $((732*83))\r"
+	if runtime.GOOS == "windows" {
+		commands = "set /a 731*83\rset /a 732*83\r"
+	}
+	check(wsjson.Write(ctx, next, proto.TerminalAction{Op: "input", Data: commands}))
 	output.Reset()
-	for strings.Count(strings.ReplaceAll(output.String(), "\r", ""), "\nresumed-fixture\n") < 2 {
+	for !strings.Contains(output.String(), "60673") || !strings.Contains(output.String(), "60756") {
 		check(wsjson.Read(ctx, next, &event))
 		if event.State != "output" || event.Seq <= last {
 			t.Fatal("duplicate or lost output")

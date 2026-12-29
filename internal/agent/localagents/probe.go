@@ -189,8 +189,15 @@ func standaloneCodex(home string) string {
 }
 
 func scan(ctx context.Context, platform, home string, system []string, check func(context.Context, string) string) ([]Card, error) {
+	return scanProvider(ctx, platform, home, system, check, "")
+}
+
+func scanProvider(ctx context.Context, platform, home string, system []string, check func(context.Context, string) string, only Provider) ([]Card, error) {
 	var cards []Card
 	for _, d := range Catalog() {
+		if only != "" && d.ID != only {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}

@@ -95,9 +95,16 @@ func (c *acpClient) listed(root string) bool {
 	}
 	return false
 }
+// The Valimart Windows bundle identifies its ACP engine as OpenCode. Require
+// both the bundled CLI path and matching branded version for this alias.
+func valimartBundle(home, program, release, reported string) bool {
+	d, _ := Lookup(Valimart)
+	return program == filepath.Join(home, "AppData", "Local", d.WindowsCLI) && reported != "" && strings.TrimSpace(release) == "valimart v"+reported
+}
+
 func (q Chat) acp(ctx context.Context, program string, prev Summary, emit func(string)) (Answer, error) {
 	d, _ := Lookup(q.Provider)
-	if prev.native != "" && prev.path != d.History || version(ctx, program) == "" || !supportsACP(ctx, program) {
+	if prev.native != "" && prev.path != d.History || !supportsACP(ctx, program) {
 		return Answer{}, chatDenied
 	}
 	home, err := os.UserHomeDir()
@@ -141,6 +148,9 @@ func (q Chat) acp(ctx context.Context, program string, prev Summary, emit func(s
 	init, err := c.call("initialize", object{"protocolVersion": 1, "clientCapabilities": object{}})
 	agent := strings.ToLower(str(field(init, "agentInfo"), "name"))
 	identity := agent == string(q.Provider) || q.Provider == Antigravity && (agent == "agy" || agent == "antigravity cli") || q.Provider == Valimart && (agent == "valimart-harness" || agent == "valimart harness")
+	if q.Provider == Valimart && agent == "opencode" {
+		identity = valimartBundle(home, program, inspectCLI(ctx, program, "--version"), str(field(init, "agentInfo"), "version"))
+	}
 	if err != nil || init["protocolVersion"] != float64(1) || !identity {
 		return Answer{}, chatDenied
 	}
