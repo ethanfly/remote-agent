@@ -61,6 +61,7 @@ func inspectCLI(ctx context.Context, path string, args ...string) string {
 		args = append([]string{path}, args...)
 	}
 	cmd := exec.CommandContext(ctx, program, args...)
+	hideWindow(cmd)
 	cmd.Dir = dir
 	cmd.Env = []string{"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "LOCALAPPDATA=" + dir, "PATH=/usr/bin:/bin", "NO_COLOR=1"}
 	if runtime.GOOS == "windows" {
@@ -213,9 +214,6 @@ func scanProvider(ctx context.Context, platform, home string, system []string, c
 		if platform == "windows" {
 			local := filepath.Join(home, "AppData", "Local")
 			programs := filepath.Join(local, "Programs")
-			if d.ID == Valimart {
-				paths = append(paths, filepath.Join(programs, d.Label+" 5", "valimart.exe"))
-			}
 			if d.WindowsCLI != "" {
 				paths = append(paths, filepath.Join(local, d.WindowsCLI))
 			}
@@ -230,7 +228,11 @@ func scanProvider(ctx context.Context, platform, home string, system []string, c
 				dirs = append(dirs, filepath.Join(programs, app, "bin"))
 			}
 			if d.ID == Valimart {
-				desktop = append(desktop, filepath.Join(programs, app+" 5", app+".exe"))
+				// Valimart Harness 5 ships valimart.exe as a Windows GUI client, not a CLI.
+				desktop = append(desktop,
+					filepath.Join(programs, app+" 5", app+".exe"),
+					filepath.Join(programs, app+" 5", "valimart.exe"),
+				)
 			}
 			dirs = append(dirs, filepath.Join(home, "AppData", "Roaming", "npm"))
 			name += ".exe"

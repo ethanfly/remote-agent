@@ -147,6 +147,7 @@ func (q Chat) execute(parent context.Context, program string, prev Summary, emit
 		}
 	}
 	cmd := exec.CommandContext(ctx, program, args...)
+	hideWindow(cmd)
 	cmd.Dir = q.Root
 	out, err := cmd.StdoutPipe()
 	if err != nil {

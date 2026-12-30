@@ -112,6 +112,7 @@ func (q Chat) acp(ctx context.Context, program string, prev Summary, emit func(s
 		return Answer{}, chatDenied
 	}
 	cmd := exec.CommandContext(ctx, program, "acp")
+	hideWindow(cmd)
 	cmd.Dir = q.Root
 	// Use the same home as the read-only history resolver. Do not inherit
 	// provider tokens, database overrides or command startup hooks.

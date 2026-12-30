@@ -101,15 +101,19 @@ func TestProbeLayouts(t *testing.T) {
 				}
 			}
 			if platform == "windows" {
-				put("AppData/Local/Programs/Valimart Harness 5/valimart.exe")
-				cards, _ = scan(context.Background(), platform, home, nil, func(ctx context.Context, p string) string {
-					if filepath.Base(p) == "valimart.exe" {
-						return "5.0.0"
+				gui := filepath.Join("AppData", "Local", "Programs", "Valimart Harness 5", "valimart.exe")
+				put(gui)
+				cards, err = scan(context.Background(), platform, home, nil, func(ctx context.Context, p string) string {
+					if strings.EqualFold(filepath.Clean(p), filepath.Join(home, gui)) {
+						t.Fatalf("GUI launcher must not be executed as CLI: %s", p)
+					}
+					if filepath.Base(p) == "opencode-cli.exe" {
+						return "5.0.17"
 					}
 					return ""
 				})
-				if cards[5].Version != "5.0.0" {
-					t.Fatal(cards)
+				if err != nil || !cards[5].Desktop || cards[5].Version != "5.0.17" || filepath.Base(cards[5].program) != "opencode-cli.exe" {
+					t.Fatal(cards, err)
 				}
 			}
 			cards[0].Version = "1.2.3 private"
@@ -122,5 +126,26 @@ func TestProbeLayouts(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestValimart5GUINotProbedAsCLI(t *testing.T) {
+	home := filepath.Clean(t.TempDir())
+	gui := filepath.Join(home, "AppData", "Local", "Programs", "Valimart Harness 5", "valimart.exe")
+	if err := os.MkdirAll(filepath.Dir(gui), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gui, []byte("fixture"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cards, err := scanProvider(context.Background(), "windows", home, nil, func(ctx context.Context, p string) string {
+		t.Fatalf("unexpected CLI probe of %s", p)
+		return ""
+	}, Valimart)
+	if err != nil || len(cards) != 1 {
+		t.Fatalf("cards=%v err=%v", cards, err)
+	}
+	if !cards[0].Desktop || cards[0].CLI || cards[0].Version != "" {
+		t.Fatalf("expected desktop-only Valimart Harness 5 card, got %+v", cards[0])
 	}
 }
