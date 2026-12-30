@@ -173,6 +173,7 @@ export interface AutoBuildResult {
   version: string
   releases: AgentRelease[]
   pushed: boolean
+  canary?: boolean
   reached: string[]
   queued: string[]
   already_current: string[]

@@ -21,21 +21,21 @@ func TestServerControlSkillContentBudgetAndSchema(t *testing.T) {
 	if len(content) == 0 || len(content) > maxServerControlSkillBytes {
 		t.Fatalf("server control SKILL.md length %d outside (0, %d] budget", len(content), maxServerControlSkillBytes)
 	}
-	for _, want := range []string{"name: " + ServerControlSkillName, "server_config", "device_list", "device_exec"} {
+	for _, want := range []string{"name: " + ServerControlSkillName, "server_config", "device_list", "device_exec", "device_agent"} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("SKILL.md missing %q", want)
 		}
 	}
 	schemas := serverControlToolSchemas()
-	if len(schemas) != 3 {
-		t.Fatalf("expected 3 schemas, got %d", len(schemas))
+	if len(schemas) != 4 {
+		t.Fatalf("expected 4 schemas, got %d", len(schemas))
 	}
 	seen := map[string]bool{}
 	for _, s := range schemas {
 		fn := s["function"].(map[string]any)
 		seen[fn["name"].(string)] = true
 	}
-	for _, want := range []string{"server_config", "device_list", "device_exec"} {
+	for _, want := range []string{"server_config", "device_list", "device_exec", "device_agent"} {
 		if !seen[want] {
 			t.Fatalf("missing tool schema %q", want)
 		}
@@ -270,5 +270,63 @@ func TestHandleFreeHandServerToolAuthAndScoping(t *testing.T) {
 	}
 	if res := c.HandleFreeHandServerTool(ctx, []byte(`{"session_id":"chat_srv_fh","run_id":"`+turn.runID+`","name":"device_list","args":{}}`)); res["ok"] != false {
 		t.Fatalf("expected disabled skill rejection, got %v", res)
+	}
+}
+
+func TestDeviceAgentAuthorizationChecks(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "devagent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := &config.Config{SecretKey: strings.Repeat("k", 32)}
+	c := NewCoordinator(cfg, st, hub.New(st, "test", slog.Default()), sse.NewBroker())
+
+	owner := &store.User{ID: "u_owner", Username: "owner", Role: "admin"}
+	op := &store.User{ID: "u_op", Username: "op", Role: "user"}
+	dev := &store.Device{
+		ID:           "dev_native_1",
+		OwnerID:      owner.ID,
+		Name:         "DevBox",
+		OS:           "windows",
+		Arch:         "amd64",
+		Version:      "1.17.2",
+		Status:       "online",
+		TokenHash:    "hash-dev-native-1",
+		AllowedRoots: []string{`C:\work`},
+		Policy:       proto.DefaultDevicePolicy(),
+	}
+	seedFreeHandTestDevice(t, st, owner, dev)
+	if err := st.CreateUser(ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertDeviceGrant(ctx, &store.DeviceGrant{DeviceID: dev.ID, UserID: op.ID, Role: proto.RoleOperator, GrantedBy: owner.ID}); err != nil {
+		t.Fatal(err)
+	}
+	// Agent Center not yet enabled -> rejected even for owner.
+	if _, err := c.executeServerControlTool(ctx, owner, dev, "s1", deviceAgentToolName,
+		json.RawMessage(`{"device":"DevBox","action":"probe"}`)); err == nil || !strings.Contains(err.Error(), "Agent Center") {
+		t.Fatalf("expected Agent Center disabled rejection, got %v", err)
+	}
+	// Enable Agent Center for owner.
+	freshDev, err := st.GetDeviceByID(ctx, dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := freshDev.Policy
+	pol.AgentCenterOwner = owner.ID
+	if err := st.UpdateDeviceConfig(ctx, freshDev, freshDev.Name, freshDev.AllowedRoots, pol); err != nil {
+		t.Fatal(err)
+	}
+	// Operator still rejected for native agent delegation.
+	if _, err := c.executeServerControlTool(ctx, op, dev, "s1", deviceAgentToolName,
+		json.RawMessage(`{"device":"DevBox","action":"probe"}`)); err == nil || !strings.Contains(err.Error(), "Agent Center") {
+		t.Fatalf("expected non-owner operator rejection, got %v", err)
+	}
+	// Offline hub rejected cleanly for owner.
+	if _, err := c.executeServerControlTool(ctx, owner, dev, "s1", deviceAgentToolName,
+		json.RawMessage(`{"device":"DevBox","action":"probe"}`)); err == nil || !strings.Contains(err.Error(), "offline") {
+		t.Fatalf("expected offline rejection, got %v", err)
 	}
 }

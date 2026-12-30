@@ -37,7 +37,7 @@ type History struct {
 	DefaultRoot   string
 }
 
-var hidden = regexp.MustCompile(`(?is)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)|(?:authorization|bearer|cookie|password|passwd|api[_-]?key|access[_-]?key|secret|token|密码|密钥)["']?\s*[:= ]+[^\r\n]*|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]{6,}|[a-z0-9_-]{32,}|://[^/\s]+@|<(?:think|thinking|reasoning)>.*?(?:</(?:think|thinking|reasoning)>|$)`)
+var hidden = regexp.MustCompile(`(?is)-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|$)|(?:authorization|bearer|cookie|password|passwd|api[_-]?key|access[_-]?key|secret|token|密码|密钥)["']?\s*[:= ]+[^\r\n]*|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|glpat-|npm_|pypi-)[a-z0-9_-]{6,}|(?-i:(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})|://[^/\s]+@|<(?:think|thinking|reasoning)>.*?(?:</(?:think|thinking|reasoning)>|$)`)
 
 func Clean(s string, n int) string {
 	s = strings.TrimSpace(hidden.ReplaceAllString(s, "[已隐藏]"))

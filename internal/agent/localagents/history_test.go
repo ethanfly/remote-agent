@@ -113,6 +113,33 @@ func TestHistory(t *testing.T) {
 	}
 }
 
+func TestCleanPreservesTechnicalIDsAndRedactsSecrets(t *testing.T) {
+	commit := "0123456789abcdef0123456789abcdef01234567"
+	sha := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	uuidStr := "550e8400-e29b-41d4-a716-446655440000"
+	ident := "very_long_go_identifier_name_without_secrets_1234"
+	input := "commit " + commit + " sha256 " + sha + " uuid " + uuidStr + " id " + ident
+	if got := Clean(input, 4096); got != input {
+		t.Fatalf("technical IDs were unexpectedly redacted: got %q, want %q", got, input)
+	}
+	secrets := []string{
+		"sk-test1234567890",
+		"ghp_abcdef1234567890",
+		"AKIAIOSFODNN7EXAMPLE",
+		"AIzaSyD-1234567890abcdefghijklmnopqrs",
+		"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+		"token=supersecret",
+		"<thinking>internal chain</thinking>",
+		"-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----",
+	}
+	for _, s := range secrets {
+		got := Clean("prefix "+s+" suffix", 4096)
+		if strings.Contains(got, "supersecret") || strings.Contains(got, "EXAMPLE") || strings.Contains(got, "internal chain") || strings.Contains(got, "test1234567890") || strings.Contains(got, "PRIVATE KEY") || strings.Contains(got, "dozjgNryP4") || strings.Contains(got, "AIzaSyD") || strings.Contains(got, "ghp_abcdef") {
+			t.Fatalf("secret was not redacted: input=%q got=%q", s, got)
+		}
+	}
+}
+
 func fixtureDB(t *testing.T, path string, id Provider, root string) {
 	db, e := sql.Open("sqlite", path)
 	if e != nil {

@@ -76,6 +76,47 @@ func main() {
 				return
 			}
 			prompt := p["prompt"].([]any)[0].(msg)["text"]
+			if prompt == "tools-and-perm" {
+				enc.Encode(msg{"jsonrpc": "2.0", "method": "session/update", "params": msg{"sessionId": "abc", "update": msg{
+					"sessionUpdate": "plan",
+					"entries":       []msg{{"content": "Inspect workspace", "status": "in_progress"}},
+				}}})
+				enc.Encode(msg{"jsonrpc": "2.0", "method": "session/update", "params": msg{"sessionId": "abc", "update": msg{
+					"sessionUpdate": "tool_call",
+					"toolCallId":    "tc-1",
+					"title":         "Read README.md",
+					"status":        "in_progress",
+				}}})
+				enc.Encode(msg{"jsonrpc": "2.0", "id": 99, "method": "session/request_permission", "params": msg{
+					"sessionId": "abc",
+					"toolCall":  msg{"toolCallId": "tc-1", "title": "Read README.md"},
+					"options":   []msg{{"optionId": "allow-1", "kind": "allow_once"}, {"optionId": "deny-1", "kind": "reject_once"}},
+				}})
+				var permResp struct {
+					ID     int
+					Result msg
+				}
+				if dec.Decode(&permResp) != nil || permResp.ID != 99 {
+					return
+				}
+				outcome, _ := permResp.Result["outcome"].(msg)
+				if outcome["outcome"] == "selected" && outcome["optionId"] == "allow-1" {
+					enc.Encode(msg{"jsonrpc": "2.0", "method": "session/update", "params": msg{"sessionId": "abc", "update": msg{
+						"sessionUpdate": "tool_call_update",
+						"toolCallId":    "tc-1",
+						"title":         "Read README.md",
+						"status":        "completed",
+					}}})
+					enc.Encode(msg{"jsonrpc": "2.0", "method": "session/update", "params": msg{"sessionId": "abc", "update": msg{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       msg{"type": "text", "text": "approved-done"},
+					}}})
+					result["stopReason"] = "end_turn"
+				} else {
+					result["stopReason"] = "cancelled"
+				}
+				break
+			}
 			for _, piece := range []string{"he", "llo"} {
 				enc.Encode(msg{"jsonrpc": "2.0", "method": "session/update", "params": msg{"sessionId": "abc", "update": msg{"sessionUpdate": "agent_message_chunk", "content": msg{"type": "text", "text": piece}}}})
 			}

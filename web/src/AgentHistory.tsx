@@ -3,7 +3,7 @@ import { NativeChat } from './NativeChat'
 import { req } from './api'
 import { Choice, choiceItems } from './Choice'
 import { IconArchive, IconChat, IconFolder, IconPencil, IconPin, IconPlus, IconRefresh, IconSearch } from './Icons'
-import { nativeSlot } from './nativeSession'
+import { collectWorkDirs, nativeSlot } from './nativeSession'
 import type { Device } from './types'
 
 type Meta = { Alias: string; Archived: boolean; Pinned: boolean }
@@ -124,6 +124,7 @@ export function AgentHistory({
   const busy = run || !!opening
   const itemCount = page?.Items?.length || 0
   const combinedError = error || probeError || ''
+  const workDirOptions = collectWorkDirs(roots, page?.DefaultRoot, (page?.Items || []).map(x => x.Project))
 
   return (
     <>
@@ -310,6 +311,7 @@ export function AgentHistory({
           requireLocal={requireLocal}
           disabled={!!opening}
           workDir={item ? undefined : (work ?? root)}
+          workDirOptions={item ? undefined : workDirOptions}
           workDirDisabled={busy || !!created}
           onWorkDirChange={setWork}
           history={detail?.Messages || []}

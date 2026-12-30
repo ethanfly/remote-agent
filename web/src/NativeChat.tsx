@@ -1,9 +1,19 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError, req } from './api'
+import { connectEvents } from './events'
 import { IconArrowUp, IconCheck, IconCopy, IconCpu, IconFolder, IconRefresh, IconShield, IconStop } from './Icons'
 import { Markdown } from './Markdown'
 import { VirtualList } from './VirtualList'
-import { nativeControl, nativeSlot, resumeID, type Scope, type Reply } from './nativeSession'
+import {
+  nativeActive,
+  nativeControl,
+  nativeSlot,
+  providerModelPresets,
+  resumeID,
+  type ProgressStep,
+  type Reply,
+  type Scope,
+} from './nativeSession'
 
 type Message = { Role: string; Text: string }
 type Props = Scope & {
@@ -14,6 +24,7 @@ type Props = Scope & {
   requireLocal?: boolean
   disabled: boolean
   workDir?: string
+  workDirOptions?: string[]
   workDirDisabled?: boolean
   onWorkDirChange?: (value: string) => void
   history: Message[]
@@ -22,6 +33,44 @@ type Props = Scope & {
   onRunning: (value: boolean) => void
   onComplete: () => void
   onSession: (id: string) => void
+}
+
+function stepStatusLabel(status?: string) {
+  switch ((status || '').toLowerCase()) {
+    case 'completed':
+    case 'done':
+      return '完成'
+    case 'failed':
+    case 'error':
+      return '失败'
+    case 'denied':
+    case 'cancelled':
+      return '已拒绝'
+    case 'pending':
+      return '待执行'
+    default:
+      return '执行中'
+  }
+}
+
+function stepKindLabel(kind: string) {
+  switch (kind) {
+    case 'tool':
+      return '工具'
+    case 'plan':
+      return '规划'
+    case 'permission':
+      return '权限'
+    default:
+      return '步骤'
+  }
+}
+
+function shortPathLabel(path: string) {
+  const cleaned = path.replace(/[\\/]+$/, '')
+  const parts = cleaned.split(/[\\/]/)
+  const tail = parts[parts.length - 1]
+  return tail && tail !== cleaned ? `${tail} (${cleaned})` : cleaned
 }
 
 function BrandAvatar() {
@@ -34,7 +83,7 @@ function BrandAvatar() {
 
 export function NativeChat({
   device, deviceName, deviceOnline = true, provider, root, id, label,
-  readOnly, requireLocal, disabled, workDir, workDirDisabled, onWorkDirChange,
+  readOnly, requireLocal, disabled, workDir, workDirOptions, workDirDisabled, onWorkDirChange,
   history, start, header, onRunning, onComplete, onSession,
 }: Props) {
   const slot = nativeSlot({ device, provider, root, id })
@@ -43,6 +92,7 @@ export function NativeChat({
   const [reply, setReply] = useState<Reply>()
   const [turns, setTurns] = useState<Message[]>([])
   const [model, setModel] = useState('')
+  const [customModel, setCustomModel] = useState(false)
   const [prompt, setPrompt] = useState('')
   const [error, setError] = useState('')
   const [sending, setSending] = useState(false)
@@ -52,6 +102,7 @@ export function NativeChat({
   const running = !!key && !reply?.Done
   const callbacks = useRef({ onComplete, onSession })
   callbacks.current = { onComplete, onSession }
+  const modelPresets = providerModelPresets(provider)
 
   useEffect(() => {
     const el = textareaRef.current
@@ -74,10 +125,53 @@ export function NativeChat({
     if (reply.ID) callbacks.current.onComplete()
   }, [key, reply, slot, id])
 
+  // P1-6: Attach to an active server-side run from another browser/device when opening this session.
+  useEffect(() => {
+    if (key || readOnly || !root) return
+    const controller = new AbortController()
+    req<Reply>(url, {
+      method: 'POST',
+      signal: controller.signal,
+      body: JSON.stringify(nativeActive(root, provider, id)),
+    }).then(state => {
+      if (controller.signal.aborted) return
+      if (state.Active && state.Key) {
+        sessionStorage.setItem(slot, state.Key)
+        setKey(state.Key)
+        setReply(state)
+      }
+    }).catch(() => {})
+    return () => controller.abort()
+  }, [key, readOnly, root, provider, id, url, slot])
+
+  // P0-3: Subscribe to user SSE stream for instant native_chat updates with adaptive polling fallback.
   useEffect(() => {
     if (!running) return
     const controller = new AbortController()
-    let timer: number
+    let timer = 0
+    let sseLive = false
+    let closed = false
+
+    const stream = connectEvents('/api/v1/events', (st) => {
+      sseLive = st === '已连接'
+    })
+    stream.addEventListener('native_chat', (event) => {
+      if (closed) return
+      try {
+        const payload = JSON.parse(event.data) as {
+          device?: string
+          key?: string
+          state?: Reply
+        }
+        if (payload.device === device && payload.key === key && payload.state) {
+          setReply(payload.state)
+          setError('')
+        }
+      } catch {
+        // Ignore malformed frame and rely on fallback poll.
+      }
+    })
+
     async function poll() {
       try {
         const state = await req<Reply>(url, {
@@ -99,11 +193,18 @@ export function NativeChat({
         }
         setError(String(e) + ' · 正在重连')
       }
-      timer = window.setTimeout(poll, 700)
+      if (!controller.signal.aborted) {
+        timer = window.setTimeout(poll, sseLive ? 4500 : 900)
+      }
     }
     void poll()
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [key, running, url, root, provider, slot])
+    return () => {
+      closed = true
+      controller.abort()
+      clearTimeout(timer)
+      stream.close()
+    }
+  }, [key, running, url, root, provider, slot, device])
 
   const canSend = !disabled && !sending && !running && !readOnly && !!root && !!prompt.trim()
   async function send(stop: boolean) {
@@ -236,18 +337,45 @@ export function NativeChat({
         {running && (
           <div className="thinking-row" role="status">
             <BrandAvatar />
-            <div className="thinking">
-              <span className="dots"><i /><i /><i /></span>
-              <span>{reply?.Status || `正在与 ${label} 交互…`}</span>
+            <div className="native-thinking-body">
+              <div className="thinking">
+                <span className="dots"><i /><i /><i /></span>
+                <span>{reply?.Status || `正在与 ${label} 交互…`}</span>
+              </div>
+              {!!reply?.Steps?.length && (
+                <div className="native-steps-list">
+                  {reply.Steps.map((step: ProgressStep, idx: number) => (
+                    <div key={`${step.kind}-${step.id || idx}`} className={`native-step-item is-${(step.status || 'in_progress').toLowerCase()}`}>
+                      <span className="native-step-kind">{stepKindLabel(step.kind)}</span>
+                      <span className="native-step-title">{step.title}</span>
+                      <span className="native-step-status">{stepStatusLabel(step.status)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
+        )}
+        {!running && !!reply?.Steps?.length && (
+          <details className="native-steps-done">
+            <summary>本轮执行轨迹（{reply.Steps.length} 步）</summary>
+            <div className="native-steps-list">
+              {reply.Steps.map((step: ProgressStep, idx: number) => (
+                <div key={`${step.kind}-${step.id || idx}`} className={`native-step-item is-${(step.status || 'completed').toLowerCase()}`}>
+                  <span className="native-step-kind">{stepKindLabel(step.kind)}</span>
+                  <span className="native-step-title">{step.title}</span>
+                  <span className="native-step-status">{stepStatusLabel(step.status)}</span>
+                </div>
+              ))}
+            </div>
+          </details>
         )}
       </VirtualList>
 
       <div className="composer-dock">
-        {error && (
+        {(error || (reply?.Done && reply.Error)) && (
           <div className="native-composer-alert">
-            <div className="alert alert-err" role="alert">{error}</div>
+            <div className="alert alert-err" role="alert">{error || reply?.Error}</div>
           </div>
         )}
         {readOnly && !running ? (
@@ -268,12 +396,35 @@ export function NativeChat({
                 <span className="native-workdir-label">工作目录</span>
                 <input
                   className="native-workdir-input mono"
+                  list={`native-workdirs-${provider}`}
                   disabled={workDirDisabled}
                   value={workDir ?? root}
                   placeholder="输入设备上的绝对路径"
                   aria-label="工作目录"
                   onChange={e => onWorkDirChange(e.target.value)}
                 />
+                {!!workDirOptions?.length && (
+                  <>
+                    <datalist id={`native-workdirs-${provider}`}>
+                      {workDirOptions.map(dir => <option key={dir} value={dir} />)}
+                    </datalist>
+                    {!workDirDisabled && (
+                      <select
+                        className="native-workdir-select"
+                        aria-label="快速选择工作目录"
+                        value={workDirOptions.includes(workDir ?? root) ? (workDir ?? root) : ''}
+                        onChange={e => {
+                          if (e.target.value) onWorkDirChange(e.target.value)
+                        }}
+                      >
+                        <option value="">常用目录…</option>
+                        {workDirOptions.map(dir => (
+                          <option key={dir} value={dir}>{shortPathLabel(dir)}</option>
+                        ))}
+                      </select>
+                    )}
+                  </>
+                )}
               </div>
             )}
 
@@ -300,14 +451,48 @@ export function NativeChat({
 
             <div className="composer-toolbar">
               <div className="composer-tools-left">
-                <label className="native-model-pill" title="可选：覆盖本机 CLI 默认模型">
+                <label className="native-model-pill" title="可选：选择预设或自定义覆盖本机 CLI 模型">
                   <IconCpu size={13} />
-                  <input
-                    aria-label="原生模型"
-                    placeholder="本机默认模型"
-                    value={model}
-                    onChange={e => setModel(e.target.value)}
-                  />
+                  {modelPresets.length > 0 && !customModel && (!model || modelPresets.includes(model)) ? (
+                    <select
+                      className="native-model-select"
+                      aria-label="原生模型"
+                      value={model}
+                      onChange={e => {
+                        if (e.target.value === '__custom__') {
+                          setCustomModel(true)
+                          setModel('')
+                        } else {
+                          setModel(e.target.value)
+                        }
+                      }}
+                    >
+                      <option value="">本机默认模型</option>
+                      {modelPresets.map(m => (
+                        <option key={m} value={m}>{m}</option>
+                      ))}
+                      <option value="__custom__">自定义模型…</option>
+                    </select>
+                  ) : (
+                    <>
+                      <input
+                        aria-label="原生模型"
+                        placeholder="输入自定义模型名"
+                        value={model}
+                        onChange={e => setModel(e.target.value)}
+                      />
+                      {modelPresets.length > 0 && (
+                        <button
+                          type="button"
+                          className="native-model-reset"
+                          title="返回预设列表"
+                          onClick={() => { setCustomModel(false); setModel('') }}
+                        >
+                          预设
+                        </button>
+                      )}
+                    </>
+                  )}
                 </label>
                 <span className="composer-summary" role="status">{statusText}</span>
               </div>

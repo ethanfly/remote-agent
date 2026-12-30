@@ -255,6 +255,13 @@ func TestAgentCenter(t *testing.T) {
 	if waitChat("回答中")["Text"] != "hello" {
 		t.Fatal("snapshot")
 	}
+	// Verify server-side active run lookup for cross-device resume.
+	activeReq := map[string]string{"Root": workDir, "Provider": "codex", "ID": chat["ID"], "Action": "active"}
+	codeAct, dataAct := doJSON(t, hc, "POST", base+"/agents/chat", ownerAuth.Token, activeReq)
+	var activeState map[string]any
+	if codeAct != 200 || json.Unmarshal(dataAct, &activeState) != nil || activeState["Active"] != true || activeState["Key"] != "native-test-002" {
+		t.Fatalf("expected active run lookup to return native-test-002, got %d %s", codeAct, dataAct)
+	}
 	chat["Key"] = "native-test-003"
 	chat["Action"] = "start"
 	post(ownerAuth.Token, 409)
@@ -503,7 +510,7 @@ func TestAgentCenter(t *testing.T) {
 	chat["Prompt"] = "test $(literal)"
 	chat["Key"] = "native-test-005"
 	post(ownerAuth.Token, 200)
-	waitChat("执行失败，请检查审批、CLI、登录和会话目录")
+	waitChat("需要设备本机确认（未在设备上点击同意或设备无确认弹窗）")
 	pol.RequireLocalHighRisk = false
 	update()
 	_, chatAudit := doJSON(t, hc, "GET", ts.URL+"/api/v1/audit?device_id="+d.ID+"&tool=agents.chat", ownerAuth.Token, nil)

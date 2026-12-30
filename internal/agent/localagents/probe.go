@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,7 +42,28 @@ func version(ctx context.Context, path string) string {
 	}
 	return match[1]
 }
+type cliCacheKey struct {
+	path string
+	arg  string
+	size int64
+	mod  int64
+}
+
+var cliInspectCache sync.Map // cliCacheKey -> string
+
 func inspectCLI(ctx context.Context, path string, args ...string) string {
+	var cacheKey cliCacheKey
+	canCache := len(args) == 1
+	if canCache {
+		if fi, err := os.Stat(path); err == nil {
+			cacheKey = cliCacheKey{path: path, arg: args[0], size: fi.Size(), mod: fi.ModTime().UnixNano()}
+			if cached, ok := cliInspectCache.Load(cacheKey); ok {
+				return cached.(string)
+			}
+		} else {
+			canCache = false
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	dir, err := os.MkdirTemp("", "agent-version-")
@@ -73,7 +95,11 @@ func inspectCLI(ctx context.Context, path string, args ...string) string {
 	if cmd.Run() != nil || len(buf) >= 32768 {
 		return ""
 	}
-	return string(buf)
+	out := string(buf)
+	if canCache {
+		cliInspectCache.Store(cacheKey, out)
+	}
+	return out
 }
 func supportsACP(ctx context.Context, path string) bool {
 	match := regexp.MustCompile(`(?m)^\s*(?:[a-zA-Z_-]+\s+)?acp(?:\s|$)`).FindStringSubmatch(inspectCLI(ctx, path, "--help"))
@@ -126,11 +152,28 @@ func Probe(ctx context.Context) ([]Card, error) {
 	if err != nil {
 		return nil, err
 	}
-	cards, err := scan(ctx, runtime.GOOS, home, trustedPath(home, os.Getenv("PATH")), version)
-	for i, c := range cards {
-		cards[i].Write = c.Version != "" && (!usesACP(c.ID) || supportsACP(ctx, c.program))
+	catalog := Catalog()
+	system := trustedPath(home, os.Getenv("PATH"))
+	cards := make([]Card, len(catalog))
+	var wg sync.WaitGroup
+	for i, d := range catalog {
+		wg.Add(1)
+		go func(idx int, id Provider) {
+			defer wg.Done()
+			found, e := scanProvider(ctx, runtime.GOOS, home, system, version, id)
+			if e != nil || len(found) != 1 {
+				return
+			}
+			c := found[0]
+			c.Write = c.Version != "" && (!usesACP(c.ID) || supportsACP(ctx, c.program))
+			cards[idx] = c
+		}(i, d.ID)
 	}
-	return cards, err
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return cards, nil
 }
 
 // Ignore relative entries, project bins and arbitrary PATH overrides.

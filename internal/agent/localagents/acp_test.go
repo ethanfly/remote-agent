@@ -103,6 +103,31 @@ func TestACP(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(home, name+".cancel")); err != nil {
 				t.Fatal(err)
 			}
+			// Verify ACP tool/plan progress events and policy-gated permission handling.
+			q.Prompt = "tools-and-perm"
+			var deniedSteps []ProgressStep
+			if _, err := RunChatWithOptions(ctx, q, []string{home}, func() bool { return allowed }, ChatOptions{
+				OnStep:         func(s ProgressStep) { deniedSteps = append(deniedSteps, s) },
+				AutoApproveACP: false,
+			}); err == nil {
+				t.Fatal("expected permission denial when AutoApproveACP is false")
+			} else if code, _ := ChatErrorInfo(err); code != "permission_denied" {
+				t.Fatalf("expected permission_denied code, got %q (%v)", code, err)
+			}
+			if len(deniedSteps) < 3 {
+				t.Fatalf("expected plan + tool + cancelled permission steps, got %+v", deniedSteps)
+			}
+			var approvedSteps []ProgressStep
+			ans, err := RunChatWithOptions(ctx, q, []string{home}, func() bool { return allowed }, ChatOptions{
+				OnStep:         func(s ProgressStep) { approvedSteps = append(approvedSteps, s) },
+				AutoApproveACP: true,
+			})
+			if err != nil || ans.Text != "approved-done" {
+				t.Fatalf("expected auto-approved ACP turn to succeed, got ans=%+v err=%v", ans, err)
+			}
+			if len(approvedSteps) < 4 {
+				t.Fatalf("expected plan + tool + allowed permission + tool_call_update steps, got %+v", approvedSteps)
+			}
 		})
 	}
 }

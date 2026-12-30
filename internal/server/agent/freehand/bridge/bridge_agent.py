@@ -191,6 +191,52 @@ SERVER_TOOL_SPECS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "type": "function",
+        "name": "device_agent",
+        "description": (
+            "Probe installed native local coding agents or delegate a prompt to one "
+            "(codex, claude, opencode, antigravity, valimart, pi) on an authorized device "
+            "owned by the current user with Agent Center enabled."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string",
+                    "description": "Target device ID or exact device name.",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["probe", "chat"],
+                    "description": "'probe' lists installed native agents; 'chat' delegates a prompt.",
+                },
+                "provider": {
+                    "type": "string",
+                    "enum": ["codex", "claude", "opencode", "antigravity", "valimart", "pi"],
+                    "description": "Required for action='chat': native agent provider.",
+                },
+                "root": {
+                    "type": "string",
+                    "description": "Required for action='chat': authorized absolute working directory on target device.",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": "Required for action='chat': task instruction for the native agent.",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional 64-hex native session ID to resume.",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model override.",
+                },
+            },
+            "required": ["device", "action"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -476,6 +522,24 @@ class BridgeAgent(_fh.Agent):
             except (TypeError, ValueError):
                 pass
         return self._call_bridge_tool("device_exec", clean, k, self._server_tool_url, "server", timeout=http_timeout)
+
+    def tool_device_agent(self, args: dict[str, Any], k: int) -> str:
+        device = str(args.get("device") or "").strip()
+        if not device:
+            return "device_agent: device (ID or exact name) is required"
+        action = str(args.get("action") or "").strip().lower()
+        if action not in ("probe", "chat"):
+            return "device_agent: action must be 'probe' or 'chat'"
+        clean: dict[str, Any] = {"device": device, "action": action}
+        if action == "chat":
+            for field in ("provider", "root", "prompt", "session_id", "model"):
+                val = str(args.get(field) or "").strip() if field != "prompt" else str(args.get(field) or "")
+                if val:
+                    clean[field] = val
+            if not clean.get("provider") or not clean.get("root") or not str(clean.get("prompt") or "").strip():
+                return "device_agent: action='chat' requires provider, root, and prompt"
+        timeout = 60 if action == "probe" else 900
+        return self._call_bridge_tool("device_agent", clean, k, self._server_tool_url, "server", timeout=timeout)
 
     def _call_ov_tool(self, name: str, clean_args: dict[str, Any], k: int) -> str:
         return self._call_bridge_tool(name, clean_args, k, self._ov_tool_url, "ov", timeout=45)

@@ -4,7 +4,7 @@
 #   .\scripts\release.ps1 -Version 1.9.1 -Publish -ServerUrl https://agent.example.com
 #   .\scripts\release.ps1 -Version 1.9.1 -Publish -ServerUrl $env:RA_SERVER_URL -Cookie $env:RA_SESSION -PushAll
 param(
-    [string]$Version = "1.17.2",
+    [string]$Version = "1.18.0",
     [switch]$SkipTests,
     [string[]]$Platforms = @("windows/amd64", "linux/amd64"),
     [switch]$BuildServer,
@@ -16,6 +16,7 @@ param(
     [string]$Cookie = "",
     [string]$Notes = "",
     [switch]$PushAll,
+    [string[]]$CanaryDeviceIds = @(),
     [string]$ServerVersion = ""
 )
 
@@ -169,7 +170,16 @@ try {
                 Write-Host "    Published OK: $pbody" -ForegroundColor Green
             }
 
-            if ($PushAll) {
+            if ($CanaryDeviceIds.Count -gt 0) {
+                $cleanIds = @($CanaryDeviceIds | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+                if ($cleanIds.Count -gt 0) {
+                    Write-Host "==> Pushing canary update to $($cleanIds.Count) device(s) ($ServerUrl)..." -ForegroundColor Cyan
+                    $payload = (@{ device_ids = $cleanIds; version = $Version } | ConvertTo-Json -Compress)
+                    $pushArgs = @("-sS", "-X", "POST", "$ServerUrl/api/v1/agent/push-update", "-H", "Content-Type: application/json", "--data-binary", $payload) + $authArgs + @("-b", $cookieJar)
+                    $pushOut = & curl.exe @pushArgs
+                    Write-Host "    Canary push result: $pushOut" -ForegroundColor Green
+                }
+            } elseif ($PushAll) {
                 Write-Host "==> Pushing update to fleet ($ServerUrl)..." -ForegroundColor Cyan
                 $pushArgs = @("-sS", "-X", "POST", "$ServerUrl/api/v1/agent/push-update", "-H", "Content-Type: application/json", "--data-binary", "{}") + $authArgs + @("-b", $cookieJar)
                 $pushOut = & curl.exe @pushArgs

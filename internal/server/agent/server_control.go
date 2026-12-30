@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ethanfly/remote-agent/internal/agent/localagents"
 	"github.com/ethanfly/remote-agent/internal/server/auth"
 	"github.com/ethanfly/remote-agent/internal/store"
 	"github.com/ethanfly/remote-agent/proto"
@@ -28,6 +29,7 @@ const (
 	serverConfigToolName = "server_config"
 	deviceListToolName   = "device_list"
 	deviceExecToolName   = "device_exec"
+	deviceAgentToolName  = "device_agent"
 
 	maxServerControlSkillBytes = 5600
 	maxSkillContentRunes       = 120000
@@ -35,7 +37,7 @@ const (
 )
 
 // ServerControlSkillDescription describes when agents should use the server control skill.
-const ServerControlSkillDescription = "Manage Remote Agent server configuration (skills, MCP servers, model profiles), inspect authorized devices, and execute tools on other authorized devices via control-plane tools (server_config, device_list, device_exec). Use whenever asked to view or change server skills/MCP/models, check online devices, or coordinate across multiple devices."
+const ServerControlSkillDescription = "Manage Remote Agent server configuration (skills, MCP servers, model profiles), inspect authorized devices, execute tools on other authorized devices, and delegate tasks to native local agents (codex, claude, opencode, antigravity, valimart, pi) via control-plane tools (server_config, device_list, device_exec, device_agent). Use whenever asked to view or change server skills/MCP/models, check online devices, coordinate across multiple devices, or invoke a device's native coding agent."
 
 // ServerControlSkillContent returns the built-in SKILL.md seeded once into agent_skills.
 func ServerControlSkillContent() string {
@@ -77,6 +79,13 @@ always stay on the server and are never exposed in responses or containers.
    - Check the target device's ` + "`os`" + ` via ` + "`device_list`" + ` first: use PowerShell syntax on Windows and POSIX sh/bash on Linux/macOS.
    - All calls go through the target device's policy, approval center, and audit log.
 
+4. ` + "`device_agent`" + ` — Probe or delegate tasks to a native local coding agent (` + "`codex`" + `, ` + "`claude`" + `, ` + "`opencode`" + `, ` + "`antigravity`" + `, ` + "`valimart`" + `, ` + "`pi`" + `) on an authorized device where the current user is the device owner and Agent Center is enabled.
+   - Parameters:
+     - ` + "`device`" + ` (required): target device ID or exact device name.
+     - ` + "`action`" + ` (required): ` + "`\"probe\"`" + ` (inspect installed native agents) or ` + "`\"chat\"`" + ` (delegate a prompt to a native agent).
+     - For ` + "`\"chat\"`" + `: ` + "`provider`" + ` (required), ` + "`root`" + ` (required authorized absolute working directory on target device), ` + "`prompt`" + ` (required), ` + "`session_id`" + ` (optional 64-hex native session ID to resume), ` + "`model`" + ` (optional model override).
+   - Always runs through the target device's Agent Center ownership check, allowed roots, approval policy, and audit log.
+
 ## Safety Rules
 
 - Always inspect current state (` + "`list`/`get`" + `) before updating or deleting configs.
@@ -116,7 +125,7 @@ func (c *Coordinator) EnsureServerControlSkill(ctx context.Context) {
 
 func isServerControlToolName(name string) bool {
 	switch name {
-	case serverConfigToolName, deviceListToolName, deviceExecToolName:
+	case serverConfigToolName, deviceListToolName, deviceExecToolName, deviceAgentToolName:
 		return true
 	default:
 		return false
@@ -220,6 +229,49 @@ func serverControlToolSchemas() []map[string]any {
 				},
 			},
 		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        deviceAgentToolName,
+				"description": "Probe installed native local coding agents or delegate a prompt to one (codex, claude, opencode, antigravity, valimart, pi) on an authorized device owned by the current user with Agent Center enabled.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"device": map[string]any{
+							"type":        "string",
+							"description": "Target device ID or exact device name.",
+						},
+						"action": map[string]any{
+							"type":        "string",
+							"enum":        []string{"probe", "chat"},
+							"description": "'probe' lists installed native agents; 'chat' sends a prompt to a native agent.",
+						},
+						"provider": map[string]any{
+							"type":        "string",
+							"enum":        []string{"codex", "claude", "opencode", "antigravity", "valimart", "pi"},
+							"description": "Required for action='chat': target native agent provider.",
+						},
+						"root": map[string]any{
+							"type":        "string",
+							"description": "Required for action='chat': authorized absolute working directory on the target device.",
+						},
+						"prompt": map[string]any{
+							"type":        "string",
+							"description": "Required for action='chat': task instruction to send to the native agent.",
+						},
+						"session_id": map[string]any{
+							"type":        "string",
+							"description": "Optional 64-hex native session ID to continue an existing conversation.",
+						},
+						"model": map[string]any{
+							"type":        "string",
+							"description": "Optional model override supported by the local CLI.",
+						},
+					},
+					"required": []string{"device", "action"},
+				},
+			},
+		},
 	}
 }
 
@@ -272,6 +324,9 @@ func (c *Coordinator) executeServerControlTool(ctx context.Context, user *store.
 	// flow are used without duplicating a wrapper card.
 	if name == deviceExecToolName {
 		return c.executeCrossDeviceTool(ctx, user, sessionID, args)
+	}
+	if name == deviceAgentToolName {
+		return c.executeCrossDeviceAgentTool(ctx, user, sessionID, args)
 	}
 
 	if len(args) == 0 {
@@ -522,6 +577,110 @@ func (c *Coordinator) executeCrossDeviceTool(ctx context.Context, user *store.Us
 		"tool":        tool,
 		"status":      rec.Status,
 		"output":      out,
+		"error":       rec.ErrorText,
+	})
+	wrapped.OutputText = string(b)
+	return &wrapped, nil
+}
+
+func (c *Coordinator) executeCrossDeviceAgentTool(ctx context.Context, user *store.User, sessionID string, args json.RawMessage) (*store.ToolCallRecord, error) {
+	var in struct {
+		Device    string `json:"device"`
+		Action    string `json:"action"`
+		Provider  string `json:"provider"`
+		Root      string `json:"root"`
+		Prompt    string `json:"prompt"`
+		SessionID string `json:"session_id"`
+		Model     string `json:"model"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return nil, errors.New("arguments must be a JSON object")
+	}
+	action := strings.ToLower(strings.TrimSpace(in.Action))
+	if action != "probe" && action != "chat" {
+		return nil, errors.New("action must be 'probe' or 'chat'")
+	}
+	targetDev, err := c.resolveAuthorizedDevice(ctx, user, in.Device)
+	if err != nil {
+		return nil, err
+	}
+	if targetDev.OwnerID != user.ID || targetDev.Policy.AgentCenterOwner != user.ID {
+		return nil, fmt.Errorf("device %s (%s) does not have Agent Center enabled for the current owner", targetDev.Name, targetDev.ID)
+	}
+	if c.hub == nil || !c.hub.IsOnline(targetDev.ID) {
+		return nil, fmt.Errorf("device %s (%s) is offline", targetDev.Name, targetDev.ID)
+	}
+	if action == "probe" {
+		if !c.hub.SupportsTool(targetDev.ID, proto.AgentProbe) {
+			return nil, fmt.Errorf("device %s (%s) agent does not support native agent probe", targetDev.Name, targetDev.ID)
+		}
+		rec, runErr := c.ProbeAgents(ctx, user, targetDev)
+		if runErr != nil || rec == nil {
+			return rec, runErr
+		}
+		var cards []localagents.Card
+		if rec.Status == proto.CallStatusSucceeded && len(rec.RawOutput) > 0 {
+			_ = json.Unmarshal(rec.RawOutput, &cards)
+		}
+		wrapped := *rec
+		b, _ := json.Marshal(map[string]any{
+			"device_id":   targetDev.ID,
+			"device_name": targetDev.Name,
+			"action":      "probe",
+			"status":      rec.Status,
+			"agents":      cards,
+			"error":       rec.ErrorText,
+		})
+		wrapped.OutputText = string(b)
+		return &wrapped, nil
+	}
+
+	if !c.hub.SupportsTool(targetDev.ID, proto.AgentChat) {
+		return nil, fmt.Errorf("device %s (%s) agent does not support native agent chat", targetDev.Name, targetDev.ID)
+	}
+	provider := localagents.Provider(strings.ToLower(strings.TrimSpace(in.Provider)))
+	if _, err := localagents.Lookup(provider); err != nil {
+		return nil, fmt.Errorf("unsupported native provider: %q", in.Provider)
+	}
+	root := strings.TrimSpace(in.Root)
+	proj := store.Project{Name: "chat", Root: root}
+	if root == "" || !proj.Valid(targetDev) {
+		return nil, fmt.Errorf("working directory %q is outside allowed roots for device %s", root, targetDev.Name)
+	}
+	q := localagents.Chat{
+		Provider: provider,
+		Device:   targetDev.ID,
+		Root:     root,
+		ID:       strings.TrimSpace(in.SessionID),
+		Model:    strings.TrimSpace(in.Model),
+		Prompt:   in.Prompt,
+	}
+	if !q.Valid() {
+		return nil, errors.New("invalid native chat arguments (check provider, root, prompt, session_id, model)")
+	}
+	rawArgs, _ := json.Marshal(q)
+	rec, runErr := c.AgentChat(ctx, user, targetDev, rawArgs, "", nil)
+	if runErr != nil || rec == nil {
+		return rec, runErr
+	}
+	var ans localagents.Answer
+	if rec.Status == proto.CallStatusSucceeded && len(rec.RawOutput) > 0 {
+		_ = json.Unmarshal(rec.RawOutput, &ans)
+	}
+	answerText := ans.Text
+	if truncated, ok := truncateRunes(answerText, maxDeviceExecOutputRunes); ok {
+		answerText = truncated + fmt.Sprintf("\n\n[... output truncated to %d runes ...]", maxDeviceExecOutputRunes)
+	}
+	wrapped := *rec
+	b, _ := json.Marshal(map[string]any{
+		"device_id":   targetDev.ID,
+		"device_name": targetDev.Name,
+		"action":      "chat",
+		"provider":    provider,
+		"root":        root,
+		"status":      rec.Status,
+		"session_id":  ans.ID,
+		"answer":      answerText,
 		"error":       rec.ErrorText,
 	})
 	wrapped.OutputText = string(b)

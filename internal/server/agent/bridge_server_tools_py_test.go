@@ -114,7 +114,7 @@ class MockHandler(BaseHTTPRequestHandler):
                 return
             assert "Progress updates" in sys_text, "progress_updates prompt missing"
             tool_names = {(t.get("function") or {}).get("name") for t in body.get("tools", [])}
-            assert {"server_config", "device_list", "device_exec"}.issubset(tool_names), tool_names
+            assert {"server_config", "device_list", "device_exec", "device_agent"}.issubset(tool_names), tool_names
             tool_msgs = [m for m in msgs if m.get("role") == "tool"]
             if len(tool_msgs) == 0:
                 send_sse(self, tool_call_chunks("call_dev_1", "device_list", {"online_only": True}))

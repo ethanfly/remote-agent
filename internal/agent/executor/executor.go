@@ -117,9 +117,28 @@ func (e *Executor) run(ctx context.Context, call proto.ToolCallPayload, onChunk 
 		if !authorized() || json.Unmarshal(call.Args, &q) != nil {
 			return nil, nil, false, &ToolError{Code: "denied", Message: "chat disabled"}
 		}
-		result, err := localagents.RunChat(ctx, q, roots, authorized, func(s string) { onChunk("stdout", s) })
-		if err != nil || !authorized() {
-			return nil, nil, false, &ToolError{Code: "denied", Message: "native chat unavailable"}
+		pol := e.guard.Policy()
+		result, err := localagents.RunChatWithOptions(ctx, q, roots, authorized, localagents.ChatOptions{
+			Emit: func(s string) {
+				if onChunk != nil {
+					onChunk("stdout", s)
+				}
+			},
+			OnStep: func(step localagents.ProgressStep) {
+				if onChunk != nil {
+					if b, merr := json.Marshal(step); merr == nil {
+						onChunk("progress", string(b))
+					}
+				}
+			},
+			AutoApproveACP: pol.FullControl && !pol.RequireLocalHighRisk,
+		})
+		if err != nil {
+			code, msg := localagents.ChatErrorInfo(err)
+			return nil, nil, false, &ToolError{Code: code, Message: msg}
+		}
+		if !authorized() {
+			return nil, nil, false, &ToolError{Code: "denied", Message: "设备 Agent 中心授权已变更"}
 		}
 		raw, err := json.Marshal(result)
 		return raw, nil, false, err

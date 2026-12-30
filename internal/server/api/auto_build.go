@@ -319,9 +319,10 @@ func (s *Server) handleAutoBuildAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Version string `json:"version"`
-		Notes   string `json:"notes"`
-		Push    *bool  `json:"push"`
+		Version   string   `json:"version"`
+		Notes     string   `json:"notes"`
+		Push      *bool    `json:"push"`
+		DeviceIDs []string `json:"device_ids"`
 	}
 	if r.ContentLength != 0 {
 		if err := decodeJSONAllowEmpty(r, &req); err != nil {
@@ -400,6 +401,12 @@ func (s *Server) handleAutoBuildAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	doPush := req.Push == nil || *req.Push
+	filterIDs := map[string]bool{}
+	for _, id := range req.DeviceIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			filterIDs[trimmed] = true
+		}
+	}
 	reached := []string{}
 	queued := []string{}
 	alreadyCurrent := []string{}
@@ -416,6 +423,9 @@ func (s *Server) handleAutoBuildAgent(w http.ResponseWriter, r *http.Request) {
 		} else {
 			for i := range devices {
 				d := devices[i]
+				if len(filterIDs) > 0 && !filterIDs[d.ID] {
+					continue
+				}
 				role, ok := s.store.GetUserDeviceRole(r.Context(), user, &d)
 				if !ok || !role.CanManage() {
 					continue
@@ -448,12 +458,13 @@ func (s *Server) handleAutoBuildAgent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.logger.Info("auto-built agent release", "version", version, "platforms", len(manifests), "push", doPush, "by", user.Username)
+	s.logger.Info("auto-built agent release", "version", version, "platforms", len(manifests), "push", doPush, "canary_count", len(filterIDs), "by", user.Username)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
 		"version":         version,
 		"releases":        manifests,
 		"pushed":          doPush,
+		"canary":          len(filterIDs) > 0,
 		"reached":         reached,
 		"queued":          queued,
 		"already_current": alreadyCurrent,

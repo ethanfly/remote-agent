@@ -260,7 +260,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body || {}),
     }),
-  autoBuildAgent: (body: { version?: string; notes?: string; push?: boolean }) =>
+  autoBuildAgent: (body: { version?: string; notes?: string; push?: boolean; device_ids?: string[] }) =>
     req<AutoBuildResult>('/api/v1/agent/auto-build', {
       method: 'POST',
       body: JSON.stringify(body),

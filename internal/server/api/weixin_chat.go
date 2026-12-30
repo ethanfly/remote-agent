@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -484,7 +485,8 @@ func (s *Server) wxCommand(ctx context.Context, c *wxChannel, in WeixinInput, re
 			}
 		}
 		q := localagents.Chat{Device: d.ID, Root: cs.Project.Root, Provider: current.Provider, ID: current.ID, Prompt: in.Text}
-		run := s.startNative(agent.WechatContext(ctx, checkGrant), u, d, q, nativeKey(u, d, "wx/"+in.Binding+"/"+in.ID))
+		wxKey := fmt.Sprintf("wx-%x", sha256.Sum256([]byte(in.Binding+"/"+in.ID)))[:32]
+		run := s.startNative(agent.WechatContext(ctx, checkGrant), u, d, q, wxKey)
 		if run == nil {
 			if current.Pending {
 				current.Pending = false

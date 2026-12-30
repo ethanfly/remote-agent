@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ethanfly/remote-agent/internal/agent/guard"
+	"github.com/ethanfly/remote-agent/internal/agent/localagents"
 	"github.com/ethanfly/remote-agent/internal/server/auth"
 	"github.com/ethanfly/remote-agent/internal/server/config"
 	"github.com/ethanfly/remote-agent/internal/server/hub"
@@ -243,6 +244,7 @@ func WithTask(ctx context.Context, id string) context.Context {
 }
 
 type nativeStream struct{}
+type nativeChunkStream struct{}
 
 func (c *Coordinator) InstallAgent(ctx context.Context, u *store.User, d *store.Device, args json.RawMessage, apply bool, emit func(string)) (*store.ToolCallRecord, error) {
 	tool := proto.AgentPreview
@@ -256,6 +258,30 @@ func agentTool(tool string) bool {
 }
 func (c *Coordinator) AgentChat(ctx context.Context, u *store.User, d *store.Device, args json.RawMessage, id string, emit func(string)) (*store.ToolCallRecord, error) {
 	return c.executeValidated(context.WithValue(ctx, nativeStream{}, emit), u, d, "", proto.AgentChat, args, id)
+}
+func (c *Coordinator) AgentChatStream(ctx context.Context, u *store.User, d *store.Device, args json.RawMessage, id string, emit func(stream, data string)) (*store.ToolCallRecord, error) {
+	return c.executeValidated(context.WithValue(ctx, nativeChunkStream{}, emit), u, d, "", proto.AgentChat, args, id)
+}
+
+func sanitizeNativeChatError(code, msg string) string {
+	switch {
+	case strings.Contains(msg, "local policy requires on-device confirmation"):
+		return "需要设备本机确认（未在设备上点击同意或设备无确认弹窗）"
+	case strings.Contains(msg, "local policy denied"):
+		return "被设备本机策略拒绝，请检查设备权限或审批设置"
+	case msg == "chat disabled":
+		return "设备未启用 Agent 中心或非本人授权设备"
+	case msg == "native chat unavailable":
+		return "本机 Agent 不可用，请检查 CLI 安装、登录和会话目录"
+	case code == "timeout":
+		return "本机 Agent 执行超时"
+	case code == "cancelled":
+		return "执行已停止"
+	}
+	if clean := strings.TrimSpace(localagents.Clean(msg, 160)); clean != "" {
+		return clean
+	}
+	return "本机 Agent 执行失败，请检查审批、CLI、登录和会话目录"
 }
 func (c *Coordinator) AgentHistory(ctx context.Context, user *store.User, device *store.Device, args json.RawMessage) (*store.ToolCallRecord, error) {
 	return c.executeValidated(ctx, user, device, "", proto.AgentHistory, args, "")
@@ -534,7 +560,19 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 	var chunkMu sync.Mutex
 	var liveOut strings.Builder
 	onChunk := func(ch proto.ToolChunkPayload) {
-		if tool == proto.AgentChat || tool == proto.AgentInstall || tool == proto.AgentPreview {
+		if tool == proto.AgentChat {
+			if emit, ok := parentCtx.Value(nativeChunkStream{}).(func(string, string)); ok {
+				emit(ch.Stream, ch.Data)
+				return
+			}
+			if ch.Stream != "progress" {
+				if emit, ok := parentCtx.Value(nativeStream{}).(func(string)); ok {
+					emit(ch.Data)
+				}
+			}
+			return
+		}
+		if tool == proto.AgentInstall || tool == proto.AgentPreview {
 			if emit, ok := parentCtx.Value(nativeStream{}).(func(string)); ok {
 				emit(ch.Data)
 			}
@@ -606,7 +644,11 @@ func (c *Coordinator) executeValidated(parentCtx context.Context, user *store.Us
 		rec.ExitCode = outcome.Error.ExitCode
 		rec.ErrorText = outcome.Error.Message
 		if agentTool(tool) {
-			rec.ErrorText = "agent probe failed"
+			if tool == proto.AgentChat {
+				rec.ErrorText = sanitizeNativeChatError(outcome.Error.Code, outcome.Error.Message)
+			} else {
+				rec.ErrorText = "agent probe failed"
+			}
 		}
 		rec.FinishedAt = finishedAt
 		_ = c.store.UpdateToolCallStatus(context.Background(), callID, status, rec.OutputText, rec.ErrorText, rec.ExitCode, startedAt, finishedAt)

@@ -3515,14 +3515,16 @@ function DevicesView({
         <AutoBuildAgentModal
           serverVersion={serverVersion}
           current={latestWin}
+          devices={devices}
           autoBuildReady={releases?.auto_build_ready}
           autoBuildError={releases?.auto_build_error}
           onClose={() => setShowAutoBuild(false)}
           onBuilt={async (res: AutoBuildResult) => {
             setShowAutoBuild(false)
             const plats = res.releases.map((r) => `${r.os}/${r.arch}`).join('、')
+            const pushLabel = res.canary ? '灰度更新' : '同步更新'
             const pushText = res.pushed
-              ? `；同步更新：在线下发 ${res.reached.length} 台，离线排队 ${res.queued.length} 台，已是最新 ${res.already_current.length} 台`
+              ? `；${pushLabel}：在线下发 ${res.reached.length} 台，离线排队 ${res.queued.length} 台，已是最新 ${res.already_current.length} 台`
               : '（已跳过推送）'
             flash(`已自动构建并发布客户端 v${res.version}（${plats}）${pushText}${res.push_error ? `；推送异常：${res.push_error}` : ''}`, res.push_error ? 'info' : 'ok')
             await Promise.allSettled([loadReleases(), refreshDevices()])
@@ -3573,6 +3575,7 @@ function DevicesView({
 function AutoBuildAgentModal({
   serverVersion,
   current,
+  devices,
   autoBuildReady,
   autoBuildError,
   onClose,
@@ -3580,6 +3583,7 @@ function AutoBuildAgentModal({
 }: {
   serverVersion: string
   current?: AgentRelease
+  devices: Device[]
   autoBuildReady?: boolean
   autoBuildError?: string
   onClose: () => void
@@ -3587,9 +3591,15 @@ function AutoBuildAgentModal({
 }) {
   const [version, setVersion] = useState(() => nextClientVersion(serverVersion, current?.version))
   const [notes, setNotes] = useState('')
-  const [push, setPush] = useState(true)
+  const [pushMode, setPushMode] = useState<'all' | 'canary' | 'none'>('all')
+  const [canaryIds, setCanaryIds] = useState<string[]>([])
   const [building, setBuilding] = useState(false)
   const [error, setError] = useState('')
+
+  const activeDevices = devices.filter((d) => d.status !== 'revoked')
+  const toggleCanary = (id: string) => {
+    setCanaryIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  }
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -3597,10 +3607,19 @@ function AutoBuildAgentModal({
       setError('请填写版本号')
       return
     }
+    if (pushMode === 'canary' && canaryIds.length === 0) {
+      setError('灰度发布至少需要勾选一台目标设备')
+      return
+    }
     setError('')
     setBuilding(true)
     try {
-      const res = await api.autoBuildAgent({ version: version.trim(), notes: notes.trim(), push })
+      const res = await api.autoBuildAgent({
+        version: version.trim(),
+        notes: notes.trim(),
+        push: pushMode !== 'none',
+        device_ids: pushMode === 'canary' ? canaryIds : undefined,
+      })
       await onBuilt(res)
     } catch (err) {
       setError((err as Error).message)
@@ -3618,7 +3637,7 @@ function AutoBuildAgentModal({
         <div className="dl-card" style={{ marginBottom: 14 }}>
           <div className="muted" style={{ lineHeight: 1.6 }}>
             直接读取服务端构建源码（<code>AGENT_BUILD_DIR</code>），按当前服务端代码交叉编译执行端，
-            自动签名并写入发布清单与版本历史。若开启同步更新，在线设备立即下发，离线设备自动排队上线补推。
+            自动签名并写入发布清单与版本历史。支持全量推送、灰度指定设备验证，或仅发布不推送。
           </div>
         </div>
         {autoBuildReady === false && (
@@ -3637,15 +3656,79 @@ function AutoBuildAgentModal({
             <label>更新说明（可选，设备端可见）</label>
             <textarea className="textarea" value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="本次更新内容摘要" rows={2} disabled={building} />
           </div>
-          <label className="toggle" style={{ marginBottom: 14 }}>
-            <span>构建发布后自动同步更新到所有可管理设备（离线自动排队）</span>
-            <input type="checkbox" checked={push} onChange={(e) => setPush(e.target.checked)} disabled={building} />
-          </label>
+          <div className="field" style={{ marginBottom: 12 }}>
+            <label>推送策略</label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {([
+                ['all', '全量推送（所有可管理设备）'],
+                ['canary', '灰度推送（仅勾选设备）'],
+                ['none', '仅发布不推送'],
+              ] as const).map(([mode, text]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  disabled={building}
+                  className={`btn btn-sm ${pushMode === mode ? 'btn-primary' : 'btn-ghost'}`}
+                  onClick={() => setPushMode(mode)}
+                >
+                  {text}
+                </button>
+              ))}
+            </div>
+          </div>
+          {pushMode === 'canary' && (
+            <div className="field" style={{ marginBottom: 12 }}>
+              <div className="row-between" style={{ marginBottom: 6 }}>
+                <label style={{ margin: 0 }}>选择灰度设备（已选 {canaryIds.length} 台）</label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={building}
+                    onClick={() => setCanaryIds(activeDevices.filter((d) => d.status === 'online').map((d) => d.id))}
+                  >
+                    仅选在线
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={building}
+                    onClick={() => setCanaryIds([])}
+                  >
+                    清空
+                  </button>
+                </div>
+              </div>
+              <div style={{ maxHeight: 160, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--r-sm)', padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {activeDevices.length === 0 ? (
+                  <div className="muted" style={{ fontSize: 12, padding: 6 }}>暂无可推送设备</div>
+                ) : activeDevices.map((d) => (
+                  <label key={d.id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, padding: '4px 6px', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={canaryIds.includes(d.id)}
+                      onChange={() => toggleCanary(d.id)}
+                      disabled={building}
+                    />
+                    <span className={`dot ${d.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
+                    <span style={{ fontWeight: 500 }}>{d.name}</span>
+                    <span className="muted mono" style={{ fontSize: 11 }}>{d.os}/{d.arch} · v{d.version || '?'}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="muted" style={{ marginBottom: 12, fontSize: 12 }}>
             默认构建平台：windows/amd64、linux/amd64（可通过 <code>AGENT_BUILD_PLATFORMS</code> 调整）。首次完整编译可能需要 30–90 秒，请耐心等待。
           </div>
           <button className="btn btn-primary btn-block" type="submit" disabled={building}>
-            {building ? '正在服务端编译、签名与发布…请勿关闭' : '自动构建、签名发布并更新'}
+            {building
+              ? '正在服务端编译、签名与发布…请勿关闭'
+              : pushMode === 'canary'
+                ? `自动构建、签名发布并灰度推送（${canaryIds.length} 台）`
+                : pushMode === 'none'
+                  ? '仅自动构建并签名发布'
+                  : '自动构建、签名发布并全量更新'}
           </button>
         </form>
       </div>

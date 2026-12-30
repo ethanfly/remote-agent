@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -20,19 +21,88 @@ type nativeRuns struct {
 	runs map[string]*nativeRun
 }
 type nativeState struct {
-	Status   string
-	Done     bool
-	Previous string
+	Status   string                     `json:"Status"`
+	Done     bool                       `json:"Done"`
+	Previous string                     `json:"Previous"`
+	Steps    []localagents.ProgressStep `json:"Steps,omitempty"`
+	Error    string                     `json:"Error,omitempty"`
+	Key      string                     `json:"Key,omitempty"`
+	Active   bool                       `json:"Active,omitempty"`
 	localagents.Answer
 }
 type nativeRun struct {
 	nativeState
+	userID        string
+	deviceID      string
+	clientKey     string
 	provider      localagents.Provider
 	root, session string
+	sessionID     string
 	digest        [32]byte
 	cancel        context.CancelFunc
 	done          chan struct{}
 	finished      time.Time
+}
+
+func cloneNativeState(st nativeState) nativeState {
+	if len(st.Steps) > 0 {
+		cp := make([]localagents.ProgressStep, len(st.Steps))
+		copy(cp, st.Steps)
+		st.Steps = cp
+	}
+	return st
+}
+
+func upsertProgressStep(steps []localagents.ProgressStep, step localagents.ProgressStep) []localagents.ProgressStep {
+	if step.ID != "" {
+		for i := range steps {
+			if steps[i].ID == step.ID && steps[i].Kind == step.Kind {
+				steps[i] = step
+				return steps
+			}
+		}
+	}
+	if len(steps) >= 24 {
+		steps = append(steps[:0], steps[1:]...)
+	}
+	return append(steps, step)
+}
+
+func formatNativeFailure(rec *store.ToolCallRecord, err error) string {
+	if rec != nil {
+		if rec.Status == proto.CallStatusTimeout {
+			return "执行超时，请检查本机 Agent 响应或重试"
+		}
+		if msg := strings.TrimSpace(rec.ErrorText); msg != "" && msg != "agent probe failed" {
+			return msg
+		}
+		if rec.Status == proto.CallStatusDenied {
+			return "审批未通过或被设备策略拒绝"
+		}
+	}
+	if err != nil {
+		if msg := strings.TrimSpace(localagents.Clean(err.Error(), 160)); msg != "" {
+			return msg
+		}
+	}
+	return "执行失败，请检查审批、CLI、登录和会话目录"
+}
+
+func (s *Server) publishNativeEvent(userID, deviceID string, provider localagents.Provider, root, sessionID, clientKey string, st nativeState) {
+	if s.broker == nil || userID == "" {
+		return
+	}
+	st = cloneNativeState(st)
+	st.Key = clientKey
+	st.Active = !st.Done
+	s.broker.PublishUser(userID, "native_chat", map[string]any{
+		"device":     deviceID,
+		"provider":   provider,
+		"root":       root,
+		"session_id": sessionID,
+		"key":        clientKey,
+		"state":      st,
+	})
 }
 
 func nativeAllowed(u *store.User, d *store.Device, root string) bool {
@@ -42,30 +112,33 @@ func nativeAllowed(u *store.User, d *store.Device, root string) bool {
 func nativeKey(u *store.User, d *store.Device, key string) string {
 	return fmt.Sprintf("native_%x", sha256.Sum256([]byte(u.ID+"/"+d.ID+"/"+key)))
 }
-func (s *Server) startNative(parent context.Context, u *store.User, d *store.Device, q localagents.Chat, key string) *nativeRun {
+func (s *Server) startNative(parent context.Context, u *store.User, d *store.Device, q localagents.Chat, clientKey string) *nativeRun {
 	if !nativeAllowed(u, d, q.Root) || q.Device != d.ID || !q.Valid() {
 		return nil
 	}
+	key := nativeKey(u, d, clientKey)
 	args, _ := json.Marshal(q)
 	digest := sha256.Sum256(args)
 	n := &s.native
 	n.Lock()
-	defer n.Unlock()
 	if n.runs == nil {
 		n.runs = make(map[string]*nativeRun)
 	}
 	if old := n.runs[key]; old != nil {
+		n.Unlock()
 		if old.digest == digest {
 			return old
 		}
 		return nil
 	}
 	if !s.hub.SupportsTool(d.ID, proto.AgentChat) || !s.hub.IsOnline(d.ID) {
+		n.Unlock()
 		return nil
 	}
 	session := d.ID + "/" + q.ID
 	for k, r := range n.runs {
 		if r.finished.IsZero() && q.ID != "" && r.session == session {
+			n.Unlock()
 			return nil
 		}
 		if !r.finished.IsZero() && time.Since(r.finished) > time.Hour {
@@ -73,6 +146,7 @@ func (s *Server) startNative(parent context.Context, u *store.User, d *store.Dev
 		}
 	}
 	if len(n.runs) >= 512 {
+		n.Unlock()
 		return nil
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -82,22 +156,57 @@ func (s *Server) startNative(parent context.Context, u *store.User, d *store.Dev
 	} else if !d.Policy.FullControl {
 		initialStatus = "等待审批"
 	}
-	run := &nativeRun{provider: q.Provider, root: q.Root, session: session, digest: digest, cancel: cancel, done: make(chan struct{}), nativeState: nativeState{Status: initialStatus}}
+	run := &nativeRun{
+		userID:      u.ID,
+		deviceID:    d.ID,
+		clientKey:   clientKey,
+		provider:    q.Provider,
+		root:        q.Root,
+		session:     session,
+		sessionID:   q.ID,
+		digest:      digest,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		nativeState: nativeState{Status: initialStatus, Previous: q.ID},
+	}
 	n.runs[key] = run
+	initSnap := cloneNativeState(run.nativeState)
+	n.Unlock()
+	s.publishNativeEvent(u.ID, d.ID, q.Provider, q.Root, q.ID, clientKey, initSnap)
+
 	go func() {
 		defer cancel()
-		rec, err := s.coord.AgentChat(ctx, u, d, args, key, func(text string) {
+		rec, err := s.coord.AgentChatStream(ctx, u, d, args, key, func(stream, data string) {
+			var snap nativeState
+			changed := false
 			n.Lock()
-			defer n.Unlock()
-			if run.finished.IsZero() && len(text) <= 128<<10 {
-				run.Status = "回答中"
-				run.Text = text
+			if run.finished.IsZero() {
+				if stream == "progress" {
+					var step localagents.ProgressStep
+					if json.Unmarshal([]byte(data), &step) == nil && step.Title != "" {
+						run.Steps = upsertProgressStep(run.Steps, step)
+						if run.Text == "" && step.Kind == "tool" {
+							run.Status = "执行工具 · " + step.Title
+						} else if run.Text == "" && step.Kind == "plan" {
+							run.Status = "规划中 · " + step.Title
+						}
+						snap = cloneNativeState(run.nativeState)
+						changed = true
+					}
+				} else if len(data) <= 128<<10 {
+					run.Status = "回答中"
+					run.Text = data
+					snap = cloneNativeState(run.nativeState)
+					changed = true
+				}
+			}
+			n.Unlock()
+			if changed {
+				s.publishNativeEvent(u.ID, d.ID, q.Provider, q.Root, q.ID, clientKey, snap)
 			}
 		})
 		latest, e := s.store.GetDeviceByID(context.Background(), d.ID)
 		n.Lock()
-		defer n.Unlock()
-		defer close(run.done)
 		run.finished = time.Now()
 		time.AfterFunc(time.Hour, func() {
 			n.Lock()
@@ -114,12 +223,21 @@ func (s *Server) startNative(parent context.Context, u *store.User, d *store.Dev
 			run.Status = "已停止"
 		case e != nil || !nativeAllowed(u, latest, q.Root):
 			run.nativeState = nativeState{Status: "已撤权", Done: true}
-		case err != nil || rec == nil || rec.Status != proto.CallStatusSucceeded || json.Unmarshal(rec.RawOutput, &answer) != nil || len(answer.ID) != 64 || q.ID != "" && answer.ID != q.ID:
-			run.Status = "执行失败，请检查审批、CLI、登录和会话目录"
+		case err != nil || rec == nil || rec.Status != proto.CallStatusSucceeded:
+			reason := formatNativeFailure(rec, err)
+			run.Status = reason
+			run.Error = reason
+		case json.Unmarshal(rec.RawOutput, &answer) != nil || len(answer.ID) != 64 || q.ID != "" && answer.ID != q.ID:
+			run.Status = "执行完成但原生会话校验失败，请刷新历史记录"
+			run.Error = run.Status
 		default:
 			run.Status = "已完成"
 			run.Answer = answer
 		}
+		finalSnap := cloneNativeState(run.nativeState)
+		close(run.done)
+		n.Unlock()
+		s.publishNativeEvent(u.ID, d.ID, q.Provider, q.Root, q.ID, clientKey, finalSnap)
 	}()
 	return run
 }
@@ -136,7 +254,11 @@ func (s *Server) handleNative(w http.ResponseWriter, r *http.Request) {
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF || len(in.Key) < 12 || len(in.Key) > 100 || !localagents.ValidSessionID(in.Key) {
+	if dec.Decode(&in) != nil || dec.Decode(new(any)) != io.EOF {
+		writeError(w, 400, "请求无效")
+		return
+	}
+	if in.Action != "active" && (len(in.Key) < 12 || len(in.Key) > 100 || !localagents.ValidSessionID(in.Key)) {
 		writeError(w, 400, "请求无效")
 		return
 	}
@@ -144,11 +266,31 @@ func (s *Server) handleNative(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 403, "仅限本人已授权目录")
 		return
 	}
+	if in.Action == "active" {
+		if _, err := localagents.Lookup(in.Provider); err != nil || (in.ID != "" && (len(in.ID) != 64 || !localagents.ValidSessionID(in.ID))) {
+			writeError(w, 400, "请求无效")
+			return
+		}
+		s.native.Lock()
+		for _, r := range s.native.runs {
+			if r.finished.IsZero() && r.userID == u.ID && r.deviceID == d.ID && r.provider == in.Provider && r.root == in.Root && r.sessionID == in.ID {
+				state := cloneNativeState(r.nativeState)
+				state.Key = r.clientKey
+				state.Active = true
+				s.native.Unlock()
+				writeJSON(w, 200, state)
+				return
+			}
+		}
+		s.native.Unlock()
+		writeJSON(w, 200, nativeState{Active: false})
+		return
+	}
 	key := nativeKey(u, d, in.Key)
 	in.Device = d.ID
 	switch in.Action {
 	case "start":
-		if s.startNative(context.Background(), u, d, in.Chat, key) == nil {
+		if s.startNative(context.Background(), u, d, in.Chat, in.Key) == nil {
 			writeError(w, 409, "请检查参数、设备在线状态、版本或会话占用")
 			return
 		}
@@ -167,7 +309,9 @@ func (s *Server) handleNative(w http.ResponseWriter, r *http.Request) {
 	if in.Action == "stop" {
 		run.cancel()
 	}
-	state := run.nativeState
+	state := cloneNativeState(run.nativeState)
+	state.Key = run.clientKey
+	state.Active = run.finished.IsZero()
 	s.native.Unlock()
 	writeJSON(w, 200, state)
 }
