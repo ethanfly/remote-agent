@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ethanfly/remote-agent/internal/server/auth"
 	"github.com/ethanfly/remote-agent/internal/server/memory"
@@ -22,6 +23,7 @@ import (
 
 type freeHandBridgeEvent struct {
 	Type             string          `json:"type"`
+	Kind             string          `json:"kind"`
 	Text             string          `json:"text"`
 	Status           string          `json:"status"`
 	OK               bool            `json:"ok"`
@@ -29,6 +31,38 @@ type freeHandBridgeEvent struct {
 	Meta             json.RawMessage `json:"meta"`
 	IDs              []string        `json:"ids"`
 	UnconsumedSteers []string        `json:"unconsumed_steers"`
+	Reason           string          `json:"reason"`
+	Error            string          `json:"error"`
+	Message          string          `json:"message"`
+	Turn             int             `json:"turn"`
+	Attempt          int             `json:"attempt"`
+	WaitS            float64         `json:"wait_s"`
+	TokensBefore     int             `json:"tokens_before"`
+	TokensAfter      int             `json:"tokens_after"`
+}
+
+type freeHandStats struct {
+	OK                  bool   `json:"ok"`
+	Exists              bool   `json:"exists"`
+	Items               int    `json:"items"`
+	EstimatedTokens     int    `json:"estimated_tokens"`
+	LastContextTokens   int    `json:"last_context_tokens"`
+	Turn                int    `json:"turn"`
+	ContextWindow       int    `json:"context_window"`
+	AutoCompact         bool   `json:"auto_compact"`
+	CompactionThreshold int    `json:"compaction_threshold"`
+	Error               string `json:"error"`
+}
+
+type freeHandCompactResult struct {
+	OK           bool   `json:"ok"`
+	Compacted    bool   `json:"compacted"`
+	TokensBefore int    `json:"tokens_before"`
+	TokensAfter  int    `json:"tokens_after"`
+	OldItems     int    `json:"old_items"`
+	NewItems     int    `json:"new_items"`
+	Reason       string `json:"reason"`
+	Error        string `json:"error"`
 }
 
 type freeHandMetaStats struct {
@@ -141,6 +175,88 @@ func (c *Coordinator) ResetFreeHandContext(ctx context.Context, sessionID string
 		return fmt.Errorf("reset failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	return nil
+}
+
+// FetchFreeHandStats reads current transcript token/item statistics from the bridge without calling the model.
+func (c *Coordinator) FetchFreeHandStats(ctx context.Context, sessionID string) (*freeHandStats, error) {
+	m, err := c.freeHand()
+	if err != nil {
+		return nil, err
+	}
+	if err := m.ensureBridge(ctx); err != nil {
+		return nil, err
+	}
+	body, _ := json.Marshal(map[string]any{"session_id": sessionID})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.url()+"/stats", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-FreeHand-Bridge-Key", m.bridgeKey)
+	resp, err := m.ctrlClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("stats failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var st freeHandStats
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// CompactFreeHandContext triggers an explicit forced compaction on the session's FreeHand transcript.
+func (c *Coordinator) CompactFreeHandContext(ctx context.Context, sessionID string, llm *ResolvedLLM) (*freeHandCompactResult, error) {
+	m, err := c.freeHand()
+	if err != nil {
+		return nil, err
+	}
+	if err := m.ensureBridge(ctx); err != nil {
+		return nil, err
+	}
+	temperature := llm.Temperature
+	if completionTokens(llm.Model) && llm.ReasoningEffort != "none" {
+		temperature = 0
+	}
+	payload := map[string]any{
+		"session_id": sessionID,
+		"model": map[string]any{
+			"model":             llm.Model,
+			"base_url":          llm.BaseURL,
+			"api_key":           llm.APIKey,
+			"temperature":       temperature,
+			"reasoning_options": ModelReasoning(llm.BaseURL, llm.Model, llm.ReasoningEffort),
+			"max_tokens":        llm.MaxTokens,
+			"context_window":    configuredWindow(llm.Model),
+		},
+		"stream_idle_timeout_ms": int(timeoutOr(c.cfg.LLMIdleTimeout, 180).Milliseconds()) + 60000,
+	}
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.url()+"/compact", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-FreeHand-Bridge-Key", m.bridgeKey)
+	client := &http.Client{Timeout: 3 * time.Minute}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("compact failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var out freeHandCompactResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // RunFreeHandTurnWithAttachments executes one user turn with Microsoft's FreeHand loop.
@@ -266,10 +382,40 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 			if settings.AutoCompact {
 				compact = "已开启"
 			}
+			var lines []string
+			lines = append(lines, fmt.Sprintf("**FreeHand · %s**\n", targetLabel))
+			lines = append(lines, fmt.Sprintf("- 每条消息轮次上限：%s", limit))
+			lines = append(lines, fmt.Sprintf("- 自动压缩上下文：%s", compact))
+			if llm, lErr := c.ResolveModel(ctx, modelID); lErr == nil && llm != nil {
+				w := configuredWindow(llm.Model)
+				if w > 0 {
+					lines = append(lines, fmt.Sprintf("- 配置模型窗口：%d tokens（%s）", w, llm.Model))
+				} else {
+					lines = append(lines, fmt.Sprintf("- 配置模型窗口：未显式配置（默认按 32768 估算压缩阈值，可在环境变量 `AGENT_CONTEXT_WINDOWS` 中指定）"))
+				}
+			}
+			func() {
+				stCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				if st, sErr := c.FetchFreeHandStats(stCtx, session.ID); sErr == nil && st != nil && st.OK {
+					if st.Exists {
+						lines = append(lines, fmt.Sprintf("- 当前上下文：约 %d tokens（%d 条消息项）", st.EstimatedTokens, st.Items))
+						if st.LastContextTokens > 0 {
+							lines = append(lines, fmt.Sprintf("- 上次请求实际输入：%d tokens", st.LastContextTokens))
+						}
+						if st.CompactionThreshold > 0 {
+							lines = append(lines, fmt.Sprintf("- 自动压缩触发阈值：%d tokens", st.CompactionThreshold))
+						}
+					} else {
+						lines = append(lines, "- 当前上下文：尚未建立 FreeHand 会话记录")
+					}
+				}
+			}()
+			lines = append(lines, "\n发送 `/compact` 可立即压缩历史上下文，发送 `/clear` 可归档并清空上下文。")
 			trace, _ := json.Marshal(contextMarker{Command: "/context"})
 			m := &store.Message{
 				ID: auth.NewID("msg"), SessionID: session.ID, Role: "assistant",
-				Content:   fmt.Sprintf("**FreeHand · %s**\n\n每条消息的轮次上限：%s。自动压缩上下文：%s。发送 `/clear` 可归档并清空上下文。", targetLabel, limit, compact),
+				Content:   strings.Join(lines, "\n"),
 				Trace:     trace,
 				CreatedAt: time.Now().UnixMilli(),
 			}
@@ -280,10 +426,38 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 			publishDone(map[string]any{"ok": e == nil})
 			return e == nil
 		case "/compact":
-			trace, _ := json.Marshal(&ModelTrace{Context: "FreeHand 引擎"})
+			llm := route.Primary
+			var lErr error
+			if llm == nil {
+				llm, lErr = c.ResolveModel(ctx, modelID)
+			}
+			var content string
+			if lErr != nil || llm == nil {
+				content = "无法执行压缩：未找到可用模型配置。"
+			} else {
+				c.broker.PublishSession(session.ID, "agent_status", map[string]any{
+					"phase":  "compaction_start",
+					"detail": "正在压缩上下文…",
+				})
+				res, cErr := c.CompactFreeHandContext(ctx, session.ID, llm)
+				if cErr != nil {
+					content = "上下文压缩失败：" + cErr.Error()
+				} else if !res.OK {
+					content = "上下文压缩失败：" + res.Error
+				} else if res.Compacted {
+					content = fmt.Sprintf("**上下文已压缩**\n\n- Token 估算：%d → %d\n- 消息项：%d → %d\n\n原始记录已归档在服务端会话日志目录。", res.TokensBefore, res.TokensAfter, res.OldItems, res.NewItems)
+				} else if res.Reason == "no_history" {
+					content = "当前还没有可压缩的 FreeHand 会话历史。"
+				} else if res.Error != "" {
+					content = "上下文压缩未完成：" + res.Error
+				} else {
+					content = fmt.Sprintf("当前上下文较短（约 %d tokens，%d 条消息项），暂无需压缩。", res.TokensBefore, res.OldItems)
+				}
+			}
+			trace, _ := json.Marshal(contextMarker{Command: "/compact"})
 			m := &store.Message{
 				ID: auth.NewID("msg"), SessionID: session.ID, Role: "assistant",
-				Content:   "FreeHand 可自动压缩长对话。发送 `/context` 查看当前设置，或直接要求模型精简上下文。发送 `/clear` 可归档并清空上下文。",
+				Content:   content,
 				Trace:     trace,
 				CreatedAt: time.Now().UnixMilli(),
 			}
@@ -428,8 +602,8 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 		}
 	} else if skillsBlock := c.buildSkillsPrompt(ctx, scope, new(string)); skillsBlock != "" {
 		sb := skillsBlock
-		if len(sb) > 12000 {
-			sb = sb[:12000]
+		if len(sb) > 24000 {
+			sb = truncateUTF8Bytes(sb, 24000)
 		}
 		envNote.WriteString("\n\n" + sb)
 	}
@@ -542,6 +716,7 @@ func (c *Coordinator) RunFreeHandTurnWithAttachments(ctx context.Context, user *
 		"reset":                  resetHistory,
 		"stream_idle_timeout_ms": int(timeoutOr(c.cfg.LLMIdleTimeout, 180).Milliseconds()) + 60000,
 		"openviking_tools":       memClient != nil && c.openVikingToolsAllowedForTurn(ctx, session, route, false),
+		"server_tools":           c.serverControlToolsAllowedForTurn(ctx, session, route, false),
 	}
 
 	finishedCh := make(chan struct{})
@@ -777,6 +952,26 @@ func (c *Coordinator) runFreeHandBridgeStream(parentCtx, turnCtx context.Context
 				c.broker.PublishSession(session.ID, "message", uMsg)
 				lastCreated = max(lastCreated, uMsg.CreatedAt)
 			}
+		case "progress":
+			detail := formatFreeHandProgressDetail(ev)
+			if detail != "" {
+				c.broker.PublishSession(session.ID, "agent_status", map[string]any{
+					"phase":         ev.Kind,
+					"detail":        detail,
+					"turn":          ev.Turn,
+					"attempt":       ev.Attempt,
+					"reason":        ev.Reason,
+					"tokens_before": ev.TokensBefore,
+					"tokens_after":  ev.TokensAfter,
+				})
+			}
+			if ev.Kind == "compaction" {
+				c.broker.PublishSession(session.ID, "context_compacted", map[string]any{
+					"tokens_before": ev.TokensBefore,
+					"tokens_after":  ev.TokensAfter,
+					"reason":        ev.Reason,
+				})
+			}
 		case "done":
 			gotDone = true
 			finalReply = ev.Reply
@@ -871,5 +1066,50 @@ func freeHandFailureMessage(status, detail string) string {
 		return "**模型额度/用量达到上限**\n\n" + detail
 	default:
 		return "**FreeHand 本轮未正常完成**\n\n" + detail
+	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	b := []byte(s)[:maxBytes]
+	for len(b) > 0 && !utf8.Valid(b) {
+		b = b[:len(b)-1]
+	}
+	return string(b)
+}
+
+func formatFreeHandProgressDetail(ev freeHandBridgeEvent) string {
+	switch ev.Kind {
+	case "compaction_start":
+		if ev.TokensBefore > 0 {
+			return fmt.Sprintf("正在自动压缩上下文（当前约 %d tokens）…", ev.TokensBefore)
+		}
+		return "正在自动压缩上下文…"
+	case "compaction":
+		if ev.TokensBefore > 0 && ev.TokensAfter > 0 {
+			return fmt.Sprintf("上下文已自动压缩（%d → %d tokens），继续执行…", ev.TokensBefore, ev.TokensAfter)
+		}
+		return "上下文已自动压缩，继续执行…"
+	case "compaction_failed":
+		if ev.Error != "" {
+			return "上下文自动压缩未生效：" + truncateStr(ev.Error, 80)
+		}
+		return "上下文自动压缩未生效，继续尝试…"
+	case "retry":
+		if ev.Reason != "" {
+			return fmt.Sprintf("请求重试中（第 %d 次）：%s", ev.Attempt, truncateStr(ev.Reason, 80))
+		}
+		return fmt.Sprintf("请求重试中（第 %d 次）…", ev.Attempt)
+	case "transport_fallback":
+		return "流式连接回退，正在重连…"
+	case "model_call":
+		if ev.Turn > 0 {
+			return fmt.Sprintf("正在思考与规划（第 %d 步）…", ev.Turn)
+		}
+		return "正在思考与规划…"
+	default:
+		return ""
 	}
 }

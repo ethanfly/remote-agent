@@ -98,6 +98,101 @@ OV_TOOL_SPECS: list[dict[str, Any]] = [
     },
 ]
 
+SERVER_TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "server_config",
+        "description": (
+            "Read or modify Remote Agent server configuration (skill, mcp, model). "
+            "Secrets are always masked. Write actions (create, update, delete, activate) require admin role."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "resource": {
+                    "type": "string",
+                    "enum": ["skill", "mcp", "model"],
+                    "description": "Configuration resource type.",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "get", "create", "update", "delete", "activate"],
+                    "description": "Operation to perform. 'activate' only applies to model.",
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Target resource ID (or skill name for skill get/update/delete).",
+                },
+                "data": {
+                    "type": "object",
+                    "description": "Fields for create/update.",
+                },
+            },
+            "required": ["resource", "action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "device_list",
+        "description": (
+            "List devices the current user is authorized to access, including OS, online status, version, "
+            "role, and full-control state."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "online_only": {
+                    "type": "boolean",
+                    "description": "If true, only return online devices.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional case-insensitive filter matching name, id, os, or hostname.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "device_exec",
+        "description": (
+            "Execute an authorized tool (default shell.exec) on another device the current user can operate. "
+            "Goes through the target device's policy, approval center, and audit log."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string",
+                    "description": "Target device ID or exact device name.",
+                },
+                "tool": {
+                    "type": "string",
+                    "enum": [
+                        "shell.exec",
+                        "fs.read",
+                        "fs.list",
+                        "fs.write",
+                        "fs.edit",
+                        "search.glob",
+                        "search.grep",
+                        "screen.capture",
+                    ],
+                    "description": "Tool to execute on the target device (default shell.exec).",
+                },
+                "args": {
+                    "type": "object",
+                    "description": 'Tool arguments (e.g. {"command": "uname -a"} for shell.exec).',
+                },
+            },
+            "required": ["device", "args"],
+            "additionalProperties": False,
+        },
+    },
+]
+
 
 class BridgeAgent(_fh.Agent):
     def __init__(
@@ -117,6 +212,8 @@ class BridgeAgent(_fh.Agent):
         containerized: bool = True,
         openviking_tools: bool = False,
         ov_tool_url: str = "",
+        server_tools: bool = False,
+        server_tool_url: str = "",
     ) -> None:
         super().__init__(root=root)
         self.log_to_stderr = False
@@ -135,6 +232,10 @@ class BridgeAgent(_fh.Agent):
         self._ov_tools = bool(openviking_tools)
         self._ov_tool_url = ov_tool_url or (
             self._exec_url[: -len("/exec")] + "/ov-tool" if self._exec_url.endswith("/exec") else ""
+        )
+        self._server_tools = bool(server_tools)
+        self._server_tool_url = server_tool_url or (
+            self._exec_url[: -len("/exec")] + "/server-tool" if self._exec_url.endswith("/exec") else ""
         )
         self.tool_outcome: tuple[Any, ...] | None = None
 
@@ -307,6 +408,8 @@ class BridgeAgent(_fh.Agent):
             )
         if self._ov_tools:
             specs.extend(copy.deepcopy(OV_TOOL_SPECS))
+        if self._server_tools:
+            specs.extend(copy.deepcopy(SERVER_TOOL_SPECS))
         return specs
 
     def tool_openviking_find(self, args: dict[str, Any], k: int) -> str:
@@ -333,10 +436,63 @@ class BridgeAgent(_fh.Agent):
             return "openviking_read: uri must be an exact canonical viking:// file URI without query or fragment"
         return self._call_ov_tool("openviking_read", {"uri": uri}, k)
 
+    def tool_server_config(self, args: dict[str, Any], k: int) -> str:
+        resource = str(args.get("resource") or "").strip().lower()
+        action = str(args.get("action") or "").strip().lower()
+        if resource not in ("skill", "mcp", "model"):
+            return "server_config: resource must be one of skill, mcp, model"
+        if action not in ("list", "get", "create", "update", "delete", "activate"):
+            return "server_config: action must be one of list, get, create, update, delete, activate"
+        clean: dict[str, Any] = {"resource": resource, "action": action}
+        if args.get("id") is not None and str(args.get("id")).strip():
+            clean["id"] = str(args.get("id")).strip()
+        if isinstance(args.get("data"), dict):
+            clean["data"] = args["data"]
+        return self._call_bridge_tool("server_config", clean, k, self._server_tool_url, "server", timeout=45)
+
+    def tool_device_list(self, args: dict[str, Any], k: int) -> str:
+        clean: dict[str, Any] = {}
+        if args.get("online_only") is not None:
+            clean["online_only"] = bool(args.get("online_only"))
+        q = str(args.get("query") or "").strip()
+        if q:
+            clean["query"] = q
+        return self._call_bridge_tool("device_list", clean, k, self._server_tool_url, "server", timeout=45)
+
+    def tool_device_exec(self, args: dict[str, Any], k: int) -> str:
+        device = str(args.get("device") or "").strip()
+        if not device:
+            return "device_exec: device (ID or exact name) is required"
+        tool = str(args.get("tool") or "shell.exec").strip() or "shell.exec"
+        targs = args.get("args")
+        if not isinstance(targs, dict):
+            return "device_exec: args must be a JSON object"
+        clean: dict[str, Any] = {"device": device, "tool": tool, "args": targs}
+        raw_timeout = targs.get("timeout_s")
+        http_timeout = 900
+        if raw_timeout is not None:
+            try:
+                http_timeout = max(int(float(raw_timeout)) + 120, 180)
+            except (TypeError, ValueError):
+                pass
+        return self._call_bridge_tool("device_exec", clean, k, self._server_tool_url, "server", timeout=http_timeout)
+
     def _call_ov_tool(self, name: str, clean_args: dict[str, Any], k: int) -> str:
+        return self._call_bridge_tool(name, clean_args, k, self._ov_tool_url, "ov", timeout=45)
+
+    def _call_bridge_tool(
+        self,
+        name: str,
+        clean_args: dict[str, Any],
+        k: int,
+        url: str,
+        tag: str,
+        *,
+        timeout: int = 45,
+    ) -> str:
         self._check_cancel()
-        if not self._ov_tool_url:
-            return f"{name}: OpenViking tool callback URL is not configured"
+        if not url:
+            return f"{name}: control-plane callback URL is not configured"
         done = threading.Event()
         box: dict[str, Any] = {}
 
@@ -349,7 +505,7 @@ class BridgeAgent(_fh.Agent):
                     "args": clean_args,
                 }
                 req = urllib.request.Request(
-                    self._ov_tool_url,
+                    url,
                     data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                     headers={
                         "Content-Type": "application/json",
@@ -357,7 +513,7 @@ class BridgeAgent(_fh.Agent):
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=45) as resp:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     box["data"] = json.loads(resp.read().decode("utf-8"))
             except Exception as exc:  # noqa: BLE001
                 box["error"] = f"{type(exc).__name__}: {exc}"
@@ -365,7 +521,7 @@ class BridgeAgent(_fh.Agent):
                 done.set()
 
         t1 = time.monotonic()
-        w = threading.Thread(target=worker, name=f"ov-tool-{k}", daemon=True)
+        w = threading.Thread(target=worker, name=f"{tag}-tool-{k}", daemon=True)
         w.start()
         while not done.wait(0.2):
             if self._cancel.is_set():
@@ -387,7 +543,7 @@ class BridgeAgent(_fh.Agent):
         data = box.get("data") or {}
         ok = bool(data.get("ok"))
         text = str(data.get("output") or data.get("error") or "")
-        self.tool_outcome = ("ov-ok" if ok else "ov-err", hashlib.sha256(text.encode("utf-8")).digest())
+        self.tool_outcome = (f"{tag}-ok" if ok else f"{tag}-err", hashlib.sha256(text.encode("utf-8")).digest())
         try:
             out_file.write_text(text, encoding="utf-8")
         except Exception:

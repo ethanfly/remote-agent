@@ -8,7 +8,7 @@ import { parseAgentDoneContinued, parsePendingInputs, parsePendingInputsEvent } 
 type Setter<T> = Dispatch<SetStateAction<T>>
 export function useHistory(activeSessionId: string, activeDeviceId: string,
   setMessages: Setter<Message[]>, setCalls: Setter<ToolCallRecord[]>,
-  setAgentBusy: Setter<{ active: boolean; label: string }>, setMemoryHint: Setter<string>,
+  setAgentBusy: Setter<{ active: boolean; label: string; detail?: string }>, setMemoryHint: Setter<string>,
   refreshSessions: (id: string) => Promise<void>) {
   const [status, setStatus] = useState('连接中')
   const [before, setBefore] = useState('')
@@ -98,8 +98,22 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
       parts.flush()
       chunks.flush()
       const d = JSON.parse((e as MessageEvent).data) as { model_name?: string; model?: string }
-      setAgentBusy({ active: true, label: d.model_name || d.model || 'Agent' })
+      setAgentBusy({ active: true, label: d.model_name || d.model || 'Agent', detail: '' })
       setMemoryHint('')
+    })
+    es.addEventListener('agent_status', (e) => {
+      const d = JSON.parse((e as MessageEvent).data) as { detail?: string; phase?: string }
+      if (d.detail) {
+        setAgentBusy(cur => ({ active: cur.active || d.phase !== 'compaction_done', label: cur.label || 'Agent', detail: d.detail }))
+      }
+    })
+    es.addEventListener('context_compacted', (e) => {
+      const d = JSON.parse((e as MessageEvent).data) as { tokens_before?: number; tokens_after?: number }
+      if (d.tokens_before && d.tokens_after) {
+        setMemoryHint(`已自动压缩上下文（${d.tokens_before} → ${d.tokens_after} tokens）`)
+      } else {
+        setMemoryHint('已自动压缩上下文')
+      }
     })
     es.addEventListener('memory_recalled', (e) => {
       const d = JSON.parse((e as MessageEvent).data) as { count?: number }
@@ -111,10 +125,10 @@ export function useHistory(activeSessionId: string, activeDeviceId: string,
       chunks.flush()
       const continued = parseAgentDoneContinued((e as MessageEvent).data || '')
       if (!continued) {
-        setAgentBusy({ active: false, label: '' })
+        setAgentBusy({ active: false, label: '', detail: '' })
       } else {
         // Chain turn continues with queued follow-ups: keep busy indicator steady.
-        setAgentBusy(cur => cur.active ? cur : { active: true, label: 'Agent' })
+        setAgentBusy(cur => cur.active ? cur : { active: true, label: 'Agent', detail: '' })
       }
       refreshSessions(activeDeviceId).catch(() => {})
     })

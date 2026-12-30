@@ -80,6 +80,11 @@ def _ov_tool_url(payload: dict[str, Any]) -> str:
     return base + "/api/v1/internal/freehand/ov-tool"
 
 
+def _server_tool_url(payload: dict[str, Any]) -> str:
+    base = str(payload.get("callback_base") or "http://127.0.0.1:8080").rstrip("/")
+    return base + "/api/v1/internal/freehand/server-tool"
+
+
 def _compaction(enabled: bool, window: int) -> dict[str, Any]:
     # The runtime needs an explicit threshold when the provider window is unknown.
     threshold = max(1, (window or 32768) * 3 // 4)
@@ -276,6 +281,12 @@ class Handler(BaseHTTPRequestHandler):
                             shutil.move(str(src), str(backup / name))
                 self._send_json(200, {"ok": True})
                 return
+            if self.path == "/stats":
+                self._handle_stats(self._read_json())
+                return
+            if self.path == "/compact":
+                self._handle_compact(self._read_json())
+                return
             if self.path == "/turn":
                 self._handle_turn(self._read_json())
                 return
@@ -286,6 +297,155 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(500, {"error": str(exc)})
             except Exception:
                 pass
+
+    def _handle_stats(self, body: dict[str, Any]) -> None:
+        sid = str(body.get("session_id") or "")
+        if not _SAFE_ID.match(sid):
+            self._send_json(400, {"error": "invalid session_id"})
+            return
+        session_dir = SESSIONS_DIR / sid
+        transcript_path = session_dir / "transcript.json"
+        if not transcript_path.exists():
+            self._send_json(200, {"ok": True, "exists": False, "items": 0, "estimated_tokens": 0})
+            return
+        try:
+            data = json.loads(transcript_path.read_text(encoding="utf-8"))
+            items = data.get("items") if isinstance(data, dict) else []
+            if not isinstance(items, list):
+                items = []
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(200, {"ok": False, "exists": True, "error": str(exc)})
+            return
+        meta: dict[str, Any] = {}
+        meta_path = session_dir / ".state" / "meta.json"
+        if meta_path.exists():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                pass
+        cfg: dict[str, Any] = {}
+        cfg_path = session_dir / "config.json"
+        if cfg_path.exists():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            except Exception:
+                pass
+        comp = cfg.get("compaction") if isinstance(cfg.get("compaction"), dict) else {}
+        est = _fh._compaction.estimate(items)
+        self._send_json(200, {
+            "ok": True,
+            "exists": True,
+            "items": len(items),
+            "estimated_tokens": est,
+            "last_context_tokens": int(meta.get("last_context_tokens") or 0),
+            "turn": int(meta.get("turn") or 0),
+            "context_window": int(cfg.get("context_window") or 0),
+            "auto_compact": bool(comp.get("enabled", True)),
+            "compaction_threshold": int(comp.get("threshold_tokens") or 0),
+        })
+
+    def _handle_compact(self, body: dict[str, Any]) -> None:
+        sid = str(body.get("session_id") or "")
+        if not _SAFE_ID.match(sid):
+            self._send_json(400, {"error": "invalid session_id"})
+            return
+        session_dir = SESSIONS_DIR / sid
+        if not (session_dir / "transcript.json").exists():
+            self._send_json(200, {"ok": True, "compacted": False, "reason": "no_history"})
+            return
+        model_cfg = body.get("model") or {}
+        if not model_cfg.get("model") or not model_cfg.get("base_url"):
+            self._send_json(400, {"error": "model configuration required for compaction"})
+            return
+        window = int(model_cfg.get("context_window") or 0)
+        options = model_cfg.get("reasoning_options") or {}
+        request_extra: dict[str, Any] = {
+            key: options[key] for key in ("reasoning_effort", "reasoning", "thinking", "enable_thinking") if key in options
+        }
+        cfg: dict[str, Any] = {
+            "provider": "openai-chat",
+            "model": str(model_cfg.get("model") or ""),
+            "api_base": str(model_cfg.get("base_url") or "").rstrip("/"),
+            "api_key_env": None,
+            "auth": "api_key",
+            "stream": True,
+            "reasoning_effort": model_cfg.get("reasoning_effort") or None,
+            "max_output_tokens": int(model_cfg["max_tokens"]) if model_cfg.get("max_tokens") else None,
+            "request_extra": request_extra or None,
+            "workdir": str(session_dir / "images"),
+            "bash_timeout_s": 120,
+            "tool_output_max_chars": 40000,
+            "status_line": True,
+            "progress_updates": True,
+            "max_turns": None,
+            "compaction": _compaction(True, window),
+            "unbounded_connection_retries": False,
+            "request_max_retries": 2,
+            "stream_max_retries": 2,
+            "stream_idle_timeout_ms": int(body.get("stream_idle_timeout_ms") or 300000),
+            "context_window": window or None,
+        }
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / "config.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        if not (session_dir / "prompt.md").exists():
+            (session_dir / "prompt.md").write_text((ROOT / "prompt.md").read_text(encoding="utf-8"), encoding="utf-8")
+        ag = BridgeAgent(
+            root=session_dir,
+            bridge_key=BRIDGE_KEY,
+            exec_url="",
+            cancel_exec_url="",
+            exec_target="device",
+            containerized=os.environ.get("FREEHAND_CONTAINERIZED") != "0",
+        )
+        ag._api_key = str(model_cfg.get("api_key") or "")  # noqa: SLF001
+        ag._bridge_run_id = "compact-" + uuid.uuid4().hex[:8]  # noqa: SLF001
+        comp_events: list[tuple[str, dict[str, Any]]] = []
+        ag.observer = lambda kind, data: comp_events.append((kind, data))
+        with _LOCK:
+            if sid in _ACTIVE:
+                self._send_json(409, {"error": "session already has a running FreeHand turn"})
+                return
+            _ACTIVE[sid] = ag
+        try:
+            ag.start()
+            old_items = len(ag.items)
+            before = _fh._compaction.context_tokens(ag)
+            compacted = ag.compact_context(force=True)
+            after = _fh._compaction.context_tokens(ag)
+            new_items = len(ag.items)
+            err_msg = ""
+            for kind, data in reversed(comp_events):
+                if kind == "compaction_failed":
+                    err_msg = str(data.get("error") or "")
+                    break
+            resp: dict[str, Any] = {
+                "ok": True,
+                "compacted": bool(compacted),
+                "tokens_before": before,
+                "tokens_after": after,
+                "old_items": old_items,
+                "new_items": new_items,
+            }
+            if not compacted:
+                resp["reason"] = "failed" if err_msg else "nothing_to_compact"
+                if err_msg:
+                    resp["error"] = err_msg
+            self._send_json(200, resp)
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(200, {"ok": False, "compacted": False, "error": str(exc)})
+        finally:
+            try:
+                if hasattr(ag.provider, "close"):
+                    ag.provider.close()
+            except Exception:
+                pass
+            with _LOCK:
+                if _ACTIVE.get(sid) is ag:
+                    del _ACTIVE[sid]
 
     def _handle_turn(self, body: dict[str, Any]) -> None:
         sid = str(body.get("session_id") or "")
@@ -355,7 +515,7 @@ class Handler(BaseHTTPRequestHandler):
             "bash_timeout_s": int(body.get("default_timeout_s") or 120),
             "tool_output_max_chars": 40000,
             "status_line": True,
-            "progress_updates": False,
+            "progress_updates": True,
             "max_turns": turns or None,  # FreeHand's native unlimited value is JSON null.
             "compaction": _compaction(body.get("auto_compact", True), window),
             "unbounded_connection_retries": False,
@@ -386,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
             containerized=containerized,
             openviking_tools=bool(body.get("openviking_tools")),
             ov_tool_url=_ov_tool_url(body),
+            server_tools=bool(body.get("server_tools")),
+            server_tool_url=_server_tool_url(body),
         )
         ag._api_key = str(model_cfg.get("api_key") or "")  # noqa: SLF001
         ag._bridge_run_id = run_id  # noqa: SLF001
@@ -431,8 +593,53 @@ class Handler(BaseHTTPRequestHandler):
 
         ag.steer_listener = on_steers_taken
         guard = RepeatGuard(ag, int(body.get("repeat_limit", 5))) if body.get("repeat_guard", True) else None
-        if guard:
-            ag.observer = guard.observe
+
+        def on_event(kind: str, data: dict[str, Any]) -> None:
+            if guard is not None:
+                guard.observe(kind, data)
+            if kind == "compaction_start":
+                emit({
+                    "type": "progress",
+                    "kind": "compaction_start",
+                    "tokens_before": int(data.get("tokens_before") or 0),
+                    "reason": str(data.get("reason") or ""),
+                })
+            elif kind == "compaction":
+                emit({
+                    "type": "progress",
+                    "kind": "compaction",
+                    "tokens_before": int(data.get("tokens_before") or 0),
+                    "tokens_after": int(data.get("estimated_tokens_after") or 0),
+                    "reason": str(data.get("reason") or ""),
+                })
+            elif kind == "compaction_failed":
+                emit({
+                    "type": "progress",
+                    "kind": "compaction_failed",
+                    "error": str(data.get("error") or "")[:300],
+                })
+            elif kind == "retry":
+                emit({
+                    "type": "progress",
+                    "kind": "retry",
+                    "reason": str(data.get("reason") or "")[:200],
+                    "attempt": int(data.get("attempt") or 0),
+                    "wait_s": float(data.get("wait_s") or 0.0),
+                })
+            elif kind == "transport_fallback":
+                emit({
+                    "type": "progress",
+                    "kind": "transport_fallback",
+                    "message": str(data.get("message") or "")[:200],
+                })
+            elif kind == "model_call":
+                emit({
+                    "type": "progress",
+                    "kind": "model_call",
+                    "turn": int(data.get("turn") or 0),
+                })
+
+        ag.observer = on_event
 
         images: list[dict[str, Any]] = []
         for item in body.get("images") or []:

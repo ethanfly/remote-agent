@@ -70,6 +70,7 @@ func main() {
 	agentHub := hub.New(st, Version, logger)
 	coord := agent.NewCoordinator(cfg, st, agentHub, broker)
 	coord.EnsureExperienceSkill(ctx)
+	coord.EnsureServerControlSkill(ctx)
 	go coord.SyncExperienceSkillToOpenViking(ctx)
 	coord.PrewarmFreeHand(ctx)
 	defer coord.StopFreeHand()

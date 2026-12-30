@@ -285,7 +285,7 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState('')
   const [messages, setMessages] = useState<Message[]>([])
   const [calls, setCalls] = useState<ToolCallRecord[]>([])
-  const [agentBusy, setAgentBusy] = useState<{ active: boolean; label: string }>({ active: false, label: '' })
+  const [agentBusy, setAgentBusy] = useState<{ active: boolean; label: string; detail?: string }>({ active: false, label: '' })
   const [inputMode, setInputModeState] = useState<LiveInputMode>('steer')
   useEffect(() => {
     if (!user?.id) return
@@ -565,7 +565,7 @@ export default function App() {
     if (isAutoCreated) {
       autoCreatedSessionRef.current = ''
     } else {
-      setAgentBusy({ active: false, label: '' })
+      setAgentBusy({ active: false, label: '', detail: '' })
       setMemoryHint('')
       setMessages([])
       setCalls([])
@@ -1172,10 +1172,10 @@ function ConsoleView({
   history: ReturnType<typeof useHistory>
   messages: Message[]
   calls: ToolCallRecord[]
-  agentBusy: { active: boolean; label: string }
+  agentBusy: { active: boolean; label: string; detail?: string }
   inputMode: LiveInputMode
   onInputModeChange: (mode: LiveInputMode) => Promise<LiveInputMode>
-  setAgentBusy: React.Dispatch<React.SetStateAction<{ active: boolean; label: string }>>
+  setAgentBusy: React.Dispatch<React.SetStateAction<{ active: boolean; label: string; detail?: string }>>
   setMessages: React.Dispatch<React.SetStateAction<Message[]>>
   memoryHint: string
   refreshSessions: () => Promise<void>
@@ -1718,7 +1718,7 @@ function ConsoleView({
       await refreshSessions().catch(() => {})
     } catch (err) {
       setMessages(prev => prev.filter(m => m.id !== optimisticId))
-      setAgentBusy({ active: false, label: '' })
+      setAgentBusy({ active: false, label: '', detail: '' })
       flash((err as Error).message, 'err')
     } finally {
       setSending(false)
@@ -2065,7 +2065,7 @@ function ConsoleView({
                             try {
                               await sendTurn(activeSessionId, '', [], m.id)
                             } catch (error) {
-                              setAgentBusy({ active: false, label: '' })
+                              setAgentBusy({ active: false, label: '', detail: '' })
                               flash((error as Error).message, 'err')
                             } finally { setSending(false) }
                           }}>用所选模型继续（仅文字）</button>
@@ -2205,7 +2205,7 @@ function ConsoleView({
                 <div className="avatar avatar-ai"><BrandMark size={18} /></div>
                 <div className="thinking">
                   <span className="dots"><i /><i /><i /></span>
-                  <span>{agentBusy.label} 正在思考与执行...</span>
+                  <span>{agentBusy.detail || `${agentBusy.label} 正在思考与执行...`}</span>
                 </div>
               </div>
             )}

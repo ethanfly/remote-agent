@@ -1120,6 +1120,21 @@ export function describeToolCall(tool: string, args?: Args | null): ToolDisplay 
   if (name.startsWith('fs.')) {
     return describeFs(name, a) || { kind: 'file', icon: 'file', action: '文件操作', target: pathOf(a), meta: '' }
   }
+  if (name === 'server_config') {
+    const res = typeof a.resource === 'string' ? a.resource : ''
+    const act = typeof a.action === 'string' ? a.action : ''
+    const id = typeof a.id === 'string' ? safeText(a.id, 32) : ''
+    return { kind: 'other', icon: 'grid', action: '服务端配置', target: [res, act].filter(Boolean).join(' · ') || 'config', meta: id }
+  }
+  if (name === 'device_list') {
+    const q = typeof a.query === 'string' ? safeText(a.query, 32) : ''
+    return { kind: 'other', icon: 'grid', action: '查看设备', target: a.online_only ? '仅在线设备' : '全部授权设备', meta: q }
+  }
+  if (name === 'device_exec') {
+    const dev = typeof a.device === 'string' ? safeText(a.device, 32) : ''
+    const sub = typeof a.tool === 'string' ? a.tool : 'shell.exec'
+    return { kind: 'other', icon: 'grid', action: '跨设备调用', target: dev || 'device', meta: sub }
+  }
   if (name.startsWith('mcp.')) return describeMcp(name, a)
   return { kind: 'other', icon: 'grid', action: '调用工具', target: safeArgsSummary(a), meta: '' }
 }

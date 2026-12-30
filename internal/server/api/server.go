@@ -180,6 +180,7 @@ func (s *Server) buildRouter() chi.Router {
 		// Internal callbacks from the FreeHand bridge sidecar / one-time context tokens.
 		api.Post("/internal/freehand/exec", s.handleFreeHandInternalExec)
 		api.Post("/internal/freehand/ov-tool", s.handleFreeHandInternalOpenVikingTool)
+		api.Post("/internal/freehand/server-tool", s.handleFreeHandInternalServerTool)
 		api.Post("/internal/freehand/cancel-exec", s.handleFreeHandInternalCancelExec)
 		api.Get("/internal/freehand/context/{token}", s.handleFreeHandContext)
 		api.Put("/internal/freehand/context/{token}", s.handleFreeHandContext)
