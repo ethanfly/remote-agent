@@ -565,7 +565,7 @@ func (c *Client) executeToolCall(parentCtx context.Context, call proto.ToolCallP
 			sendErr("denied", "remote input.control denied: no active local control grant (start control from screen preview; may be expired or emergency-stopped)", nil)
 			return
 		}
-	} else if call.Tool == proto.AgentInstall || call.Tool == proto.AgentChat || requireLocal && (localRisk == proto.RiskHigh || localRisk == proto.RiskCritical) {
+	} else if call.Tool == proto.AgentInstall || call.Tool == proto.AgentChat && c.guard.Policy().AgentChatNeedsLocalConfirmation() || requireLocal && (localRisk == proto.RiskHigh || localRisk == proto.RiskCritical) {
 		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, localRisk, reason) {
 			sendErr("denied", "local policy requires on-device confirmation for "+string(localRisk)+" operation: "+reason, nil)
 			return

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { AgentInstall } from './AgentInstall'
 import { AgentHistory } from './AgentHistory'
 import { Choice } from './Choice'
-import { IconRefresh } from './Icons'
+import { IconArrowLeft, IconCpu, IconRefresh, IconSettings } from './Icons'
 import { inventoryState } from './inventoryState'
 import { api, req } from './api'
 import type { Device } from './types'
@@ -31,6 +31,8 @@ function Inventory({ device, refreshDevices, back }: Props) {
   const caps = device.capabilities || []
   const available = cards.filter(c => c.cli || c.desktop || c.read || c.write)
   const card = available.find(c => c.id === selected) || available.find(c => c.write) || available[0]
+  const requireLocal = Boolean(device.policy?.require_local_high_risk)
+
   useEffect(() => {
     if (reason) return
     const controller = new AbortController()
@@ -55,36 +57,160 @@ function Inventory({ device, refreshDevices, back }: Props) {
       await refreshDevices()
     } catch (err) { setError((err as Error).message) } finally { setSaving(false) }
   }
-  const toggleButton = <button className={`btn btn-sm ${enabled ? '' : 'btn-primary'}`} disabled={saving} onClick={toggle}>{enabled ? '停用设备 Agent' : '启用设备 Agent'}</button>
-  return <section className="console-main native-center">
-    <div className="native-bar">
-      <button className="btn btn-sm" onClick={back}>← AI 对话</button>
-      <strong className="native-device" title={device.name}>{device.name}</strong>
-      {!reason && <>
-        <Choice label="设备 Agent" className="compact" value={card?.id || ''} placeholder="选择 Agent"
-          items={available.map(c => ({ value: c.id, label: providers[c.id], hint: c.version || (c.desktop ? '桌面版' : '本机记录'), badge: c.write ? '可对话' : '只读' }))}
-          onChange={value => { select(value); setManage(false) }} />
-        <button className="btn btn-sm" disabled={loading} title="重新检测已安装的 Agent" onClick={() => refresh(n => n + 1)}><IconRefresh size={14} />刷新</button>
-        <button className="btn btn-sm" aria-expanded={manage} onClick={() => setManage(!manage)}>{manage ? '收起管理' : '管理 Agent'}</button>
-      </>}
+
+  const toggleButton = (
+    <button type="button" className={`btn btn-sm ${enabled ? '' : 'btn-primary'}`} disabled={saving} onClick={toggle}>
+      {enabled ? '停用设备 Agent' : '启用设备 Agent'}
+    </button>
+  )
+
+  const backButton = (
+    <button type="button" className="btn btn-ghost btn-sm native-back-btn" onClick={back} title="返回 AI 对话">
+      <IconArrowLeft size={14} />
+      <span className="hide-mobile">AI 对话</span>
+    </button>
+  )
+
+  const providerChoice = !reason && available.length > 0 ? (
+    <Choice
+      label="设备 Agent"
+      className="compact native-provider-choice"
+      icon={<IconCpu size={14} />}
+      value={card?.id || ''}
+      placeholder="选择 Agent"
+      items={available.map(c => ({
+        value: c.id,
+        label: providers[c.id],
+        hint: c.version || (c.desktop ? '桌面版' : '本机记录'),
+        badge: c.write ? '可对话' : '只读',
+      }))}
+      onChange={value => { select(value); setManage(false) }}
+    />
+  ) : null
+
+  const headerActions = !reason ? (
+    <>
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm"
+        disabled={loading}
+        title="重新检测已安装的 Agent"
+        aria-label="刷新 Agent 列表"
+        onClick={() => refresh(n => n + 1)}
+      >
+        <IconRefresh size={14} className={loading ? 'spin' : undefined} />
+        <span className="hide-mobile">刷新</span>
+      </button>
+      <button
+        type="button"
+        className={`btn btn-sm ${manage ? 'btn-primary' : ''}`}
+        aria-expanded={manage}
+        onClick={() => setManage(!manage)}
+      >
+        <IconSettings size={13} />
+        <span>{manage ? '返回对话' : '管理'}</span>
+      </button>
+    </>
+  ) : null
+
+  const showFallback = !!reason || manage || !card
+
+  return (
+    <div className="console-wrap native-center">
+      {showFallback && (
+        <section className="console-main">
+          <div className="console-subbar">
+            <div className="session-controls">
+              {backButton}
+              <span className="native-subbar-sep" aria-hidden="true" />
+              <strong className="native-device" title={device.name}>{device.name}</strong>
+              {providerChoice}
+            </div>
+            <div className="session-actions">
+              {headerActions}
+            </div>
+          </div>
+
+          {error && <div className="native-banner-wrap"><div role="alert" className="alert alert-err">{error}</div></div>}
+
+          {reason ? (
+            <div className="console-scroll">
+              <div className="hero-empty">
+                <div className="hero-status">
+                  <span className={`dot ${device.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
+                  <span>{device.name} · 设备 Agent</span>
+                </div>
+                <div className="hero-title">启用本机 Agent 接入</div>
+                <div className="hero-desc">{reason}</div>
+                <div style={{ marginTop: 20 }}>{toggleButton}</div>
+              </div>
+            </div>
+          ) : loading && !card ? (
+            <div className="console-scroll">
+              <div className="hero-empty">
+                <div className="thinking" role="status">
+                  <span className="dots"><i /><i /><i /></span>
+                  <span>正在检测 {device.name} 上的原生 Agent…</span>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="native-management">
+              <div className="native-management-inner">
+                <div className="row-between native-mgmt-head">
+                  <div>
+                    <h3 className="native-mgmt-title">{card ? '安装状态与升级' : '暂无可用的 Agent'}</h3>
+                    <p className="muted native-mgmt-sub">
+                      {card ? `管理 ${device.name} 上的原生 CLI 与桌面 Agent 接入状态。` : '请检查设备上的 CLI 安装与登录状态，或点击刷新重试。'}
+                    </p>
+                  </div>
+                  {toggleButton}
+                </div>
+                <div className="native-cards">
+                  {Object.entries(providers).map(([id, label]) => {
+                    const c = cards.find(item => item.id === id)
+                    const statusClass = c?.write ? 'pill-ok' : c?.read || c?.desktop ? 'pill-low' : 'pill-low'
+                    const statusText = c?.write ? '可对话' : c?.read ? '仅历史' : c?.desktop ? '桌面版' : '未安装'
+                    return (
+                      <article className="card native-card" key={id}>
+                        <div className="row-between">
+                          <strong>{label}</strong>
+                          <span className={`pill ${statusClass}`}>{statusText}</span>
+                        </div>
+                        <p className="muted native-card-meta">
+                          {c?.version ? `CLI ${c.version}` : c?.cli ? 'CLI 版本未验证' : '未检测到 CLI'}
+                          {c?.desktop && ' · 桌面版'}
+                          {c?.read && ' · 有记录目录'}
+                        </p>
+                        {caps.includes('agents.install') && caps.includes('agents.preview') && (
+                          <AgentInstall device={device.id} provider={id} installed={() => refresh(n => n + 1)} />
+                        )}
+                      </article>
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {!reason && card && (
+        <div className="native-history-shell" style={showFallback ? { display: 'none' } : undefined}>
+          <AgentHistory
+            key={card.id}
+            device={device}
+            provider={card.id}
+            label={providers[card.id]}
+            canChat={card.write && caps.includes('agents.chat')}
+            requireLocal={requireLocal}
+            probeLoading={loading}
+            probeError={error}
+            leadingControls={<>{backButton}<span className="native-subbar-sep" aria-hidden="true" />{providerChoice}</>}
+            trailingActions={headerActions}
+          />
+        </div>
+      )}
     </div>
-    {error && <div role="alert" className="alert alert-err">{error}</div>}
-    {reason ? <div className="native-empty"><h3>设备 Agent</h3><p>{reason}</p>{toggleButton}</div> : <>
-      {loading && <div className="native-status" role="status">正在检测设备上的 Agent，可能需要审批…</div>}
-      {(manage || (!loading && !card)) && <div className="native-management">
-        <div className="row-between"><strong>{card ? '安装状态与升级' : '暂无可用的 Agent，请检查安装或登录状态'}</strong>{toggleButton}</div>
-        <div className="native-cards">{Object.entries(providers).map(([id, label]) => {
-          const c = cards.find(c => c.id === id)
-          return <article className="card" key={id}>
-            <strong>{label}</strong>
-            <p className="muted">{c?.version ? `CLI ${c.version}` : c?.cli ? 'CLI 版本未验证' : '未检测到 CLI'}{c?.desktop && ' · 桌面版'}{c?.read && ' · 有记录目录'}</p>
-            {caps.includes('agents.install') && caps.includes('agents.preview') && <AgentInstall device={device.id} provider={id} installed={() => refresh(n => n + 1)} />}
-          </article>
-        })}</div>
-      </div>}
-      {card && <div className="console-wrap" style={manage ? { display: 'none' } : undefined}>
-        <AgentHistory key={card.id} device={device} provider={card.id} label={providers[card.id]} canChat={card.write && caps.includes('agents.chat')} />
-      </div>}
-    </>}
-  </section>
+  )
 }

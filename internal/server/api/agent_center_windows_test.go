@@ -496,7 +496,16 @@ func TestAgentCenter(t *testing.T) {
 	chat["Prompt"] = "test $(literal)"
 	chat["Key"] = "native-test-004"
 	post(ownerAuth.Token, 200)
+	waitChat("已完成")
+	pol.RequireLocalHighRisk = true
+	update()
+	chat["Action"] = "start"
+	chat["Prompt"] = "test $(literal)"
+	chat["Key"] = "native-test-005"
+	post(ownerAuth.Token, 200)
 	waitChat("执行失败，请检查审批、CLI、登录和会话目录")
+	pol.RequireLocalHighRisk = false
+	update()
 	_, chatAudit := doJSON(t, hc, "GET", ts.URL+"/api/v1/audit?device_id="+d.ID+"&tool=agents.chat", ownerAuth.Token, nil)
 	if strings.Contains(string(chatAudit), "literal") || strings.Contains(string(chatAudit), "hello") || !strings.Contains(string(chatAudit), "native chat completed") {
 		t.Fatal(string(chatAudit))

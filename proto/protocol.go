@@ -191,6 +191,14 @@ func (p DevicePolicy) TerminalNeedsLocalConfirmation() bool {
 	return p.RequireLocalHighRisk
 }
 
+// AgentChatNeedsLocalConfirmation reports whether starting a native agent chat
+// turn requires an on-device confirmation dialog. AgentCenterOwner already
+// restricts agents.chat to the device owner and allowed_roots, so this follows
+// RequireLocalHighRisk consistently with interactive terminals and shell calls.
+func (p DevicePolicy) AgentChatNeedsLocalConfirmation() bool {
+	return p.RequireLocalHighRisk
+}
+
 func DefaultDevicePolicy() DevicePolicy {
 	return DevicePolicy{
 		FullControl:          false,

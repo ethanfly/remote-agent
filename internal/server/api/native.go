@@ -76,7 +76,13 @@ func (s *Server) startNative(parent context.Context, u *store.User, d *store.Dev
 		return nil
 	}
 	ctx, cancel := context.WithCancel(parent)
-	run := &nativeRun{provider: q.Provider, root: q.Root, session: session, digest: digest, cancel: cancel, done: make(chan struct{}), nativeState: nativeState{Status: "等待审批或设备确认"}}
+	initialStatus := "正在发送"
+	if d.Policy.RequireLocalHighRisk {
+		initialStatus = "等待设备确认"
+	} else if !d.Policy.FullControl {
+		initialStatus = "等待审批"
+	}
+	run := &nativeRun{provider: q.Provider, root: q.Root, session: session, digest: digest, cancel: cancel, done: make(chan struct{}), nativeState: nativeState{Status: initialStatus}}
 	n.runs[key] = run
 	go func() {
 		defer cancel()

@@ -285,3 +285,22 @@ export const IconMouse = ({ size, style, className }: IconProps) => (<svg {...ba
     <line x1="12" y1="6" x2="12" y2="10" />
   </svg>
 )
+
+export const IconArrowLeft = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
+    <line x1="19" y1="12" x2="5" y2="12" />
+    <polyline points="12 19 5 12 12 5" />
+  </svg>
+)
+
+export const IconPin = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
+    <path d="M12 17v5" />
+    <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
+  </svg>
+)
+
+export const IconArchive = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
+    <rect x="2" y="3" width="20" height="5" rx="1" />
+    <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
+    <line x1="10" y1="12" x2="14" y2="12" />
+  </svg>
+)
