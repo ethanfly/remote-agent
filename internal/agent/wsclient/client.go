@@ -68,8 +68,9 @@ type Client struct {
 	logger    *slog.Logger
 	startAt   time.Time
 
-	paused  atomic.Bool
-	revoked atomic.Bool
+	paused    atomic.Bool
+	revoked   atomic.Bool
+	videoBusy atomic.Bool
 
 	mu             sync.Mutex
 	conn           *websocket.Conn
@@ -295,6 +296,10 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		}
 		if frame.Type == proto.FrameTerminal {
 			c.handleTerminal(hbCtx, frame)
+			continue
+		}
+		if frame.Type == proto.FrameScreenVideo {
+			c.handleScreenVideo(hbCtx, frame)
 			continue
 		}
 		c.handleFrame(ctx, frame)

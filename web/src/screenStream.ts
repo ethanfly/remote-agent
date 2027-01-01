@@ -1,3 +1,5 @@
+import type { InputControlArgsPayload } from './types'
+
 export function captureNeedsRetry(status:number, code:string|undefined, message:string){
   if(status===502 && /BitBlt.*Win32 6(?![0-9])/.test(message)) return 'desktop'
   if(status===403 || code==='screen_locked' || code==='screen_blocked' || code==='owner_only' ||
@@ -51,14 +53,102 @@ export function profile(mode:string,width:number,ms:number){
 export function canControl(active:boolean,owner:string,user:string,expires:number){
   return active && !!user && owner===user && expires>Date.now()
 }
-export function moveGate(){
-  let last=-Infinity, busy=false
-  return async (now:number,send:()=>Promise<void>)=>{
-    if(busy || now-last<100)return
-    last=now
-    busy=true
-    try{await send()}finally{busy=false}
+
+const remoteKeys: Record<string, string> = {
+  ' ': 'space', Enter: 'enter', Backspace: 'backspace', Tab: 'tab',
+  Delete: 'delete', Insert: 'insert', Home: 'home', End: 'end',
+  PageUp: 'pageup', PageDown: 'pagedown',
+  ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+}
+
+export function keyboardInput(e: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'altKey' | 'metaKey' | 'shiftKey' | 'isComposing'>): InputControlArgsPayload | undefined {
+  if (e.isComposing || e.key === 'Escape') return
+  const named = Object.hasOwn(remoteKeys, e.key) ? remoteKeys[e.key] : /^F([1-9]|1[0-2])$/.test(e.key) ? e.key.toLowerCase() : ''
+  if (!named && Array.from(e.key).length !== 1) return
+  // Preserve Shift+Tab and Shift+arrows. For printable text the browser
+  // has already applied Shift and the current keyboard layout.
+  if (e.ctrlKey || e.altKey || e.metaKey || (e.shiftKey && named)) {
+    const keys: string[] = []
+    if (e.ctrlKey) keys.push('ctrl')
+    if (e.altKey) keys.push('alt')
+    if (e.metaKey) keys.push('win')
+    if (e.shiftKey) keys.push('shift')
+    keys.push(named || e.key.toLowerCase())
+    return { action: 'hotkey', keys }
   }
+  return named ? { action: 'key', key: named } : { action: 'type', text: e.key }
+}
+
+// One audited request at a time. Preserve discrete actions in order, replace
+// only consecutive mouse positions, and never replay stale input after a stall.
+export function inputQueue(
+  dispatch: (args: InputControlArgsPayload, silent: boolean, signal: AbortSignal) => Promise<void>,
+  failed: (reason: string) => void,
+  moveInterval = 25,
+) {
+  type Item = {args: InputControlArgsPayload; silent: boolean; at: number}
+  const pending: Item[] = []
+  let active: AbortController | undefined, timer: ReturnType<typeof setTimeout> | undefined
+  let lastMove = -Infinity
+  function clear() {
+    pending.length = 0
+    clearTimeout(timer)
+    timer = undefined
+    active?.abort()
+  }
+  async function drain() {
+    if (active || !pending.length) return
+    const now = performance.now()
+    const {args, silent, at} = pending[0]
+    if (now - at > 1200) {
+      clear()
+      failed('网络延迟过高，已清空未执行的键鼠指令')
+      return
+    }
+    const wait = moveInterval - (now - lastMove)
+    if (args.action === 'move' && pending.length === 1 && wait > 0) {
+      timer ??= setTimeout(() => { timer = undefined; void drain() }, wait)
+      return
+    }
+    clearTimeout(timer)
+    timer = undefined
+    if (args.action === 'move') lastMove = now
+    pending.shift()
+    active = new AbortController()
+    try { await dispatch(args, silent, active.signal) }
+    catch (err) {
+      if (!active.signal.aborted) {
+        pending.length = 0
+        failed((err as Error).message)
+      }
+    } finally {
+      active = undefined
+      void drain()
+    }
+  }
+  function push(args: InputControlArgsPayload, silent = false) {
+    const tail = pending.at(-1)
+    if (tail && args.action === 'move' && tail.args.action === 'move') {
+      pending.pop()
+    } else if (tail && args.action === 'wheel' && tail.args.action === 'wheel' &&
+      Math.sign(args.delta!) === Math.sign(tail.args.delta!) && args.wheel_at_point === tail.args.wheel_at_point &&
+      args.x === tail.args.x && args.y === tail.args.y) {
+      tail.args = {...args, delta: Math.max(-12, Math.min(12, args.delta! + tail.args.delta!))}
+      return
+    } else if (tail?.silent && silent && args.action === 'type' && tail.args.action === 'type' &&
+      args.text && tail.args.text && args.text.length + tail.args.text.length <= 128) {
+      tail.args = {action: 'type', text: tail.args.text + args.text}
+      return
+    }
+    if (pending.length >= 48) {
+      pending.length = 0
+      failed('键鼠指令积压，已清空未执行的指令')
+      return
+    }
+    pending.push({args, silent, at: performance.now()})
+    void drain()
+  }
+  return {push, clear}
 }
 export async function drawFrame(canvas:HTMLCanvasElement,url:string,base:string,signal:AbortSignal,expected?:string){
   const response=await fetch(url+'&delta=1',{signal,cache:'no-store',headers:{'X-Frame-Base':base}})

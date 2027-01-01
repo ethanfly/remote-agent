@@ -75,3 +75,41 @@ func TestScreenCaptureSkipUnchangedCache(t *testing.T) {
 		t.Fatal("block_screen_capture must hard-block capture regardless of full_control")
 	}
 }
+
+// Keep OS capture and transport out of the measurement. Both cases start
+// with a 1080p RGBA desktop and request a 1280px preview.
+func BenchmarkScreenPreview(b *testing.B) {
+	for _, changing := range []bool{false, true} {
+		name := "static"
+		if changing {
+			name = "changing"
+		}
+		b.Run(name, func(b *testing.B) {
+			img := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+			for i := 0; i < len(img.Pix); i += 4 {
+				img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = byte(i/64), byte(i/img.Stride), 80, 255
+			}
+			ScreenCaptureHook = func(proto.ScreenCaptureArgs) (image.Image, int, int, int, int, error) {
+				return img, 1, 1, 0, 0, nil
+			}
+			b.Cleanup(func() { ScreenCaptureHook = nil })
+			ex := New(guard.New(nil, proto.DefaultDevicePolicy()))
+			args := proto.ScreenCaptureArgs{MaxWidth: 1280, Quality: 70, SkipUnchanged: true}
+			if _, err := ex.screenCapture(args); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if changing {
+					for i := 0; i < img.Stride*16; i += 4 {
+						img.Pix[i] ^= 255
+					}
+				}
+				res, err := ex.screenCapture(args)
+				if err != nil || res.Unchanged == changing {
+					b.Fatalf("unexpected capture: %v", err)
+				}
+			}
+		})
+	}
+}

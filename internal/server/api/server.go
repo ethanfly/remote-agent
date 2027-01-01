@@ -43,6 +43,7 @@ const (
 )
 
 type Server struct {
+	screenVideos  sync.Map // device ID -> *videoJoin
 	desktopSteps  sync.Map // device ID -> *pendingDesktopStep
 	frames        frameCache
 	native        nativeRuns
@@ -162,6 +163,7 @@ func (s *Server) buildRouter() chi.Router {
 
 	// Agent daemon WebSocket endpoint (Bearer device_token auth).
 	r.Get("/ws/agent", s.handleAgentWS)
+	r.Get("/ws/agent/video", s.handleVideoUpload)
 
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Get("/meta", s.handleMeta)
@@ -242,6 +244,7 @@ func (s *Server) buildRouter() chi.Router {
 			pr.Post("/devices/{id}/agents/history", s.handleAgentHistory)
 			pr.Post("/devices/{id}/agents/chat", s.handleNative)
 			pr.Post("/devices/{id}/screen-capture", s.handleScreenCapture)
+			pr.Get("/devices/{id}/screen-video", s.handleScreenVideo)
 			pr.Get("/devices/{id}/screen-preview", s.handleGetScreenPreview)
 			pr.Get("/devices/{id}/screen-preview/image", s.handleScreenPreviewImage)
 			pr.Post("/devices/{id}/push-update", s.handlePushDeviceUpdate)
@@ -1694,13 +1697,14 @@ func (s *Server) handleAgentLatest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAgentDownload(w http.ResponseWriter, r *http.Request) {
-	name := filepath.Base(chi.URLParam(r, "file"))
-	if name == "." || name == "/" || strings.Contains(name, "..") {
-		writeError(w, http.StatusBadRequest, "invalid filename")
+	// Only published platform binary names belong on the public download route.
+	name := chi.URLParam(r, "file")
+	if !isAgentBinaryName(name) {
+		writeError(w, http.StatusNotFound, "file not found")
 		return
 	}
 	full := filepath.Join(s.cfg.AgentUpdateDir, name)
-	if _, err := os.Stat(full); err != nil {
+	if info, err := os.Lstat(full); err != nil || !info.Mode().IsRegular() {
 		writeError(w, http.StatusNotFound, "file not found")
 		return
 	}

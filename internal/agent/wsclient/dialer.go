@@ -219,6 +219,12 @@ func (c *Client) dialAgentWebSocket(ctx context.Context, wsURL string, headers h
 		tr.CloseIdleConnections()
 		return conn, resp, false, fmt.Errorf("%w (direct dial attempted)", err)
 	}
+	// A secondary media connection must not replace the main connection's
+	// transport. The upgraded socket is independent of this idle pool.
+	if strings.HasSuffix(u.Path, "/ws/agent/video") {
+		tr.CloseIdleConnections()
+		return conn, resp, true, nil
+	}
 	// Keep transport alive while connection is open (websocket hijacks the conn).
 	c.dialMu.Lock()
 	c.directTransport = tr

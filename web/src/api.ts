@@ -300,10 +300,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(reason ? { reason } : {}),
     }),
-  runInputControl: (id: string, args: InputControlArgsPayload) =>
+  runInputControl: (id: string, args: InputControlArgsPayload, signal?: AbortSignal) =>
     req<{ ok: boolean; status: string; error?: string; result?: { ok: boolean; detail?: string } }>(
       `/api/v1/devices/${id}/input-control/run`,
-      { method: 'POST', body: JSON.stringify(args) }
+      { method: 'POST', body: JSON.stringify(args), signal }
     ),
 
   // Alerts & system maintenance (admin only)

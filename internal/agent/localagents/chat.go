@@ -110,8 +110,12 @@ var sessionKey = regexp.MustCompile("^[a-f0-9]{64}$")
 var chatDenied = errors.New("native session unavailable")
 var busy sync.Map
 
+// ValidHistoryID checks the opaque key returned by reader.key. The underlying
+// CLI's own session identifier and the browser's run key have different formats.
+func ValidHistoryID(id string) bool { return sessionKey.MatchString(id) }
+
 func (q Chat) Valid() bool {
-	return (usesACP(q.Provider) || q.Provider == Claude || q.Provider == Codex || q.Provider == Pi) && q.Device != "" && q.Root != "" && (q.ID == "" || sessionKey.MatchString(q.ID)) && (q.Model == "" || modelName.MatchString(q.Model)) && len(q.Prompt) <= 8000 && strings.TrimSpace(q.Prompt) != "" && !strings.ContainsRune(q.Prompt, 0)
+	return (usesACP(q.Provider) || q.Provider == Claude || q.Provider == Codex || q.Provider == Pi) && q.Device != "" && q.Root != "" && (q.ID == "" || ValidHistoryID(q.ID)) && (q.Model == "" || modelName.MatchString(q.Model)) && len(q.Prompt) <= 8000 && strings.TrimSpace(q.Prompt) != "" && !strings.ContainsRune(q.Prompt, 0)
 }
 func RunChat(parent context.Context, q Chat, roots []string, allowed func() bool, emit func(string)) (Answer, error) {
 	return RunChatWithOptions(parent, q, roots, allowed, ChatOptions{Emit: emit})

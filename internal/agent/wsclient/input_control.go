@@ -64,7 +64,7 @@ func (c *Client) grantInputControl(p proto.InputControlPayload) {
 			Tool:   proto.ToolInputControl,
 			Args:   args,
 		}
-		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, proto.RiskHigh, "来自 "+by+" 的限时键鼠控制请求。操作者可将截图交给视觉模型分析，逐步确认后操作。是否允许？") {
+		if c.hooks.ConfirmLocal == nil || !c.hooks.ConfirmLocal(call, proto.RiskHigh, "来自 "+by+" 的限时键鼠控制请求。截屏策略允许时，操作者可实时观看屏幕，也可将截图交给视觉模型分析，逐步确认后操作。是否允许？") {
 			c.logger.Warn("local user declined remote input grant", "by", by)
 			c.RevokeInputGrant("declined by local user")
 			return

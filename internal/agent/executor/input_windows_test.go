@@ -6,7 +6,35 @@ import (
 	"encoding/binary"
 	"testing"
 	"unsafe"
+
+	"github.com/ethanfly/remote-agent/proto"
 )
+
+func TestPhysicalPointerAndWheel(t *testing.T) {
+	for _, size := range []int{1080, 1920, 2560, 3440, 4480, 7680} {
+		const origin = -2560
+		for x := origin - 1; x <= origin+size; x++ {
+			pos := int(absoluteAxis(x, origin, size))
+			if pos < 0 || pos > 65535 || origin+pos*size/65536 != min(max(x, origin), origin+size-1) {
+				t.Fatalf("pixel %d on %d-wide desktop mapped to %d", x, size, pos)
+			}
+		}
+	}
+	// Build the native INPUT structures only. Never inject a real mouse event.
+	args := proto.InputControlArgs{Action: "wheel", Delta: -2}
+	current := wheelEvents(args)
+	if len(current) != 1 || current[0].U.Mi.DwFlags != mouseeventfWheel || int32(current[0].U.Mi.MouseData) != -240 {
+		t.Fatalf("current-cursor wheel: %+v", current)
+	}
+	args.WheelAtPoint = true
+	for _, x := range []float64{0, -850, 700} {
+		args.X = x
+		events := wheelEvents(args)
+		if len(events) != 2 || events[0] != absMouseEvent(x, 0) || events[1] != current[0] {
+			t.Fatalf("targeted wheel: %+v", events)
+		}
+	}
+}
 
 func TestWinInputUnionLayoutMatchesWin32(t *testing.T) {
 	// C INPUT union layout:

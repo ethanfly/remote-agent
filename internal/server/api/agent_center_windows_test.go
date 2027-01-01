@@ -270,6 +270,15 @@ func TestAgentCenter(t *testing.T) {
 	chat["Provider"] = "pi"
 	post(ownerAuth.Token, 404)
 	chat["Provider"] = "codex"
+	chat["ID"] = strings.Repeat("f", 64)
+	post(ownerAuth.Token, 404)
+	chat["Action"] = "status"
+	post(ownerAuth.Token, 404)
+	chat["ID"] = state["ID"].(string)
+	if post(ownerAuth.Token, 200)["Active"] != true {
+		t.Fatal("another session stopped this turn")
+	}
+	chat["Action"] = "stop"
 	post(ownerAuth.Token, 200)
 	if stopped := waitChat("已停止"); stopped["Previous"] != chat["ID"] {
 		t.Fatal(stopped)
@@ -496,6 +505,11 @@ func TestAgentCenter(t *testing.T) {
 	history(ownerAuth.Token, 200)
 	chat["Key"] = "native-test-001"
 	chat["Action"] = "status"
+	// The original start had no ID. Only the verified result ID (or the
+	// original empty ID) may identify that completed turn after reconnection.
+	chat["ID"] = strings.Repeat("f", 64)
+	post(ownerAuth.Token, 404)
+	chat["ID"] = state["ID"].(string)
 	if recovered := post(ownerAuth.Token, 200); recovered["ID"] != state["ID"] || recovered["Done"] != true {
 		t.Fatal(recovered)
 	}

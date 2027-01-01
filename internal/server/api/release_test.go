@@ -103,6 +103,32 @@ func _readAll(t *testing.T, resp *http.Response) []byte {
 	return buf.Bytes()
 }
 
+func TestAgentDownloadArtifactsOnly(t *testing.T) {
+	ts, cfg := newReleaseServer(t)
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"agentd-windows-amd64.exe", http.StatusOK},
+		{"agentd-linux-amd64", http.StatusOK},
+		{"agentd-darwin-arm64", http.StatusOK},
+		{"agentd-linux-amd64.bak", http.StatusNotFound},
+		{"internal.txt", http.StatusNotFound},
+	} {
+		if err := os.WriteFile(filepath.Join(cfg.AgentUpdateDir, tc.name), []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := ts.Client().Get(ts.URL + "/api/v1/agent/download/" + tc.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+	}
+}
+
 func TestAgentReleasePublishAndSign(t *testing.T) {
 	ts, cfg := newReleaseServer(t)
 	hc := ts.Client()

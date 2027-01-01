@@ -554,6 +554,28 @@ func (h *Hub) HasValidInputGrant(deviceID, userID string) bool {
 	return g != nil && g.UserID == userID
 }
 
+// BeginScreenVideo binds the invitation to the exact daemon connection and
+// confirmed grant. Reconnecting or re-granting to the same user ends the stream.
+func (h *Hub) BeginScreenVideo(ctx context.Context, id string, req proto.VideoRequest, grantedAt int64) (func() bool, error) {
+	h.mu.RLock()
+	ac, grant := h.conns[req.DeviceID], h.inputGrants[req.DeviceID]
+	h.mu.RUnlock()
+	valid := func() bool {
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		return ac != nil && ac == h.conns[req.DeviceID] && grant != nil && grant == h.inputGrants[req.DeviceID] &&
+			grant.Active && grant.UserID == req.UserID && grant.GrantedAt == grantedAt && grant.ExpiresAt == req.ExpiresAt && grant.ExpiresAt > time.Now().UnixMilli()
+	}
+	if !req.Valid() || !h.SupportsTool(req.DeviceID, proto.ScreenVideoCapability) || !valid() {
+		return nil, ErrInputControlDisabled
+	}
+	f, err := proto.NewFrame(proto.FrameScreenVideo, id, "", 0, req)
+	if err != nil {
+		return nil, err
+	}
+	return valid, h.writeFrame(ctx, ac, f)
+}
+
 // GrantInputControl authorizes userID to control deviceID's mouse/keyboard for ttl.
 // Only one operator may hold a device's grant at a time unless force is true.
 func (h *Hub) GrantInputControl(ctx context.Context, device *store.Device, userID, by string, ttl time.Duration, force bool) (*InputGrant, error) {

@@ -5,15 +5,18 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"github.com/ethanfly/remote-agent/internal/agent/localagents"
-	"github.com/ethanfly/remote-agent/internal/store"
-	"github.com/ethanfly/remote-agent/proto"
-	"github.com/go-chi/chi/v5"
 	"io"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/ethanfly/remote-agent/internal/agent/localagents"
+	"github.com/ethanfly/remote-agent/internal/store"
+	"github.com/ethanfly/remote-agent/proto"
 )
 
 type nativeRuns struct {
@@ -32,16 +35,16 @@ type nativeState struct {
 }
 type nativeRun struct {
 	nativeState
-	userID        string
-	deviceID      string
-	clientKey     string
-	provider      localagents.Provider
-	root, session string
-	sessionID     string
-	digest        [32]byte
-	cancel        context.CancelFunc
-	done          chan struct{}
-	finished      time.Time
+	userID    string
+	deviceID  string
+	clientKey string
+	provider  localagents.Provider
+	root      string
+	sessionID string
+	digest    [32]byte
+	cancel    context.CancelFunc
+	done      chan struct{}
+	finished  time.Time
 }
 
 func cloneNativeState(st nativeState) nativeState {
@@ -112,6 +115,28 @@ func nativeAllowed(u *store.User, d *store.Device, root string) bool {
 func nativeKey(u *store.User, d *store.Device, key string) string {
 	return fmt.Sprintf("native_%x", sha256.Sum256([]byte(u.ID+"/"+d.ID+"/"+key)))
 }
+
+// Before the CLI reports the ID, active lookups identify the turn by its
+// device, provider and directory. Two starts in this slot would be ambiguous.
+func (r *nativeRun) occupies(q localagents.Chat) bool {
+	if !r.finished.IsZero() || r.deviceID != q.Device || r.sessionID != q.ID {
+		return false
+	}
+	if q.ID != "" {
+		return true
+	}
+	if r.provider != q.Provider {
+		return false
+	}
+	// The device OS can differ from the server's. Fold only validated
+	// drive paths, and only for exclusion, never for granting access.
+	if len(q.Root) >= 2 && q.Root[1] == ':' && q.Root[0] != '/' {
+		windowsPath := func(p string) string { return path.Clean(strings.ReplaceAll(p, `\`, "/")) }
+		return strings.EqualFold(windowsPath(r.root), windowsPath(q.Root))
+	}
+	return path.Clean(r.root) == path.Clean(q.Root)
+}
+
 func (s *Server) startNative(parent context.Context, u *store.User, d *store.Device, q localagents.Chat, clientKey string) *nativeRun {
 	if !nativeAllowed(u, d, q.Root) || q.Device != d.ID || !q.Valid() {
 		return nil
@@ -135,9 +160,8 @@ func (s *Server) startNative(parent context.Context, u *store.User, d *store.Dev
 		n.Unlock()
 		return nil
 	}
-	session := d.ID + "/" + q.ID
 	for k, r := range n.runs {
-		if r.finished.IsZero() && q.ID != "" && r.session == session {
+		if r.occupies(q) {
 			n.Unlock()
 			return nil
 		}
@@ -162,7 +186,6 @@ func (s *Server) startNative(parent context.Context, u *store.User, d *store.Dev
 		clientKey:   clientKey,
 		provider:    q.Provider,
 		root:        q.Root,
-		session:     session,
 		sessionID:   q.ID,
 		digest:      digest,
 		cancel:      cancel,
@@ -227,7 +250,7 @@ func (s *Server) startNative(parent context.Context, u *store.User, d *store.Dev
 			reason := formatNativeFailure(rec, err)
 			run.Status = reason
 			run.Error = reason
-		case json.Unmarshal(rec.RawOutput, &answer) != nil || len(answer.ID) != 64 || q.ID != "" && answer.ID != q.ID:
+		case json.Unmarshal(rec.RawOutput, &answer) != nil || !localagents.ValidHistoryID(answer.ID) || q.ID != "" && answer.ID != q.ID:
 			run.Status = "执行完成但原生会话校验失败，请刷新历史记录"
 			run.Error = run.Status
 		default:
@@ -267,7 +290,7 @@ func (s *Server) handleNative(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if in.Action == "active" {
-		if _, err := localagents.Lookup(in.Provider); err != nil || (in.ID != "" && (len(in.ID) != 64 || !localagents.ValidSessionID(in.ID))) {
+		if _, err := localagents.Lookup(in.Provider); err != nil || in.ID != "" && !localagents.ValidHistoryID(in.ID) {
 			writeError(w, 400, "请求无效")
 			return
 		}
@@ -301,7 +324,10 @@ func (s *Server) handleNative(w http.ResponseWriter, r *http.Request) {
 	}
 	s.native.Lock()
 	run := s.native.runs[key]
-	if run == nil || run.root != in.Root || (in.Provider != "" && in.Provider != run.provider) {
+	// Older clients omit the ID. A new conversation starts without one, but
+	// after a reconnect the caller may already know its verified result ID.
+	if run == nil || run.root != in.Root || (in.Provider != "" && in.Provider != run.provider) ||
+		(in.ID != "" && in.ID != run.sessionID && !(run.Done && in.ID == run.ID)) {
 		s.native.Unlock()
 		writeError(w, 404, "记录已过期，请查询原生历史")
 		return

@@ -16,8 +16,8 @@ location ^~ /api/v1/internal/freehand/context/ {
 # 桥接进程的执行与取消请求只走本机。
 location ^~ /api/v1/internal/ { return 404; }
 
-# WebSocket 长连接通道（执行端及浏览器交互终端）
-location ~ ^/(ws/agent|api/v1/devices/[^/]+/terminal)$ {
+# WebSocket 长连接通道（执行端、交互终端、实时屏幕视频）
+location ~ ^/(ws/agent(/video)?|api/v1/devices/[^/]+/(terminal|screen-video))$ {
     proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;

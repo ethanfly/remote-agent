@@ -1,6 +1,6 @@
 .PHONY: web test build-windows build-linux build-all clean
 
-VERSION ?= 1.18.0
+VERSION ?= 1.19.0
 # Use cmd/server's version unless the server build is explicitly overridden.
 SERVER_LDFLAGS = -s -w $(if $(SERVER_VERSION),-X main.Version=$(SERVER_VERSION))
 

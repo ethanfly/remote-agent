@@ -139,7 +139,19 @@ func mouseFlagsForButton(button string) (down, up uint32) {
 	}
 }
 
+// SendInput divides 65536 absolute positions across the virtual desktop. Aim
+// at the center of the requested pixel, not its potentially rounded left edge.
+func absoluteAxis(pixel, origin, size int) int32 {
+	if size < 2 {
+		return 0
+	}
+	i := min(max(pixel-origin, 0), size-1)
+	return int32((2*int64(i) + 1) * 32768 / int64(size))
+}
+
 func absMouseEvent(x, y float64) winInput {
+	unlock := lockDesktopThread()
+	defer unlock()
 	vsLeft := systemMetric(smXVirtualScreen)
 	vsTop := systemMetric(smYVirtualScreen)
 	vsW := systemMetric(smCXVirtualScreen)
@@ -150,31 +162,9 @@ func absMouseEvent(x, y float64) winInput {
 	if vsH < 2 {
 		vsH = systemMetric(smCYScreen)
 	}
-	ix := int(x) - vsLeft
-	iy := int(y) - vsTop
-	if ix < 0 {
-		ix = 0
-	}
-	if iy < 0 {
-		iy = 0
-	}
-	if ix > vsW-1 {
-		ix = vsW - 1
-	}
-	if iy > vsH-1 {
-		iy = vsH - 1
-	}
-	nx := int32(0)
-	ny := int32(0)
-	if vsW > 1 {
-		nx = int32(int64(ix) * 65535 / int64(vsW-1))
-	}
-	if vsH > 1 {
-		ny = int32(int64(iy) * 65535 / int64(vsH-1))
-	}
 	ev := winInput{Type: inputMouse}
-	ev.U.Mi.DX = nx
-	ev.U.Mi.DY = ny
+	ev.U.Mi.DX = absoluteAxis(int(x), vsLeft, vsW)
+	ev.U.Mi.DY = absoluteAxis(int(y), vsTop, vsH)
 	ev.U.Mi.DwFlags = mouseeventfMove | mouseeventfAbsolute | mouseeventfVirtualDesk
 	return ev
 }
@@ -184,6 +174,15 @@ func mouseButtonEvent(flags uint32, data uint32) winInput {
 	ev.U.Mi.DwFlags = flags
 	ev.U.Mi.MouseData = data
 	return ev
+}
+
+func wheelEvents(a proto.InputControlArgs) []winInput {
+	delta := min(max(a.Delta, -50), 50)
+	wheel := mouseButtonEvent(mouseeventfWheel, uint32(int32(delta*120)))
+	if a.WheelAtPoint {
+		return []winInput{absMouseEvent(a.X, a.Y), wheel}
+	}
+	return []winInput{wheel}
 }
 
 func keyVKEvent(vk uint16, extended bool, up bool) winInput {
@@ -256,15 +255,7 @@ func sendPlatformInput(a proto.InputControlArgs) (string, error) {
 		_, up := mouseFlagsForButton(a.Button)
 		return "button up", sendInputBatch([]winInput{mouseButtonEvent(up, 0)})
 	case "wheel":
-		// Windows WHEEL_DELTA is 120 per notch; positive delta = scroll up/away.
-		delta := a.Delta
-		if delta > 50 {
-			delta = 50
-		}
-		if delta < -50 {
-			delta = -50
-		}
-		return "wheeled", sendInputBatch([]winInput{mouseButtonEvent(mouseeventfWheel, uint32(int32(delta*120)))})
+		return "wheeled", sendInputBatch(wheelEvents(a))
 	case "key":
 		wk, ok := lookupWinKey(a.Key)
 		if !ok {

@@ -8,12 +8,12 @@
 
 自托管多设备控制平面 · FreeHand 与经典双引擎 · Computer Use 桌面助手 · 运行中实时引导与排队 · 个人微信协同
 
-[![Release](https://img.shields.io/badge/release-v1.18.0-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/releases)
+[![Release](https://img.shields.io/badge/release-v1.19.0-d9480f?style=flat-square)](https://github.com/ethanfly/remote-agent/tree/v1.19.0)
 [![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![React](https://img.shields.io/badge/React-19-20232a?style=flat-square&logo=react&logoColor=61dafb)](web/package.json)
 [![Node](https://img.shields.io/badge/Node.js-22+-43853d?style=flat-square&logo=nodedotjs&logoColor=white)](Dockerfile)
 [![Protocol](https://img.shields.io/badge/Protocol-v1.0-2e4458?style=flat-square)](proto)
-[![License](https://img.shields.io/badge/License-MIT-1b7a4b?style=flat-square)](LICENSE)
+[![Licenses](https://img.shields.io/badge/Licenses-MIT%20%2B%20AGPL--3.0-1b7a4b?style=flat-square)](#许可证)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/hero-dark.svg">
@@ -26,11 +26,15 @@
 
 执行端（Windows / Linux）通过出站 WebSocket 主动连接服务端，被控设备**无需开放任何公网入站端口**。服务端将 React PWA 控制台嵌入单个 Go 二进制，支持 SQLite 零依赖运行或 PostgreSQL 生产部署。无论你在办公室电脑、家里的 NAS、云服务器还是手机浏览器上，都能安全地指挥分布在各处的机器。
 
+> **v1.19.0** 新增 Agent 分屏工作台和 Windows H.264 实时视频。视频需要同步升级 Windows 执行端。可查看[本版完整源码](https://github.com/ethanfly/remote-agent/tree/v1.19.0)及[许可证](#许可证)。
+
 | 我想做什么 | 从哪里开始 |
 | --- | --- |
 | 5 分钟内本地跑通 | 看[快速开始](#快速开始)：SQLite + 直连工具，无需模型密钥和 Docker |
 | 正式部署到服务器 | 看[部署指南](#部署指南)：systemd 二进制、Docker Compose、源码或宝塔面板 |
 | 边执行边补充要求 | 看[运行中发送：引导与排队](#运行中发送引导与排队) |
+| 让两个编程助手并排工作 | 看[Agent 中心](#agent-中心)：打开项目、交接草稿、预览文件与 Git 变更 |
+| 手动操作远程桌面 | 看[实时视频与远程键鼠](#实时视频与远程键鼠)：Windows H.264、1080p / 720p 与帧率统计 |
 | 让 AI 看屏幕点鼠标 | 看[桌面助手 Computer Use](#桌面助手-computer-use) |
 | 查接口与 SSE 事件 | 看[接口与实时事件](#接口与实时事件)，含 `curl` 可复现示例 |
 
@@ -40,7 +44,7 @@
 
 - **双引擎 + 直连工具**：内嵌 Microsoft FreeHand 运行时（单 `bash` 工具闭环），或经典多工具（命令、文件、搜索独立调用），也可不经模型直接下发工具执行。
 - **运行中继续发送（`steer` / `queue`）**：AI 正在干活时不锁输入框。可随时注入引导纠偏，或把后续任务排队依次自动执行，输入框与设置页均可切换。
-- **看见画面再动手（Computer Use）**：视觉模型分析屏幕给出单步建议，45 秒限时键鼠授权 + 确认时画面变化复核 + 每步网页确认。普通对话与微信**永远没有键鼠工具**。
+- **看见画面再动手（Computer Use）**：视觉模型根据屏幕给出单步建议，每条建议最长有效 45 秒。每步都需在网页确认，执行前会复核画面与键鼠授权。普通对话与微信**永远没有键鼠工具**。
 - **实时优先**：SSE 流式回复、工具输出实时追加、会话级 `session_running` 跨标签同步；整条队列链式执行时运行状态与 Loading 不闪断。
 - **细粒度权限与审计**：目录白名单、只读/操作/所有者角色分级、风险分级审批、交互终端策略控制、敏感字段脱敏审计。
 - **多入口协同**：网页 PWA、个人微信机器人（指令切换设备与项目会话）、定时任务与多步后台任务。
@@ -116,7 +120,7 @@
 
 | 支持的桌面动作 | 安全保护机制 |
 | --- | --- |
-| 移动指针、左键单击、在当前指针位置滚动 | 键鼠授权**最长 45 秒有效**，建议仅本次授权使用 |
+| 移动指针、左键单击、在当前指针位置滚动 | 单步建议**最长 45 秒有效**，仅可在产生建议的同一次键鼠授权内确认 |
 | 常用导航按键（方向键、Enter、Esc、Tab 等） | 确认瞬间服务端**重新截屏复核**，画面或显示器位置变化则取消本次动作 |
 | 单行文本输入 | **每一步都需在网页单独确认**，不支持一键全自动连点 |
 | — | 「停止控制（急停）」立即撤销键鼠授权；关闭预览默认同样撤销 |
@@ -185,9 +189,9 @@ FREEHAND_SANDBOX_NETWORK=none
 
 ### OpenViking 记忆与经验技能（`ov-experience-memory`）
 
-在 **Agent 中心 → 记忆** 配置并启用 OpenViking 后，服务端内置 OpenViking 官方 [`ov-experience-memory`](https://github.com/volcengine/OpenViking/tree/main/examples/skills/ov-experience-memory) 经验检索技能的服务端适配版：
+在 **Agent 扩展 → 记忆** 配置并启用 OpenViking 后，服务端内置 OpenViking 官方 [`ov-experience-memory`](https://github.com/volcengine/OpenViking/tree/main/examples/skills/ov-experience-memory) 经验检索技能的服务端适配版：
 
-- **自动写入服务端 Skills**：服务端启动时自动将 `ov-experience-memory` 种子写入 `agent_skills`（来源 `openviking`），默认启用；已存在同名技能时不覆盖管理员的停用或修改。管理员也可在 **Agent 中心 → 技能** 点击 **「安装经验记忆 Skill」**（接口 `POST /api/v1/memory/install-experience-skill`）一键重新安装并启用。
+- **自动写入服务端 Skills**：服务端启动时自动将 `ov-experience-memory` 种子写入 `agent_skills`（来源 `openviking`），默认启用；已存在同名技能时不覆盖管理员的停用或修改。管理员也可在 **Agent 扩展 → Skills 技能** 点击 **「安装经验记忆 Skill」**（接口 `POST /api/v1/memory/install-experience-skill`）一键重新安装并启用。
 - **同步进 OpenViking 技能库**：种子流程会在远端技能库尚无 `ov-experience-memory` 时，通过 `POST /api/v1/skills` 以内联 SKILL.md 方式自动推送（等效于 `npx skills add`，无需远端主机访问 GitHub），绝不覆盖远端同名技能；点击「安装经验记忆 Skill」按钮也会主动推送。
 - **真正可调用的两个运行时工具**：该技能不只注入提示词，还会在 OpenViking 已启用时向经典引擎和 FreeHand 同时挂载原生工具 **`openviking_find`**（支持 `query`、`target_uri`、`limit`、`context_type`，默认 `limit=5`）与 **`openviking_read`**（精确读取 `viking://` 文件 URI 正文）。
 - **密钥不出控制平面**：两个工具都在 Go 服务端通过 `memory.Client` 调用 OpenViking HTTP API，OpenViking API Key 永远不会下发到远程设备、沙箱或 shell 命令中。FreeHand 通过桥接扩展钩子 `tool_<name>` 回调服务端内部接口 `/api/v1/internal/freehand/ov-tool`（Bridge Key + 活跃 `run_id` + 会话/用户权限三重校验）执行。
@@ -304,7 +308,7 @@ location ^~ /api/v1/internal/freehand/context/ {
 
 location ^~ /api/v1/internal/ { return 404; } # 执行与取消接口只允许本机桥接进程调用
 
-location ~ ^/(ws/agent|api/v1/devices/[^/]+/terminal)$ {
+location ~ ^/(ws/agent(/video)?|api/v1/devices/[^/]+/(terminal|screen-video))$ {
     proxy_pass http://127.0.0.1:8080;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
@@ -545,12 +549,14 @@ docker compose up -d server
 | 能力 | 未登录访客 | `viewer`（只读） | `operator`（操作者） | `owner`（设备所有者） | 管理员（`role=admin`） |
 | --- | --- | --- | --- | --- | --- |
 | 查看已授权设备、会话与历史 | — | ✓ | ✓ | ✓ | 按授权或管理范围 |
-| 直接查看屏幕预览（若策略允许） | — | 按设备策略 | 按设备策略 | ✓ | 按策略 |
+| 屏幕预览、申请键鼠控制 | — | — | 按设备策略 | 按设备策略 | 按权限与策略 |
+| 实时视频 | — | — | 需本人激活的键鼠授权及截屏权限 | 同左 | 同左 |
+| 设备 Agent 探测、历史、对话及安装 | — | — | — | 需启用设备 Agent | 仅限本人所有的设备 |
 | 发送对话、运行中引导/排队、撤回待发 | — | — | ✓ | ✓ | 需具备目标设备操作权限 |
 | 停止当前轮次、执行直连工具 | — | — | ✓ | ✓ | 需具备目标设备操作权限 |
 | 修改引擎/执行位置、删除会话配置 | — | — | ✓ | ✓ | 按会话权限 |
 | 审批待授权高危操作 | — | — | 按设备策略/授权 | ✓ | 按审批策略 |
-| 修改设备策略、授权其他成员、申请键鼠控制 | — | — | — | ✓（策略保存需所有者） | 管理员管理能力按各接口单独校验 |
+| 修改设备策略、授权其他成员 | — | — | — | ✓（策略保存需所有者） | 管理员管理能力按各接口单独校验 |
 | 模型中心全局配置、Agent 执行设置、成员管理 | — | 个人配置 | 个人配置 | 个人配置 | ✓ |
 
 > 设备成员角色通过 **设备管理 → 策略与共享 / 成员授权** 分配（`viewer` / `operator` / `owner`）。所有写操作（发消息、直连工具、取消/清空待发、修改引擎配置）在服务端都独立校验 `role.CanOperate()`，前端禁用按钮只是体验层保护。
@@ -571,14 +577,29 @@ docker compose up -d server
   - **沙箱目标**（FreeHand `bash_target=sandbox`）：bash 实际在服务端 Docker 沙箱容器中执行，与远程设备文件系统不互通。附件由服务端原子写入会话宿主工作目录 `remote-agent-uploads/`，该目录已挂载到容器的 `/fhdata/workspace/<session_id>`，因此**无需启动容器或 `docker exec`** 即可落盘，直接把容器内绝对路径 `/fhdata/workspace/<session_id>/remote-agent-uploads/<安全文件名>` 告知模型。
   - **提示词契约**：每个附件都明确列出「已写入当前 bash 执行环境的绝对路径」或「未能写入的具体原因」；落盘失败时模型被要求如实说明原因，绝不假装文件已在设备上。
 
-### 设备 Agent 与历史会话
+### Agent 中心
 
-在 **AI 对话 → 设备 Agent** 中，设备所有者可启用或停用该功能，选择设备上的 Pi、Codex、Claude Code、OpenCode、Antigravity CLI 或 Valimart Harness。点击「管理 Agent」可检查安装状态和签名升级包。未检测到兼容 CLI 时仍可浏览已有记录。
+选择自己的设备，进入侧栏 **Agent 中心**（手机：**更多 → Agent 中心**），也可以从 **AI 对话 → 设备 Agent** 打开。首次使用时点击「启用设备 Agent」。「管理」会列出 Pi、Codex、Claude Code、OpenCode、Antigravity CLI 和 Valimart Harness 的安装状态及适用的签名升级包。部分设备只有历史记录可读，详见[兼容矩阵](docs/AGENT-MATRIX.md)。服务端 Skills、MCP 和 OpenViking 仍在 **Agent 扩展** 中配置。
 
-- 选择历史会话后，输入框会使用该会话原来的项目目录。新版执行端默认展示最近 20 条消息，可向前加载；搜索、置顶、别名、归档标记仅影响本站。部分记录仅支持摘要或只读，见 [兼容矩阵](docs/AGENT-MATRIX.md)。
-- 全盘授权的新版执行端可在历史目录填 `*` 跨盘查询；新建会话使用具体的工作目录，默认取设备用户主目录。每轮原生对话仍需设备本机确认，Linux 需图形确认环境。原生对话与网页模型、沙箱会话独立。
-- Windows 支持通过 `~/.codex/packages/standalone/current` 识别独立版 Codex。新建会话请使用 Git 仓库或已受信任的项目目录，保留 CLI 自身的项目安全检查。
-- 浏览消息时向上滚动会暂停自动跟随。点击浮动「回到最新」直接滚到底部并恢复跟随，无需重连。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/agent-center-dark.png">
+  <img src="docs/assets/readme/agent-center-light.png" alt="本地模拟设备：并排打开 Codex 和 Claude Code，对照同一项目的两份回复或编辑交接草稿" width="100%">
+</picture>
+
+1. **选择项目**：历史按目录分组，可按标题、项目、摘要和别名查询。置顶、别名和归档标记只影响本站。每页最多 20 条会话；支持 `agents.history.v2` 的设备默认显示最近 20 条消息，可向前加载。历史会话沿用原目录。
+2. **切换或并排**：按 `Ctrl+K` / `⌘K` 搜索已开标签、当前页历史和可用 Agent，方向键选择，回车打开。点击「并排」可同时查看两栏，窄屏只显示当前栏。最多打开 6 个标签，各自保留模型、草稿和执行进度，可单独停止。在同一设备上切到审批页再返回，进行中的对话和草稿仍在。未发送的草稿只在当前工作台内存中保留。
+3. **交接回复**：例如在 Codex 的回复里选中一段，点「交接」并选择 Claude Code。未选文字时使用整条回复。目标 Agent 在同一工作目录打开，引用会追加到可编辑草稿，**检查后手动发送**。点击「引用」可将内容放入当前对话。每次发送限 8,000 个 UTF-8 字节，长交接引用会标明截断。
+4. **核对文件与改动**：点击「文件」浏览已授权目录、预览文本、插入路径或引用内容。Git 状态、未暂存/已暂存差异及提交记录需要同一账号、同一设备、相同目录下已有的非沙箱 AI 项目会话。读取操作沿用设备审批和审计。
+
+仅允许在设备已授权的本地绝对目录中运行 CLI。全盘授权且支持新版历史查询时可用 `*` 跨目录查看历史；实际执行时需指定目录，默认使用设备返回的主目录。每个 Agent 在每个工作目录只保留一个尚未取得原生会话 ID 的新对话。启用 `require_local_high_risk` 后每轮还需设备本机确认，Linux 需可用的图形确认环境。安装操作另需本机确认。Windows 支持识别 `~/.codex/packages/standalone/current` 中的独立版 Codex，CLI 原有的项目安全检查仍然生效。
+
+### 实时视频与远程键鼠
+
+进入 **设备管理 → 屏幕预览**，选择显示器，点击 **开启远程控制（5 分钟）**，按设备策略完成确认。授权激活后选 **1080p** 或 **720p · 省流**，点击 **实时视频 · 目标 30+ FPS**。默认完整显示所选桌面，可放大、缩放或使用触控板。开启键盘捕获后，`Esc` 先退出捕获，再退出放大模式。停止视频会重新请求一张完整截图；要撤销授权请点 **停止控制（急停）**，关闭预览默认也会撤销本人的授权。
+
+- **环境**：执行端需要 Windows amd64/arm64、可访问的交互桌面和 Media Foundation H.264 编码器，并上报 `screen.video.h264`。浏览器需要安全上下文（HTTPS 或本机回环地址）、WebCodecs 和 H.264 解码支持。服务端、网页和执行端须配套更新；代理须转发两条视频 WebSocket。旧版执行端、Linux 或不支持解码的浏览器仍可使用 JPEG 截图。
+- **权限与隐私**：同一台设备同时只允许一条视频流。连续观看须持有本人已激活的控制授权，符合截屏角色限制，且截屏允许自动放行。禁止截屏或要求逐次审批时不可开启。授权变更或到期、急停、锁屏、UAC 安全桌面、页面隐藏或连接中断都会停止视频。视频通道仅转发画面，审计保存起止事件、显示器、帧数等元数据。视频帧不落盘、不发给模型。使用[桌面助手](#桌面助手-computer-use)需要先退出视频模式。
+- **怎么看帧率**：视频按比例缩放，上限为 1920×1080 或 1280×720。发送端目标 40 FPS，最多允许 8 帧等待解码确认。网页每约 2 秒显示接收、解码、绘制帧率及视频码率；以**绘制 FPS**判断画布更新速度。设备负载、画面复杂度、网络往返延迟、上行带宽和浏览器刷新率都会影响结果。出现卡顿可先切到 720p 或单个显示器。截图模式的「自动刷新」每 1.5 秒截一次图。
 
 ### 交互终端（浏览器原生 PTY）
 
@@ -623,7 +644,6 @@ docker compose up -d server
 
 - **多步任务（任务中心）**：把复杂目标拆成有序步骤后台执行，每步可审查状态与输出。后台任务同样占用设备单轮执行锁。
 - **定时任务（计划任务）**：按 Cron / 周期在指定设备上执行提示词或脚本，运行状态通过用户级 SSE 同步到网页侧栏。
-- **原生 Agent 中心**：桥接本机已安装的 Codex、Claude Code 等原生编程助手（兼容矩阵见 [docs/AGENT-MATRIX.md](docs/AGENT-MATRIX.md)），原生 Agent 启动仍受设备本机确认和目录范围限制（交互终端是否需本机确认由 `require_local_high_risk` 决定，见[交互终端](#交互终端浏览器原生-pty)）。
 - **告警通知与维护备份**：管理员可配置告警渠道、查看告警事件，并在系统维护中触发数据库备份和审计清理。设备长期离线、磁盘异常、任务失败可触发通知（PWA 也支持 Web Push 订阅）。
 
 ---
@@ -697,8 +717,11 @@ TOKEN=$(curl -fsS -X POST "$BASE/api/v1/auth/login" \
 | | `GET /api/v1/audit` | 查询脱敏后的操作审计日志 |
 | 模型中心 | `GET/POST /api/v1/models` · `PATCH/DELETE /api/v1/models/{id}` | 模型配置增删改查 |
 | | `POST /api/v1/models/endpoint` · `POST /api/v1/models/discover` · `POST /api/v1/models/test` | 保存端点多模型 / 拉取上游模型列表 / 连通性测试 |
+| Agent 中心 | `POST /api/v1/devices/{id}/agents/probe` · `POST .../agents/install` | 探测、检查签名包和确认安装 |
+| | `POST .../agents/history` · `POST .../agents/chat` | 查询历史及标记；对话支持 `start`、`active`、`status`、`stop` |
 | 桌面与键鼠 | `POST /api/v1/devices/{id}/screen-capture` · `GET /api/v1/devices/{id}/screen-preview` | 申请/获取屏幕截图预览 |
-| | `GET/POST /api/v1/devices/{id}/input-control` · `POST .../input-control/grant` · `POST .../input-control/revoke` | 键鼠授权状态查询、授予与撤销（急停） |
+| | `GET .../input-control` · `POST .../input-control/grant` · `POST .../input-control/revoke` · `POST .../input-control/run` | 键鼠授权状态、授予、撤销（急停）及单次操作 |
+| | `WS /api/v1/devices/{id}/screen-video?grant=…&monitor=…&width=…` | 同源登录会话；`grant` 为本次授权的 `granted_at`，`monitor` 为显示器编号或 `-1`，`width` 为 `1920` 或 `1280` |
 | | `POST /api/v1/devices/{id}/computer-use/plan` | 发送目标与当前画面给视觉模型生成单步建议 |
 | | `POST /api/v1/devices/{id}/computer-use/confirm` | 网页确认执行单步动作（触发画面复核） |
 | 自动化与扩展 | `GET/POST /api/v1/schedules` · `GET/POST /api/v1/tasks` | 定时任务与多步后台任务 |
@@ -851,10 +874,12 @@ data: {"items":[{"id":"in_abc","session_id":"chat_xxx","mode":"queue","status":"
 | `notice` | 会话 | `{"level":"warn","text":"..."}` 提示横幅 |
 | `agent_done` | 会话 | 一轮结束。**普通结束**：`{"ok":true,...}`，`turn_active` 随后转为 false；**链式队列尚有后续任务**：包含 `"continued": true`，前端据此保持 Loading 与停止按钮不闪断，紧接着会收到下一轮的 `agent_start`；手动停止时 `ctx` 已取消，不会带 `continued` |
 | `session_running` | 用户 | `{"session_id":"...","running":true|false}`：覆盖整个链式执行期只推一次 `true` 和一次最终 `false`，与 `turn_active` 对齐 |
+| `native_chat` | 用户 | 原生 Agent 的 `device`、`provider`、`root`、`session_id`、`key` 和 `state`；多个标签共用事件流，按会话和轮次分别更新 |
 
 ### 设备端实时通道与内部接口
 
 - **执行端 WebSocket**：`agentd` 连接 `/ws/agent`（协议 `v1.0`），使用配对时签发的 `device_token` 鉴权，双向传输工具调用、流式输出分片、审批回执、截屏帧、心跳与更新指令。反向代理必须允许 WebSocket Upgrade。
+- **视频 WebSocket**：服务端通过原控制连接下发一次性会话 ID。执行端用设备令牌和 `X-Screen-Session` 连接 `/ws/agent/video`，服务端校验后转发到浏览器的 `screen-video` 连接。首条消息为显示器尺寸和原点，后续为 H.264 Annex B 二进制帧。浏览器每解码一帧回复 `+`；键鼠、终端和急停走各自的控制通道。
 - **内部回调**：`/api/v1/internal/freehand/exec`、`ov-tool`、`cancel-exec` 与 `/api/v1/internal/freehand/context/{token}` 仅供同机 FreeHand 桥接进程通过回环地址调用（带 `X-FreeHand-Bridge-Key` 鉴权）。未携带有效桥接密钥的请求到达 Go 服务时由**鉴权中间件直接拒绝并返回 `401`**；同时仍建议按 Nginx 示例对公网 `/api/v1/internal/` 前置返回 `404` 做双层收敛。
 
 ---
@@ -933,6 +958,14 @@ go vet ./...
 go test -p 2 ./... -count=1
 ```
 
+在装有 Media Foundation、Node.js 和 Chrome 的 Windows 机器上，可从仓库根目录单独运行视频验收：
+
+```powershell
+go test ./internal/server/api -run '^TestScreenVideoChrome$' -count=1 -v -args '-video-chrome=C:\Program Files\Google\Chrome\Application\chrome.exe'
+```
+
+该用例使用 1920×1080 合成动画、实际 H.264 编码器、执行端、本机 WebSocket 中继和无头 Chrome。连续采集 4 个约 2 秒的窗口，每个窗口的接收、解码、画布绘制帧率都须达到 30 FPS。本地一次测试的绘制结果依次为 **34.33、39.94、39.97、39.93 FPS**，视频码率约 **3.04–3.34 Mbps**。测试不采集真实桌面，不包含公网传输和真实键鼠往返，不能据此保证每台设备都能稳定达到 30 FPS。
+
 测试说明：
 
 - 后端测试覆盖存储层（SQLite/PostgreSQL 方言）、设备 Guard 白名单、审批与风险策略、SSE 断线重连游标、FreeHand 桥接与经典引擎循环、会话运行状态互斥，以及运行中引导/排队的并发不丢消息、停止清空、撤回墓碑和 HTTP 权限隔离。
@@ -942,7 +975,7 @@ go test -p 2 ./... -count=1
 
 ### Make 与 Windows 构建脚本
 
-仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.18.0`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
+仓库根目录 [Makefile](Makefile) 提供以下目标（`VERSION` 默认 `1.19.0`，可通过 `SERVER_VERSION` 单独覆盖服务端版本）：
 
 ```bash
 make web            # 安装前端依赖并构建 web/dist
@@ -960,7 +993,8 @@ Windows PowerShell 环境也可使用 [scripts/build.ps1](scripts/build.ps1)，�
 - 服务端在线构建前会检查 `AGENT_BUILD_DIR/cmd/agentd/main.go` 中的源码版本与运行中的服务端版本。部署时同步同一提交的 `go.mod`、`go.sum`、`cmd/agentd`、`internal/agent`、`internal/winicon` 和 `proto` 及其依赖，防止给过期源码打上新版本号。
 
 - 网页、PWA、Windows 客户端托盘和可执行文件图标统一源自 [web/public/icon.svg](web/public/icon.svg)。修改 SVG 后在仓库根目录执行 `go run ./cmd/genicon` 重新生成 ICO 和 `internal/winicon` 资源并一起提交；`go test ./cmd/genicon` 会校验它们是否一致。
-- 客户端发布脚本 [scripts/release.ps1](scripts/release.ps1) 仅在显式指定 `-Publish` 时才上传发布包，发布目标必须用 `-ServerUrl` 或环境变量 `RA_SERVER_URL` 指定；`-PushAll` 会向在线设备推送更新。上传签名私钥应通过环境变量提供，切勿写入脚本或提交到仓库。
+- 客户端发布脚本 [scripts/release.ps1](scripts/release.ps1) 仅在显式指定 `-Publish` 时才上传发布包，发布目标必须用 `-ServerUrl` 或环境变量 `RA_SERVER_URL` 指定；`-PushAll` 会向在线设备推送更新。发布后，即使没有主动推送，执行端也会在启动 45 秒后以及每 6 小时检查并应用更新。
+- 公开下载仅支持标准平台包名，如 `agentd-windows-amd64.exe`、`agentd-linux-amd64`。使用 `sign-update sign` 离线签名时可通过 `--privkey-file` 指定受保护的十六进制私钥文件，避免在命令行传递密钥内容。私钥应留在签名主机上，切勿提交到仓库。
 
 ### 目录结构速览
 
@@ -987,7 +1021,9 @@ docs/              # 设计、兼容矩阵与 README 视觉素材
 
 ## 许可证
 
-本项目基于 [MIT License](LICENSE) 开源。
+Remote Agent 原有代码保留 [MIT License](LICENSE)。Agent 中心复用和改编了 [Kettu](https://github.com/KettuAI/Kettu) 的搜索、时间格式化和选区引用代码，版权归 **Copyright (C) 2026 Amigoer**。包含这些模块的组合版本按 [GNU AGPL-3.0](web/public/Kettu-LICENSE.txt) 提供，不附带担保。详见[上游版本与改动清单](web/src/kettu/README.md)及[上游附加许可](web/public/Kettu-LICENSE-EXCEPTION.txt)。本版未引入 affectUI 组件或 Kettu 品牌资源。
+
+登录页、导航区和 Agent 管理页提供对应版本的源码入口。可免费[下载 v1.19.0 完整源码及构建脚本](https://github.com/ethanfly/remote-agent/archive/refs/tags/v1.19.0.zip)。修改后重新分发或提供网络服务时，请保留版权与许可声明，并将 [SourceLink](web/src/SourceLink.tsx) 指向实际运行版本的完整对应源码。
 
 内嵌的 FreeHand 运行时来自 Microsoft FreeHand，其原始版权与许可证声明完整保留于 [internal/server/agent/freehand/LICENSE](internal/server/agent/freehand/LICENSE)，上游版本说明见 [UPSTREAM.md](internal/server/agent/freehand/UPSTREAM.md)。
 

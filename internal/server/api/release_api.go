@@ -35,6 +35,17 @@ var (
 	validAgentArch = map[string]bool{"amd64": true, "arm64": true, "386": true}
 )
 
+func isAgentBinaryName(name string) bool {
+	for osName := range validAgentOS {
+		for arch := range validAgentArch {
+			if name == proto.AgentBinaryName(osName, arch) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // AgentRelease is a published manifest plus whether its artifact is present.
 type AgentRelease struct {
 	proto.UpdateManifest

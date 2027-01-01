@@ -1,10 +1,11 @@
 import { chooseRestoredId, chooseRestoredModel, readUiPrefs, writeUiPrefs } from './uiState'
 import { applySessionRunning, mergeSessionList, readSessionRunning, recordSessionRunning, type SessionRunningOverride } from './sessionStatus'
 import { analysisDraft } from './terminalSelection'
+import { inventoryState } from './inventoryState'
 import { RemoteFileContext, RemoteExtraFiles } from './RemoteFileCards'
 import { extractRemoteFileRefs } from './deviceFiles'
-import { AgentCenter } from './AgentCenter'
 import { Projects } from './Projects'
+import { SourceLink } from './SourceLink'
 import { Choice, choiceItems } from './Choice'
 import { TaskCenter } from './TaskCenter'
 import { connectEvents } from './events'
@@ -46,6 +47,7 @@ import {
   IconSend,
   IconSettings,
   IconShield,
+  IconSidebar,
   IconStop,
   IconSun,
   IconTerminal,
@@ -105,7 +107,7 @@ import type {
   User,
 } from './types'
 
-type Tab = 'console' | 'files' | 'devices' | 'models' | 'agent' | 'approvals' | 'audit' | 'settings'
+type Tab = 'console' | 'native' | 'files' | 'devices' | 'models' | 'agent' | 'approvals' | 'audit' | 'settings'
 type Theme = 'dark' | 'light'
 
 const formatTime = (ms: number) => (ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '—')
@@ -268,6 +270,9 @@ export default function App() {
   const [booting, setBooting] = useState(true)
   const [approvalTarget, setApprovalTarget] = useState(() => new URLSearchParams(location.hash.slice(1)).get('approval'))
   const [tab, setTab] = useState<Tab>(approvalTarget ? 'approvals' : 'console')
+  const [visitedAgent, setVisitedAgent] = useState('')
+  const [expandAgentNav, setExpandAgentNav] = useState(false)
+  const [terminalDevice, setTerminalDevice] = useState('')
   const [theme, setTheme] = useState<Theme>(readInitialTheme)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false)
@@ -576,6 +581,13 @@ export default function App() {
   const history = useHistory(user ? activeSessionId : '', activeDeviceId, setMessages, setCalls, setAgentBusy, setMemoryHint, refreshSessions)
   const pendingApprovals = useMemo(() => approvals.filter((a) => a.state === 'pending'), [approvals])
   const activeDevice = useMemo(() => devices.find((d) => d.id === activeDeviceId) || null, [devices, activeDeviceId])
+  // Keep in-memory drafts and live runs while visiting approvals or the console.
+  // Never probe a device until the owner has entered its Agent center.
+  const nativeKey = user && activeDevice?.owner_id === user.id ? inventoryState(activeDevice).key : ''
+  useEffect(() => {
+    setVisitedAgent(old => tab === 'native' || old === nativeKey ? nativeKey : '')
+  }, [nativeKey, tab])
+  useEffect(() => setTerminalDevice(''), [user?.id, activeDeviceId])
 
   const handleDecide = async (id: string, decision: 'approved' | 'denied') => {
     try {
@@ -620,6 +632,7 @@ export default function App() {
 
   const sideItems: Array<{ key: Tab; label: string; icon: React.ReactNode; badge?: number }> = [
     { key: 'console', label: 'AI 对话', icon: <IconChat size={17} /> },
+    { key: 'native', label: 'Agent 中心', icon: <IconGrid size={17} /> },
     { key: 'devices', label: '设备管理', icon: <IconMonitor size={17} /> },
     { key: 'files', label: '文件管理', icon: <IconFolder size={17} /> },
     { key: 'models', label: '模型中心', icon: <IconCpu size={17} /> },
@@ -637,11 +650,12 @@ export default function App() {
     { key: 'more', label: '更多', icon: <IconGrid size={20} /> },
   ]
 
-  const isMoreTab = tab === 'models' || tab === 'agent' || tab === 'settings' || tab === 'files'
+  const isMoreTab = tab === 'models' || tab === 'agent' || tab === 'native' || tab === 'settings' || tab === 'files'
+  const compactNav = tab === 'native' && !expandAgentNav
 
   const renderSidebarContent = () => (
     <>
-      <div className="side-brand">
+      <div className="side-brand" title={compactNav ? 'Remote Agent' : undefined}>
         <div className="brand-mark side-logo"><BrandMark size={30} /></div>
         <div style={{ minWidth: 0, flex: 1 }}>
           <div className="side-title">Remote Agent</div>
@@ -657,9 +671,12 @@ export default function App() {
         <button
           key={n.key}
           className={`side-item ${tab === n.key ? 'active' : ''} ${n.badge ? 'has-badge' : ''}`}
+          title={compactNav ? n.label : undefined}
+          aria-label={n.badge ? `${n.label} (${n.badge})` : n.label}
+          aria-current={tab === n.key ? 'page' : undefined}
           onClick={() => navigate(n.key)}
         >
-          <span className="side-item-l">{n.icon}{n.label}</span>
+          <span className="side-item-l">{n.icon}<span>{n.label}</span></span>
           {n.badge ? <span className="side-pill">{n.badge}</span> : null}
         </button>
       ))}
@@ -686,14 +703,14 @@ export default function App() {
         </div>
       )}
 
-      <div className="side-user">
+      <div className="side-user" title={compactNav ? user.display_name || user.username : undefined}>
         <div className="user-avatar">{(user.display_name || user.username).slice(0, 1).toUpperCase()}</div>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
             {user.display_name || user.username}
           </div>
           <div className="muted mono" style={{ fontSize: 10.5 }}>
-            {user.role === 'admin' ? 'ADMIN' : 'MEMBER'} · v{meta?.version || '—'}
+            {user.role === 'admin' ? 'ADMIN' : 'MEMBER'} · v{meta?.version || '—'} · <SourceLink />
           </div>
         </div>
         <button type="button" className="icon-btn" onClick={toggleTheme} title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}>
@@ -705,7 +722,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <aside className={`sidebar ${drawerOpen ? 'drawer-open' : ''}`}>{renderSidebarContent()}</aside>
+      <aside className={`sidebar ${drawerOpen ? 'drawer-open' : ''}`} data-compact={compactNav}>{renderSidebarContent()}</aside>
       {drawerOpen && <div className="drawer-mask" onClick={() => setDrawerOpen(false)} />}
 
       <div className="main-area">
@@ -714,6 +731,9 @@ export default function App() {
             <button type="button" className="icon-btn mobile-only" onClick={() => setDrawerOpen(true)} title="菜单">
               <IconMenu size={20} />
             </button>
+            {tab === 'native' && <button type="button" className="icon-btn hide-mobile" aria-expanded={expandAgentNav}
+              title={compactNav ? '展开主导航' : '收起主导航'} aria-label={compactNav ? '展开主导航' : '收起主导航'}
+              onClick={() => setExpandAgentNav(v => !v)}><IconSidebar size={17} /></button>}
 
             <Choice label="切换目标设备" className="device-choice" value={activeDeviceId} onChange={handleSwitchDevice}
               placeholder="未连接设备" items={devices.map(d => ({ value: d.id, label: d.name,
@@ -762,8 +782,20 @@ export default function App() {
           </div>
         </header>
 
-        {tab === 'console' ? (
+        {activeDevice && nativeKey && (tab === 'native' || visitedAgent === nativeKey) && (
+          <React.Suspense fallback={tab === 'native' ? <div className="hero-empty">正在加载 Agent 中心…</div> : null}>
+            <AgentCenter device={activeDevice} sessions={sessions} hidden={tab !== 'native'}
+              refreshDevices={refreshDevices} back={() => navigate('console')} />
+          </React.Suspense>
+        )}
+        {/* A mounted terminal revokes its PTY on disposal. Keep it while visiting approvals. */}
+        {(tab === 'console' || tab === 'native' || !!terminalDevice) && (
           <ConsoleView
+            hidden={tab !== 'console'}
+            native={tab === 'native'}
+            terminalDevice={terminalDevice}
+            setTerminalDevice={setTerminalDevice}
+            setNative={open => navigate(open ? 'native' : 'console')}
             userId={user.id}
             meta={meta}
             device={activeDevice}
@@ -783,7 +815,6 @@ export default function App() {
             setMessages={setMessages}
             memoryHint={memoryHint}
             refreshSessions={() => refreshSessions(activeDeviceId)}
-            refreshDevices={refreshDevices}
             onAutoCreatedSession={(id) => { autoCreatedSessionRef.current = id }}
             onSessionUpdated={(updated) => setSessions((prev) => prev.map((s) => (s.id === updated.id ? { ...updated, running: s.running } : s)))}
             onDeleteSession={handleDeleteSession}
@@ -791,7 +822,8 @@ export default function App() {
             onJumpModels={() => navigate('models')}
             flash={flash}
           />
-        ) : (
+        )}
+        {tab !== 'console' && tab !== 'native' && (
           <main className="scroll-body">
             {tab === 'devices' && (
               <DevicesView
@@ -897,9 +929,12 @@ export default function App() {
               <div className="user-avatar">{(user.display_name || user.username).slice(0, 1).toUpperCase()}</div>
               <div>
                 <div style={{ fontWeight: 600 }}>{user.display_name || user.username}</div>
-                <div className="muted">@{user.username} · v{meta?.version}</div>
+                <div className="muted">@{user.username} · v{meta?.version} · <SourceLink /></div>
               </div>
             </div>
+            <button className={`sheet-item ${tab === 'native' ? 'active' : ''}`} onClick={() => navigate('native')}>
+              <IconGrid size={18} /> Agent 中心
+            </button>
             <button className={`sheet-item ${tab === 'files' ? 'active' : ''}`} onClick={() => navigate('files')}>
               <IconFolder size={18} /> 文件管理
             </button>
@@ -1118,6 +1153,7 @@ function AuthView({
 
           <div className="auth-footer">
             <span>{meta ? `v${meta.version} · proto ${meta.protocol_version}` : 'connecting'}</span>
+            <SourceLink />
             <span>{meta ? meta.db_dialect : '—'}</span>
           </div>
         </form>
@@ -1131,8 +1167,14 @@ type TimelineItem =
   | { kind: 'call'; ts: number; data: ToolCallRecord }
 
 const TerminalPanel = React.lazy(() => import('./TerminalPanel'))
+const AgentCenter = React.lazy(() => import('./AgentCenter').then(m => ({ default: m.AgentCenter })))
 
 function ConsoleView({
+  hidden,
+  native,
+  setNative,
+  terminalDevice,
+  setTerminalDevice,
   userId,
   meta,
   device,
@@ -1152,7 +1194,6 @@ function ConsoleView({
   setMessages,
   memoryHint,
   refreshSessions,
-  refreshDevices,
   onAutoCreatedSession,
   onSessionUpdated,
   onDeleteSession,
@@ -1160,6 +1201,11 @@ function ConsoleView({
   onJumpModels,
   flash,
 }: {
+  hidden: boolean
+  native: boolean
+  setNative: (open: boolean) => void
+  terminalDevice: string
+  setTerminalDevice: (id: string) => void
   userId: string
   meta: Meta | null
   device: Device | null
@@ -1179,7 +1225,6 @@ function ConsoleView({
   setMessages: React.Dispatch<React.SetStateAction<Message[]>>
   memoryHint: string
   refreshSessions: () => Promise<void>
-  refreshDevices: () => Promise<void>
   onAutoCreatedSession: (id: string) => void
   onSessionUpdated: (cs: ChatSession) => void
   onDeleteSession: (sid: string) => Promise<void>
@@ -1196,7 +1241,6 @@ function ConsoleView({
   const freehandEnabled = !!fhStatus?.enabled
   const defaultEngine = freehandEnabled && fhStatus?.default_engine !== 'classic' ? 'freehand' : 'classic'
   const [mode, setMode] = useState<'chat' | 'tool'>(hasLLM ? 'chat' : 'tool')
-  const [native, setNative] = useState(false)
   const [draftConfig, setDraftConfig] = useState<{engine: 'classic' | 'freehand'; target: 'device' | 'sandbox'}>()
   const [savingConfig, setSavingConfig] = useState(false)
   const storedEngine = activeSessionId ? activeSession?.agent_engine : draftConfig?.engine
@@ -1205,8 +1249,6 @@ function ConsoleView({
   const configLocked = savingConfig || agentBusy.active || Boolean(activeSessionId && !activeSession) || device?.my_role === 'viewer'
   useEffect(() => setDraftConfig(undefined), [device?.id, activeSessionId])
   const [prompt, setPrompt] = useState('')
-  const [terminalDevice, setTerminalDevice] = useState('')
-  useEffect(() => setTerminalDevice(''), [device?.id])
   function analyzeSelection(event: React.MouseEvent<HTMLButtonElement>) {
     const selection = window.getSelection()
     const pre = event.currentTarget.closest('.tool-output')?.querySelector('pre')
@@ -1274,7 +1316,7 @@ function ConsoleView({
   const composerFormRef = useRef<HTMLFormElement>(null)
   useEffect(() => {
     setOptionsOpen(false)
-  }, [activeSessionId, device?.id])
+  }, [activeSessionId, device?.id, hidden])
   useEffect(() => {
     if (!optionsOpen) return
     const position = () => {
@@ -1373,7 +1415,7 @@ function ConsoleView({
     resize()
     window.addEventListener('resize', resize)
     return () => window.removeEventListener('resize', resize)
-  }, [prompt, mode, native, device?.name, device?.status, engineChoice, targetChoice])
+  }, [prompt, mode, hidden, device?.name, device?.status, engineChoice, targetChoice])
 
   const doUpload = useCallback(async (localId: string, file: File) => {
     setPendingAtts((prev) =>
@@ -1486,7 +1528,7 @@ function ConsoleView({
   }, [device, refreshSessions, setActiveSessionId, flash, project, activeSessionId, engineChoice, targetChoice])
 
   useEffect(() => {
-    if (!device || native) return
+    if (!device || hidden) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'n' && e.key !== 'N') return
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
@@ -1499,7 +1541,7 @@ function ConsoleView({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [device, createNewSession, native])
+  }, [device, createNewSession, hidden])
 
   const lastAssistantId = useMemo(() => {
     for (let i = timeline.length - 1; i >= 0; i--) {
@@ -1511,6 +1553,7 @@ function ConsoleView({
     return ''
   }, [timeline])
 
+  if (hidden && !native && !device) return null
   if (!device) {
     return (
       <div className="console-wrap">
@@ -1786,13 +1829,18 @@ function ConsoleView({
   const canSend = !(agentBusy.active ? (device?.my_role === 'viewer' || Boolean(activeSessionId && !activeSession)) : configLocked)
     && !sending && uploadingCount === 0 && !hasFailedAtts && Boolean(prompt.trim() || readyAtts.length > 0) && targetReady
 
-  if (native && device.owner_id === userId) {
-    return <AgentCenter device={device} refreshDevices={refreshDevices} back={() => setNative(false)} />
+  if (native && device.owner_id !== userId) {
+    return <div className="hero-empty">
+      <h2 className="hero-title">Agent 中心仅向设备所有者开放</h2>
+      <p className="hero-desc">请在顶部切换到自己的设备，或返回 AI 对话。</p>
+      <button className="btn" onClick={() => setNative(false)}>返回 AI 对话</button>
+    </div>
   }
 
   return (
     <div
       className="console-wrap"
+      style={hidden ? { display: 'none' } : undefined}
       onDragEnter={(e) => {
         if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
           e.preventDefault()
@@ -2683,7 +2731,11 @@ function DevicesView({
   const [showAutoBuild, setShowAutoBuild] = useState(false)
   const [editing, setEditing] = useState<Device | null>(null)
   const [togglingFC, setTogglingFC] = useState<string>('')
-  const [preview, setPreview] = useState<Device | null>(null)
+  const [previewId, setPreviewId] = useState('')
+  const preview = devices.find(d => d.id === previewId && d.status === 'online' && !d.paused && d.my_role !== 'viewer')
+  useEffect(() => {
+    if (previewId && !preview) setPreviewId('')
+  }, [previewId, preview])
   const [releases, setReleases] = useState<AgentReleases | null>(null)
   const [showPublish, setShowPublish] = useState(false)
   const [showBatch, setShowBatch] = useState(false)
@@ -3204,7 +3256,7 @@ function DevicesView({
                   {d.my_role !== 'viewer' && (
                     <button
                       className="btn btn-sm"
-                      onClick={() => setPreview(d)}
+                      onClick={() => setPreviewId(d.id)}
                       disabled={!captureOk}
                       title={
                         d.status !== 'online'
@@ -3507,7 +3559,7 @@ function DevicesView({
         <ScreenControlModal
           device={preview}
           liveGrant={inputGrants?.[preview.id]}
-          onClose={() => setPreview(null)}
+          onClose={() => setPreviewId('')}
         />
       )}
 

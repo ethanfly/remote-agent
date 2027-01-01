@@ -215,6 +215,7 @@ export interface InputControlArgsPayload {
   y?: number
   button?: 'left' | 'right' | 'middle' | string
   delta?: number
+  wheel_at_point?: boolean
   key?: string
   text?: string
   keys?: string[]

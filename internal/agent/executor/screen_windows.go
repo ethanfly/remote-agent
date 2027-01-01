@@ -102,31 +102,34 @@ type monitorBox struct {
 	primary    bool
 }
 
+// Windows callback slots are finite and never freed. Reuse a single callback
+// and give each synchronous enumeration its own result via LPARAM.
+var monitorCallback = syscall.NewCallback(func(hMon, hdc, lprc uintptr, boxes *[]monitorBox) uintptr {
+	mi := monitorInfo{CbSize: uint32(unsafe.Sizeof(monitorInfo{}))}
+	ok, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+	if ok == 0 {
+		return 1
+	}
+	rc := mi.RCMonitor
+	if rc.Right-rc.Left <= 0 || rc.Bottom-rc.Top <= 0 {
+		return 1
+	}
+	*boxes = append(*boxes, monitorBox{
+		x:       int(rc.Left),
+		y:       int(rc.Top),
+		w:       int(rc.Right - rc.Left),
+		h:       int(rc.Bottom - rc.Top),
+		primary: mi.DwFlags&1 != 0,
+	})
+	return 1 // continue enumeration
+})
+
 // enumMonitors returns active monitor rectangles ordered with the primary
 // monitor first (so monitor_index=1 always means the primary monitor), then
 // remaining monitors sorted by (x, y) for a stable "屏 2 / 屏 3" order.
 func enumMonitors() []monitorBox {
 	var boxes []monitorBox
-	cb := syscall.NewCallback(func(hMon uintptr, hdc uintptr, lprc uintptr, lParam uintptr) uintptr {
-		mi := monitorInfo{CbSize: uint32(unsafe.Sizeof(monitorInfo{}))}
-		ok, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
-		if ok == 0 {
-			return 1
-		}
-		rc := mi.RCMonitor
-		if rc.Right-rc.Left <= 0 || rc.Bottom-rc.Top <= 0 {
-			return 1
-		}
-		boxes = append(boxes, monitorBox{
-			x:       int(rc.Left),
-			y:       int(rc.Top),
-			w:       int(rc.Right - rc.Left),
-			h:       int(rc.Bottom - rc.Top),
-			primary: mi.DwFlags&1 != 0,
-		})
-		return 1 // continue enumeration
-	})
-	procEnumDisplayMonitors.Call(0, 0, cb, 0)
+	procEnumDisplayMonitors.Call(0, 0, monitorCallback, uintptr(unsafe.Pointer(&boxes)))
 
 	if len(boxes) == 0 {
 		return []monitorBox{{x: 0, y: 0, w: systemMetric(smCXScreen), h: systemMetric(smCYScreen), primary: true}}
@@ -153,49 +156,38 @@ func checkDIBRows(got uintptr, height int, err error) error {
 	return nil
 }
 
-// capturePlatformScreen grabs a specific monitor (1-based; 0 = primary) or the
-// whole virtual desktop in native pixels. DPI awareness is per-thread so the OS
-// thread is locked for the duration.
-func capturePlatformScreen(a proto.ScreenCaptureArgs) (*capturedRegion, error) {
+// Read the same physical coordinates for GDI capture and mouse mapping, even
+// when monitors use different scaling. Restore the thread before Go reuses it.
+func lockDesktopThread() func() {
 	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
+	var prev uintptr
+	if procSetThreadDpiAwarenessContext.Find() == nil {
+		prev, _, _ = procSetThreadDpiAwarenessContext.Call(dpiContextPerMonitorAwareV2)
+	}
+	return func() {
+		if prev != 0 {
+			procSetThreadDpiAwarenessContext.Call(prev)
+		}
+		runtime.UnlockOSThread()
+	}
+}
+
+// capturePlatformScreen grabs a specific monitor (1-based; 0 = primary) or the
+// whole virtual desktop in native pixels.
+func capturePlatformScreen(a proto.ScreenCaptureArgs) (*capturedRegion, error) {
+	unlock := lockDesktopThread()
+	defer unlock()
 	if err := checkInteractiveDesktop(); err != nil {
 		return nil, err
 	}
 
-	restoreDPI := false
-	if procSetThreadDpiAwarenessContext.Find() == nil {
-		prev, _, _ := procSetThreadDpiAwarenessContext.Call(dpiContextPerMonitorAwareV2)
-		restoreDPI = prev != 0
-		defer func() {
-			if restoreDPI {
-				procSetThreadDpiAwarenessContext.Call(prev)
-			}
-		}()
+	selIndex := max(1, a.MonitorIndex)
+	if a.AllMonitors || a.MonitorIndex == -1 {
+		selIndex = 0
 	}
-
-	boxes := enumMonitors()
-	all := a.AllMonitors || a.MonitorIndex == -1
-	selIndex := 0
-	x, y, w, h := 0, 0, 0, 0
-	if all {
-		x, y = systemMetric(smXVirtualScreen), systemMetric(smYVirtualScreen)
-		w, h = systemMetric(smCXVirtualScreen), systemMetric(smCYVirtualScreen)
-	} else {
-		idx := a.MonitorIndex - 1
-		if idx < 0 {
-			idx = 0
-		}
-		if idx >= len(boxes) {
-			return nil, &ToolError{Code: "invalid_args", Message: fmt.Sprintf("monitor_index %d out of range: device has %d monitor(s)", idx+1, len(boxes))}
-		}
-		b := boxes[idx]
-		x, y, w, h = b.x, b.y, b.w, b.h
-		selIndex = idx + 1
-	}
-
-	if w <= 0 || h <= 0 {
-		return nil, fmt.Errorf("invalid desktop size %dx%d", w, h)
+	b, count, err := desktopBox(selIndex)
+	if err != nil {
+		return nil, err
 	}
 
 	hDC, _, _ := procGetDC.Call(0)
@@ -203,17 +195,34 @@ func capturePlatformScreen(a proto.ScreenCaptureArgs) (*capturedRegion, error) {
 		return nil, fmt.Errorf("GetDC(desktop) failed")
 	}
 	defer procReleaseDC.Call(0, hDC)
-	img, err := copyGDIRegion(hDC, x, y, w, h)
+	img, err := copyGDIRegion(hDC, b.x, b.y, b.w, b.h)
 	if err != nil {
 		return nil, err
 	}
 	return &capturedRegion{
 		img:          img,
-		monitors:     len(boxes),
+		monitors:     count,
 		monitorIndex: selIndex,
-		originX:      x,
-		originY:      y,
+		originX:      b.x,
+		originY:      b.y,
 	}, nil
+}
+
+func desktopBox(index int) (monitorBox, int, error) {
+	boxes := enumMonitors()
+	var b monitorBox
+	if index <= 0 {
+		b.x, b.y = systemMetric(smXVirtualScreen), systemMetric(smYVirtualScreen)
+		b.w, b.h = systemMetric(smCXVirtualScreen), systemMetric(smCYVirtualScreen)
+	} else if index <= len(boxes) {
+		b = boxes[index-1]
+	} else {
+		return b, 0, &ToolError{Code: "invalid_args", Message: fmt.Sprintf("monitor_index %d out of range: device has %d monitor(s)", index, len(boxes))}
+	}
+	if b.w <= 0 || b.h <= 0 {
+		return b, 0, fmt.Errorf("invalid desktop size %dx%d", b.w, b.h)
+	}
+	return b, len(boxes), nil
 }
 
 func copyGDIRegion(hDC uintptr, x, y, w, h int) (*image.RGBA, error) {

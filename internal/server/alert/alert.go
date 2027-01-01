@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -578,7 +577,6 @@ func (m *Manager) SendTest(ctx context.Context, channel string) map[string]strin
 		results["info"] = "请先在上方配置 Webhook URL 或启用 SMTP 邮件"
 	}
 	ev := &store.AlertEvent{
-		ID:             "al_" + hex.EncodeToString([]byte(strconv.FormatInt(time.Now().UnixNano(), 36))),
 		Kind:           "test",
 		DeviceID:       "server",
 		DeviceName:     "Remote Agent Server",
@@ -658,7 +656,6 @@ func (m *Manager) Notify(deviceID, deviceName, kind, severity, title, body strin
 	}
 
 	ev := &store.AlertEvent{
-		ID:             "al_" + hex.EncodeToString([]byte(strconv.FormatInt(time.Now().UnixNano(), 36))),
 		Kind:           kind,
 		DeviceID:       deviceID,
 		DeviceName:     deviceName,
@@ -672,6 +669,8 @@ func (m *Manager) Notify(deviceID, deviceName, kind, severity, title, body strin
 }
 
 func (m *Manager) record(ctx context.Context, ev *store.AlertEvent) {
+	// Several devices can raise alerts in the same system clock tick.
+	ev.ID = auth.NewID("al")
 	if err := m.store.InsertAlertEvent(ctx, ev); err != nil {
 		m.logger.Warn("failed to persist alert event", "err", err)
 	}

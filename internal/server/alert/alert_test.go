@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,27 @@ func TestConfigEncryptionAndSecretPreservation(t *testing.T) {
 	badURL := "ftp://bad"
 	if _, err := m.SaveConfig(ctx, ConfigInput{WebhookURL: &badURL}); err == nil {
 		t.Fatal("non-http webhook URL should be rejected")
+	}
+}
+
+func TestEmergencyAlertBurst(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st, nil, &config.Config{}, nil)
+	if _, err = m.SaveConfig(ctx, ConfigInput{Enabled: boolPtr(true), NotifyOnEstop: boolPtr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	const devices = 32
+	for i := range devices {
+		m.Notify("dev"+strconv.Itoa(i), "test", "estop", "warning", "急停", "")
+	}
+	events, err := st.ListAlertEvents(ctx, devices)
+	if err != nil || len(events) != devices {
+		t.Fatalf("persisted %d of %d emergency stops: %v", len(events), devices, err)
 	}
 }
 

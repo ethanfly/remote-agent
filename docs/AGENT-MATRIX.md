@@ -12,6 +12,6 @@
 | Valimart Harness | valimart，独立 opencode.db 和 opencode-local.db，session_v2 | ACP session/new | list 后 load | 本站标记 | 企业签名夹具，桌面启动器不可用 |
 
 - TestProbeLayouts、TestHistory 验证目录、项目范围与内容过滤。本站标记包括别名、置顶、归档和恢复，HTTP 管理用 Pi 样例验证，六家共用逻辑。
-- TestChat、TestACP 在临时 HOME 运行假进程，验证逐段输出、继续、停止和重开。实际 CLI 须安装并完成本机登录，ACP 需通过帮助、身份和会话能力检查。每轮需要设备授权和本机确认。
+- TestChat、TestACP 在临时 HOME 运行假进程，验证逐段输出、继续、停止和重开。实际 CLI 须安装并完成本机登录，ACP 需通过帮助、身份和会话能力检查。每轮需要设备和目录授权，开启 `require_local_high_risk` 时还需本机确认。工作台操作见 [Agent 中心](../README.md#agent-中心)。
 - TestSignedInstall 验证六家签名清单。真实渠道均待管理员核验并预置独立 PE 或 ELF、签名和公钥。仅支持 Windows/Linux amd64 或 arm64，验证版本启动，缺失清单时禁用。操作见 [交付记录](DELIVERY.md)。
 - 微信验收使用设置页对应的 HTTP 接口和模拟 iLink。手机浏览器扫码、真实消息投递、Linux 运行、ARM64、PostgreSQL 待验。

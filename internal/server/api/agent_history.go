@@ -58,7 +58,7 @@ func (s *Server) handleAgentHistory(w http.ResponseWriter, r *http.Request) {
 		}
 		return in.Root != "" && project.Valid(dev)
 	}
-	if _, err := localagents.Lookup(in.Provider); err != nil || !validScope(d) || in.Latest && (in.ID == "" || in.Offset != 0) || len(in.Search) > 256 || in.Offset < 0 || in.Offset > 1000000 || in.ID != "" && (len(in.ID) != 64 || !localagents.ValidSessionID(in.ID)) || in.Meta != nil && (in.ID == "" || len(in.Meta.Alias) > 160) {
+	if _, err := localagents.Lookup(in.Provider); err != nil || !validScope(d) || in.Latest && (in.ID == "" || in.Offset != 0) || len(in.Search) > 256 || in.Offset < 0 || in.Offset > 1000000 || in.ID != "" && !localagents.ValidHistoryID(in.ID) || in.Meta != nil && (in.ID == "" || len(in.Meta.Alias) > 160) {
 		writeError(w, 400, "请检查授权项目和会话参数")
 		return
 	}
@@ -85,7 +85,7 @@ func (s *Server) handleAgentHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	var items []historyRow
 	for _, item := range page.Items {
-		if !localagents.ValidSessionID(item.ID) || len(item.ID) != 64 {
+		if !localagents.ValidHistoryID(item.ID) {
 			writeError(w, 502, "会话标识无效")
 			return
 		}

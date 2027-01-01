@@ -34,7 +34,7 @@ import (
 	"github.com/ethanfly/remote-agent/proto"
 )
 
-var Version = "1.18.0"
+var Version = "1.19.0"
 
 type multiFlag []string
 
@@ -438,6 +438,10 @@ func runCmd(args []string) {
 		},
 		OnScreenCapture: func(call proto.ToolCallPayload) {
 			if tr == nil {
+				return
+			}
+			if call.Tool == proto.ScreenVideoCapability {
+				tr.Notify("Remote Agent 实时视频", fmt.Sprintf("%s 正在实时观看屏幕，可从托盘停止远程控制或急停。", call.RequestedBy), true)
 				return
 			}
 			captureNoticeMu.Lock()

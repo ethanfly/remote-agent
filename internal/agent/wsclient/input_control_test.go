@@ -124,3 +124,52 @@ func TestLocalInputControlGrantEnforcement(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalScreenVideoGrantPolicy(t *testing.T) {
+	p := proto.DefaultDevicePolicy()
+	p.AllowRemoteInput = true
+	g := guard.New(nil, p)
+	c := New(&agentcfg.Config{DeviceID: "d"}, "token", "test", g, executor.New(g), Hooks{}, nil)
+	r := proto.VideoRequest{DeviceID: "d", UserID: "owner", ExpiresAt: time.Now().Add(time.Minute).UnixMilli(), MaxWidth: 1920, Monitor: 1}
+	if c.videoAllowed(r) {
+		t.Fatal("no local grant")
+	}
+	c.grantInputControl(proto.InputControlPayload{UserID: r.UserID, ExpiresAt: r.ExpiresAt})
+	defer c.RevokeInputGrant("cleanup")
+	if !c.videoAllowed(r) {
+		t.Fatal("valid grant rejected")
+	}
+	for _, change := range []func(*proto.VideoRequest){
+		func(q *proto.VideoRequest) { q.DeviceID = "other" },
+		func(q *proto.VideoRequest) { q.UserID = "other" },
+		func(q *proto.VideoRequest) { q.ExpiresAt-- },
+		func(q *proto.VideoRequest) { q.MaxWidth = 3840 },
+		func(q *proto.VideoRequest) { q.Monitor = 0 },
+	} {
+		q := r
+		change(&q)
+		if c.videoAllowed(q) {
+			t.Fatalf("accepted wrong request %+v", q)
+		}
+	}
+	for _, policy := range []proto.DevicePolicy{
+		{AllowRemoteInput: true, FullControl: true, ScreenCaptureApproval: true},
+		{AllowRemoteInput: true, FullControl: true, BlockScreenCapture: true},
+		{AllowRemoteInput: true, AutoApproveRead: false},
+		{AllowRemoteInput: false, FullControl: true},
+	} {
+		g.SetPolicy(policy)
+		if c.videoAllowed(r) {
+			t.Fatalf("screen policy bypassed: %+v", policy)
+		}
+	}
+	g.SetPolicy(p)
+	c.SetPaused(true)
+	if c.videoAllowed(r) {
+		t.Fatal("pause did not stop video")
+	}
+	c.SetPaused(false)
+	if c.videoAllowed(r) {
+		t.Fatal("resume silently reactivated video")
+	}
+}

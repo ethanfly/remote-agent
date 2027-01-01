@@ -297,14 +297,17 @@ type ScreenCaptureResult struct {
 
 // InputControlArgs describes one mouse or keyboard action on the remote desktop.
 type InputControlArgs struct {
-	Action string   `json:"action"`           // "move" | "click" | "down" | "up" | "wheel" | "key" | "type" | "hotkey"
-	X      float64  `json:"x,omitempty"`      // virtual-screen absolute X pixel (move/click)
-	Y      float64  `json:"y,omitempty"`      // virtual-screen absolute Y pixel (move/click)
-	Button string   `json:"button,omitempty"` // "left" | "right" | "middle" (default left)
-	Delta  int      `json:"delta,omitempty"`  // wheel notches, positive = up/away, negative = down (wheel action)
-	Key    string   `json:"key,omitempty"`    // named key ("enter", "esc", "tab", ...) or single character (key action)
-	Text   string   `json:"text,omitempty"`   // unicode text to type (type action; max 2000 chars)
-	Keys   []string `json:"keys,omitempty"`   // chord keys e.g. ["ctrl","c"] (hotkey action)
+	Action string  `json:"action"`           // "move" | "click" | "down" | "up" | "wheel" | "key" | "type" | "hotkey"
+	X      float64 `json:"x,omitempty"`      // virtual-screen absolute X pixel (move/click)
+	Y      float64 `json:"y,omitempty"`      // virtual-screen absolute Y pixel (move/click)
+	Button string  `json:"button,omitempty"` // "left" | "right" | "middle" (default left)
+	Delta  int     `json:"delta,omitempty"`  // wheel notches, positive = up/away, negative = down (wheel action)
+	// Only direct pointer scrolling targets X/Y. Desktop Assistant and older
+	// clients scroll at the current cursor, distinct from an explicit (0, 0).
+	WheelAtPoint bool     `json:"wheel_at_point,omitempty"`
+	Key          string   `json:"key,omitempty"`  // named key ("enter", "esc", "tab", ...) or single character (key action)
+	Text         string   `json:"text,omitempty"` // unicode text to type (type action; max 2000 chars)
+	Keys         []string `json:"keys,omitempty"` // chord keys e.g. ["ctrl","c"] (hotkey action)
 }
 
 type InputControlResult struct {

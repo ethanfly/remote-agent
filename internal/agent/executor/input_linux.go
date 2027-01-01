@@ -277,6 +277,9 @@ func sendPlatformInput(a proto.InputControlArgs) (string, error) {
 		if err := xtest.Init(c); err != nil {
 			return fail("XTEST extension unavailable: " + err.Error())
 		}
+		if a.WheelAtPoint {
+			xproto.WarpPointer(c, 0, root, 0, 0, 0, 0, int16(a.X), int16(a.Y))
+		}
 		delta := a.Delta
 		if delta > 20 {
 			delta = 20

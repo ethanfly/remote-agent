@@ -1,5 +1,6 @@
 import { bytesToBase64, joinChildPath, runDeviceToolTracked } from './toolRunner'
-import { beginFrame, canControl, profile, transfer, moveGate, drawFrame, frameResume, screenPoint, captureNeedsRetry } from './screenStream'
+import { beginFrame, canControl, profile, transfer, inputQueue, keyboardInput, drawFrame, frameResume, screenPoint, captureNeedsRetry } from './screenStream'
+import { startScreenVideo, videoSupported, type VideoInfo, type VideoStats } from './screenVideo'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, ApiError } from './api'
 import { Choice } from './Choice'
@@ -37,13 +38,19 @@ export function ScreenControlModal({
   const [preview, setPreview] = useState<ScreenPreview | null>(null)
   const [loading, setLoading] = useState(true)
   const canvas = useRef<HTMLCanvasElement>(null)
+  const videoStop = useRef<(() => void) | null>(null)
+  const [streaming, setStreaming] = useState(false)
+  const [compact, setCompact] = useState(false)
+  const [videoWidth, setVideoWidth] = useState('1920')
+  const [video, setVideo] = useState<VideoInfo | null>(null)
+  const [rates, setRates] = useState<VideoStats | null>(null)
+  const view = video ?? preview
   const frame = useRef({id:'', ms:0, bytes:0, times:[] as number[]})
   const [stats,setStats] = useState('')
   const [zoom,setZoom] = useState(1)
   const [pad,setPad] = useState(false)
   const cursor = useRef({x:0.5,y:0.5})
   const touch = useRef({x:0,y:0,moved:false})
-  const throttle = useRef(moveGate())
   const upload = useRef<AbortController|null>(null)
   const [sending,setSending] = useState(false)
   const [failure, setFailure] = useState<{ kind: CaptureFailureKind; message: string } | null>(null)
@@ -78,8 +85,8 @@ export function ScreenControlModal({
 
   const stageFocusRef = useRef<HTMLDivElement | null>(null)
   const imgWrapRef = useRef<HTMLDivElement | null>(null)
-  const lastWheelAt = useRef(0)
   const grantRef = useRef<InputGrant | null>(grant)
+  const grantRevision = useRef(0)
   const myUserIdRef = useRef(myUserId)
   const mouseEnabledRef = useRef(mouseEnabled)
   const captureKeysRef = useRef(captureKeys)
@@ -92,19 +99,29 @@ export function ScreenControlModal({
 
   // Sync external SSE-driven grant updates.
   useEffect(() => {
-    if (liveGrant !== undefined) setGrant(liveGrant)
+    if (liveGrant !== undefined) {
+      grantRevision.current++
+      setGrant(liveGrant)
+    }
   }, [liveGrant])
 
   const refreshGrant = useCallback(async () => {
+    const revision = ++grantRevision.current
     try {
       const st = await api.getInputControl(device.id)
-      setGrant(st.grant)
+      if (revision !== grantRevision.current) return null
+      const enabled = st.can_operate && !st.paused && st.allow_remote_input
+      setGrant(enabled ? st.grant : null)
       setMyUserId(st.my_user_id)
       setIsAdmin(st.is_admin)
-      setAllowPolicy(st.allow_remote_input)
+      setAllowPolicy(enabled)
       setRequiresLocal(st.requires_local ?? Boolean(device.policy?.require_local_high_risk))
       return st.grant
-    } catch {
+    } catch (err) {
+      if (revision === grantRevision.current && err instanceof ApiError && [401, 403, 404].includes(err.status)) {
+        setGrant(null)
+        setAllowPolicy(false)
+      }
       return null
     }
   }, [device.id, device.policy?.require_local_high_risk])
@@ -128,9 +145,42 @@ export function ScreenControlModal({
     return () => window.clearInterval(t)
   }, [])
 
-  const isHolder = Boolean(grant && myUserId && grant.user_id === myUserId && grant.expires_at > nowTs)
+  const isHolder = Boolean(allowPolicy && device.policy.allow_remote_input && grant && myUserId && grant.user_id === myUserId && grant.expires_at > nowTs)
   const heldByOther = Boolean(grant && myUserId && grant.user_id !== myUserId && grant.expires_at > nowTs)
   const remainingSec = isHolder && grant ? Math.max(0, Math.ceil((grant.expires_at - nowTs) / 1000)) : 0
+
+  const inputs = useMemo(() => inputQueue(async (args, silent, signal) => {
+    const g = grantRef.current
+    if (!g || g.granted_at !== grant?.granted_at || g.expires_at !== grant.expires_at ||
+      !canControl(g.active, g.user_id, myUserIdRef.current, g.expires_at) || document.hidden) return
+    if (args.action !== 'move') setActionBusy(true)
+    try {
+      const res = await api.runInputControl(device.id, args, signal)
+      if (signal.aborted) return
+      if (!res.ok) throw Error(res.error || '指令被拒绝')
+      if (!silent) setInputMsg({ text: `已发送：${args.action}${args.key ? ' ' + args.key : ''}${args.text ? '（文本已隐藏）' : ''}`, ok: true })
+    } finally {
+      if (args.action !== 'move') setActionBusy(false)
+    }
+  }, message => {
+    setInputMsg({ text: `控制失败：${message}`, ok: false })
+    void refreshGrant()
+  }), [device.id, grant?.granted_at, grant?.expires_at, refreshGrant])
+
+  useEffect(() => {
+    const clearHidden = () => {
+      if (!document.hidden) return
+      inputs.clear()
+      setCaptureKeys(false)
+    }
+    document.addEventListener('visibilitychange', clearHidden)
+    return () => {
+      document.removeEventListener('visibilitychange', clearHidden)
+      inputs.clear()
+    }
+  }, [inputs, grant?.active, myUserId, isHolder, assistant])
+
+  useEffect(() => () => videoStop.current?.(), [device.id, grant?.granted_at, grant?.expires_at, grant?.active, myUserId, isHolder])
 
   // If grant disappears/expired or paused, stop mouse/key modes.
   useEffect(() => {
@@ -140,10 +190,8 @@ export function ScreenControlModal({
       setPad(false)
       upload.current?.abort()
     }
-    if (!isHolder) {
-      setMouseEnabled(false)
-      setCaptureKeys(false)
-    }
+    if (!isHolder) setMouseEnabled(false)
+    if (!isHolder || !grant?.active) setCaptureKeys(false)
   }, [isHolder, grant?.active])
 
   // Revoke own grant on unmount if enabled.
@@ -160,6 +208,7 @@ export function ScreenControlModal({
 
   const capture = useCallback(
     async (opts?: { skipUnchanged?: boolean; monitorOverride?: string }) => {
+      if (videoStop.current) return
       if (opts?.skipUnchanged && resumeFrame.paused) return
       const controller = beginFrame(document.hidden,inFlight)
       if (!controller) return
@@ -240,27 +289,89 @@ export function ScreenControlModal({
     return () => window.clearInterval(t)
   }, [auto, capture])
 
+  const videoUnavailable = !device.capabilities?.includes('screen.video.h264') ? '需要支持 H.264 的 Windows 执行端'
+    : !videoSupported() ? '请使用支持 WebCodecs 的 HTTPS 浏览器'
+    : device.policy.screen_capture_owner_only && myUserId !== device.owner_id && !isAdmin ? '仅限设备所有者查看屏幕'
+    : !allowPolicy || device.policy.block_screen_capture || device.policy.screen_capture_approval || !device.policy.full_control && !device.policy.auto_approve_read ? '截屏策略不允许连续观看'
+    : ''
+
+  useEffect(() => {
+    if (videoUnavailable) videoStop.current?.()
+  }, [videoUnavailable])
+
+  const toggleVideo = () => {
+    if (videoStop.current) {
+      videoStop.current()
+      void capture()
+      return
+    }
+    const g = grantRef.current
+    if (!g || !isHolder || !g.active || !canvas.current || assistant || inFlight.current || videoUnavailable) return
+    const allowed = () => {
+      const current = grantRef.current
+      return !!current && current.granted_at === g.granted_at && current.expires_at === g.expires_at &&
+        canControl(current.active, current.user_id, myUserIdRef.current, current.expires_at)
+    }
+    const ended = (message: string) => {
+      videoStop.current = null
+      inputs.clear()
+      setStreaming(false)
+      setCompact(false)
+      setZoom(1)
+      setCaptureKeys(false)
+      setVideo(null)
+      setRates(null)
+      if (message) {
+        setMouseEnabled(false)
+        setInputMsg({text: message, ok: false})
+      }
+    }
+    // Video overwrites the canvas: a later JPEG patch must have a fresh base.
+    autoRef.current = false
+    inputs.clear()
+    setCaptureKeys(false)
+    setAuto(false)
+    setZoom(1)
+    resumeFrame.pause()
+    frame.current.id = ''
+    frame.current.times = []
+    setPreview(null)
+    setFailure(null)
+    setStats('')
+    setInputMsg(null)
+    setStreaming(true)
+    try {
+      videoStop.current = startScreenVideo({
+        device: device.id, grant: g.granted_at, monitor: Number(monitorSel), width: Number(videoWidth),
+        canvas: canvas.current, allowed, ended, stats: setRates,
+        ready: info => { setVideo(info); setMonitorCount(info.monitors) },
+      })
+    } catch (err) { ended((err as Error).message) }
+  }
+
   // The unmount cleanup above handles revocation for every close path.
   const handleClose = onClose
 
   // Global Esc handling only closes modal when keyboard capture is OFF.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !captureKeysRef.current) {
-        e.preventDefault()
-        handleClose()
-      }
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      e.preventDefault()
+      if (captureKeysRef.current) setCaptureKeys(false)
+      else if (compact) setCompact(false)
+      else handleClose()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [handleClose])
+  }, [handleClose, compact])
 
   const startControl = async (force: boolean) => {
+    const revision = ++grantRevision.current
     setGrantBusy(true)
     setInputMsg(null)
     try {
       const res = await api.grantInputControl(device.id, { ttl_sec: 300, force })
-      setGrant(res.grant)
+      if (revision === grantRevision.current) setGrant(res.grant)
       setMouseEnabled(true)
       setInputMsg({ text: `${force ? '已发起接管' : '授权已下发'}，${requiresLocal ? '请在被控电脑确认' : '无需客户端弹窗确认'}。`, ok: true })
       void refreshGrant()
@@ -279,38 +390,33 @@ export function ScreenControlModal({
   }
 
   const stopControl = useCallback(async () => {
+    grantRevision.current++
+    inputs.clear()
+    upload.current?.abort()
+    videoStop.current?.()
     setAssistant(false)
     setMouseEnabled(false)
     setCaptureKeys(false)
+    setGrantBusy(true)
+    setGrant(null)
     try {
       await api.revokeInputControl(device.id, 'operator clicked emergency stop')
+      grantRevision.current++
       setGrant(null)
       setInputMsg({ text: '已撤销远程键鼠控制授权（急停生效）', ok: true })
     } catch (err) {
       setInputMsg({ text: `撤销失败：${(err as Error).message}`, ok: false })
-    }
-  }, [device.id])
+      void refreshGrant()
+    } finally { setGrantBusy(false) }
+  }, [device.id, inputs, refreshGrant])
 
   const sendInput = useCallback(
-    async (args: InputControlArgsPayload, silent?: boolean) => {
+    (args: InputControlArgsPayload, silent?: boolean) => {
       const g=grantRef.current
-      if (!g || !canControl(!!g.active,g.user_id,myUserIdRef.current,g.expires_at) || document.hidden || (actionBusy && args.action!=='move')) return
-      if(args.action!=='move') setActionBusy(true)
-      try {
-        const res = await api.runInputControl(device.id, args)
-        if (!res.ok && res.error) {
-          setInputMsg({ text: `控制指令被拒绝：${res.error}`, ok: false })
-          if (res.error.includes('grant')) void refreshGrant()
-        } else if (!silent) {
-          setInputMsg({ text: `已发送：${args.action}${args.key ? ' ' + args.key : ''}${args.text ? '（文本已隐藏）' : ''}`, ok: true })
-        }
-      } catch (err) {
-        setInputMsg({ text: `控制失败：${(err as Error).message}`, ok: false })
-      } finally {
-        if(args.action!=='move') setActionBusy(false)
-      }
+      if (!g || !canControl(!!g.active,g.user_id,myUserIdRef.current,g.expires_at) || document.hidden || assistant) return
+      inputs.push(args, silent)
     },
-    [device.id, actionBusy, refreshGrant]
+    [inputs, assistant]
   )
 
   // Native non-passive wheel listener so page does not scroll when controlling remote mouse.
@@ -322,26 +428,27 @@ export function ScreenControlModal({
       const g = grantRef.current
       if (!g || g.user_id !== myUserIdRef.current || g.expires_at <= Date.now()) return
       e.preventDefault()
-      const now = Date.now()
-      if (now - lastWheelAt.current < 70) return
-      lastWheelAt.current = now
+      if (!e.deltaY) return
       const rect = el.getBoundingClientRect()
       // Image is object-fit: contain inside el; compute the actual painted rect.
       const img = el.querySelector('canvas')
       const targetRect = img ? img.getBoundingClientRect() : rect
-      const pv = preview
+      if (e.clientX < targetRect.left || e.clientX > targetRect.right || e.clientY < targetRect.top || e.clientY > targetRect.bottom) return
+      const pv = view
       if (!pv) return
       const point = screenPoint(pv,targetRect,e.clientX,e.clientY)
       if (!point) return
-      void sendInput({ action: 'wheel', ...point, delta: -Math.sign(e.deltaY) * 3 }, true)
+      const steps = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? Math.min(3, Math.ceil(Math.abs(e.deltaY)/40)) : 3
+      const delta = -Math.sign(e.deltaY) * steps
+      sendInput(pad ? { action: 'wheel', delta } : { action: 'wheel', ...point, wheel_at_point: true, delta }, true)
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
-  }, [preview, sendInput])
+  }, [view, sendInput, pad])
 
   const coordsFromEvent = (clientX: number, clientY: number, target: HTMLElement): { x: number; y: number } | null => {
-    if (!preview) return null
-    return screenPoint(preview,target.getBoundingClientRect(),clientX,clientY)
+    if (!view) return null
+    return screenPoint(view,target.getBoundingClientRect(),clientX,clientY)
   }
 
   const handleImgClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -358,18 +465,6 @@ export function ScreenControlModal({
     if (c) void sendInput({ action: 'click', x: c.x, y: c.y, button: 'right' }, true)
   }
 
-  const domKeyToName = (k: string): string | null => {
-    const simple: Record<string, string> = {
-      ' ': 'space', Enter: 'enter', Backspace: 'backspace', Tab: 'tab',
-      Delete: 'delete', Insert: 'insert', Home: 'home', End: 'end',
-      PageUp: 'pageup', PageDown: 'pagedown',
-      ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
-    }
-    if (simple[k]) return simple[k]
-    if (/^F([1-9]|1[0-2])$/.test(k)) return k.toLowerCase()
-    return null
-  }
-
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!captureKeysRef.current || !isHolder) return
     // Capture mode consumes every key so browser/app shortcuts never fire unexpectedly.
@@ -381,28 +476,8 @@ export function ScreenControlModal({
       setInputMsg({ text: '已退出键盘捕获模式（Esc 仅退出捕获，不会发送到远端）', ok: true })
       return
     }
-    if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) return
-
-    const named = domKeyToName(e.key)
-    if (e.ctrlKey || e.altKey || e.metaKey) {
-      const keys: string[] = []
-      if (e.ctrlKey) keys.push('ctrl')
-      if (e.altKey) keys.push('alt')
-      if (e.metaKey) keys.push('win')
-      if (e.shiftKey) keys.push('shift')
-      const base = named || (e.key.length === 1 ? e.key.toLowerCase() : null)
-      if (base) {
-        keys.push(base)
-        void sendInput({ action: 'hotkey', keys })
-      }
-      return
-    }
-    if (named) {
-      void sendInput({ action: 'key', key: named }, true)
-    } else if (Array.from(e.key).length === 1) {
-      // Unicode `type` handles uppercase, punctuation and CJK reliably across layouts.
-      void sendInput({ action: 'type', text: e.key }, true)
-    }
+    const action = keyboardInput(e.nativeEvent)
+    if (action) sendInput(action, true)
   }
 
   const quickHotkeys: Array<{ label: string; keys: string[] }> = [
@@ -424,8 +499,8 @@ export function ScreenControlModal({
   }
 
   const padPoint=()=>({
-    x:(preview?.origin_x||0)+Math.round(cursor.current.x*((preview?.width||1)-1)),
-    y:(preview?.origin_y||0)+Math.round(cursor.current.y*((preview?.height||1)-1)),
+    x:(view?.origin_x||0)+Math.round(cursor.current.x*((view?.width||1)-1)),
+    y:(view?.origin_y||0)+Math.round(cursor.current.y*((view?.height||1)-1)),
   })
   const authorized=()=>{
     const g=grantRef.current
@@ -467,31 +542,32 @@ export function ScreenControlModal({
     }catch(err){setInputMsg({ok:false,text:'传输未完成 '+String(err)})}
     finally{upload.current=null;setSending(false)}
   }
-  const busyOverlay = loading && !preview
+  const busyOverlay = (loading || streaming) && !view
   const specialFailure = failure && failure.kind !== 'generic' && failure.kind !== 'approval' ? failure : null
 
   return (
     <div className="modal-mask" onClick={handleClose}>
-      <div className="modal preview-modal preview-modal-v14" onClick={(e) => e.stopPropagation()}>
+      <div className={`modal preview-modal preview-modal-v14${streaming ? ' is-video' : ''}${compact ? ' is-compact' : ''}`} onClick={(e) => e.stopPropagation()}>
         <div className="preview-head">
           <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
             <span className={`dot ${loading ? 'dot-paused' : 'dot-online'}`} />
             <strong style={{ fontSize: 15 }}>屏幕预览与远程控制</strong>
             <span className="muted">{device.name}</span>
-            {preview && (
+            {view && (
               <span className="mono muted" style={{ fontSize: 11.5 }}>
-                {preview.width}×{preview.height}
-                {preview.origin_x || preview.origin_y ? ` (${preview.origin_x ?? 0},${preview.origin_y ?? 0})` : ''}
+                {view.width}×{view.height}
+                {view.origin_x || view.origin_y ? ` (${view.origin_x ?? 0},${view.origin_y ?? 0})` : ''}
                 {monitorCount > 1 ? ` · 共 ${monitorCount} 屏` : ''}
               </span>
             )}
           </div>
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-            <Choice label="选择显示器" className="compact" disabled={loading} value={monitorSel}
+            <Choice label="选择显示器" className="compact" disabled={loading || streaming} value={monitorSel}
               onChange={v => { setMonitorSel(v); void capture({ skipUnchanged: false, monitorOverride: v }) }}
               items={[{value:'1',label:'主屏（显示器 1）'},
                 ...Array.from({length:Math.max(0, monitorCount - 1)}, (_, i) => ({value:String(i+2),label:`显示器 ${i+2}`})),
                 {value:'-1',label:'全部屏幕（完整桌面）'}]} />
+            {!streaming && <>
             <Choice label="截图最大输出宽度" className="compact mono" disabled={loading} value={maxWidth}
               onChange={v => { maxWidthRef.current=v; setMaxWidth(v); void capture() }}
               items={[{value:'auto',label:'自适应'},{value:'hd',label:'高清 4K'},
@@ -505,8 +581,12 @@ export function ScreenControlModal({
             <button className="btn btn-sm" onClick={() => void capture({ skipUnchanged: false })} disabled={loading} title="强制重新截取（不走去重缓存）">
               <IconRefresh size={13} className={loading ? 'spin' : undefined} /> 刷新
             </button>
+            </>}
             <label>缩放 <input type="range" min="1" max="4" step="0.25" value={zoom} onChange={e=>setZoom(Number(e.target.value))}/>{zoom}×</label>
-            <small>{stats} · {(frame.current.times.filter(t=>performance.now()-t<10000).length/10).toFixed(1)} FPS (10s)</small>
+            {streaming ? <small className="mono" title="每两秒统计一次。绘制帧率只统计浏览器实际绘制到画布的帧。">
+              H.264 {video && `${video.out_width}×${video.out_height}`}
+              {rates ? ` · 绘制 ${rates.painted.toFixed(1)} FPS · 接收 ${rates.received.toFixed(1)} · 解码 ${rates.decoded.toFixed(1)} · ${rates.mbps.toFixed(1)} Mbps` : ' · 等待帧率统计…'}
+            </small> : stats && <small>{stats} · {(frame.current.times.filter(t=>performance.now()-t<10000).length/10).toFixed(1)} FPS (10s)</small>}
             {preview && (
               <a className="btn btn-sm" href={preview.url} target="_blank" rel="noreferrer" title="在新窗口查看原图">
                 <IconExternal size={13} /> 新窗口
@@ -550,25 +630,36 @@ export function ScreenControlModal({
                 <span className={`pill ${grant.active ? 'pill-ok' : 'pill-medium'}`}>
                   {grant.active ? `控制已激活 · 剩余 ${Math.floor(remainingSec / 60)}:${String(remainingSec % 60).padStart(2, '0')}` : `${requiresLocal ? '等待本机确认' : '授权下发中'} · ${remainingSec}s`}
                 </span>
+                {grant.active && !assistant && (videoUnavailable ? <small className="muted">视频：{videoUnavailable}</small> : <>
+                  {!streaming && <Choice label="视频分辨率上限" className="compact" value={videoWidth} onChange={setVideoWidth}
+                    items={[{value:'1920', label:'1080p'},{value:'1280', label:'720p · 省流'}]} />}
+                  <button type="button" className={`btn btn-sm ${streaming ? '' : 'btn-primary'}`} disabled={loading}
+                    aria-pressed={streaming} onClick={toggleVideo} title="实时观看当前显示器，切到后台自动停止。实际帧率取决于被控电脑和网络。">
+                    {streaming ? '停止视频 · 返回截图' : '实时视频 · 目标 30+ FPS'}
+                  </button>
+                  {streaming && <button type="button" className="btn btn-sm" aria-pressed={compact} onClick={() => setCompact(!compact)}>
+                    {compact ? '显示工具栏' : '放大画面'}
+                  </button>}
+                </>)}
                 <label className="toggle-inline">
-                  <input type="checkbox" checked={mouseEnabled} disabled={assistant} onChange={(e) => setMouseEnabled(e.target.checked)} />
+                  <input type="checkbox" checked={mouseEnabled} disabled={assistant} onChange={(e) => { if (!e.target.checked) inputs.clear(); setMouseEnabled(e.target.checked) }} />
                   鼠标控制
                 </label>
                 <button
                   type="button"
                   className={`btn btn-sm ${captureKeys ? 'btn-primary' : ''}`}
-                  disabled={assistant}
+                  disabled={assistant || !grant.active || (streaming && !video)}
                   onClick={() => {
                     const next = !captureKeys
                     setCaptureKeys(next)
-                    if (next) window.setTimeout(() => stageFocusRef.current?.focus(), 30)
+                    if (next) stageFocusRef.current?.focus({ preventScroll: true })
                   }}
                   title="开启后键盘按键会发送到远端电脑（Esc 退出捕获）"
                 >
                   <IconTerminal size={12} /> {captureKeys ? '键盘捕获中（Esc 退出）' : '开启键盘捕获'}
                 </button>
                 <button className={`btn btn-sm ${assistant ? 'btn-primary' : ''}`} aria-pressed={assistant}
-                  disabled={!grant.active || sending || actionBusy || (!assistant && loading)}
+                  disabled={!grant.active || streaming || sending || actionBusy || (!assistant && loading)}
                   onClick={() => {
                     if (!assistant) {
                       setMouseEnabled(false)
@@ -610,7 +701,7 @@ export function ScreenControlModal({
           <div className="ic-tools-row">
             <div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>
               {quickHotkeys.map((h) => (
-                <button key={h.label} type="button" className="btn btn-sm btn-ghost mono" style={{ padding: '2px 7px', fontSize: 11.5 }} onClick={() => sendQuickKey(h.keys)} disabled={actionBusy && h.keys.length > 1}>
+                <button key={h.label} type="button" className="btn btn-sm btn-ghost mono" style={{ padding: '2px 7px', fontSize: 11.5 }} onClick={() => sendQuickKey(h.keys)} disabled={!grant?.active}>
                   {h.label}
                 </button>
               ))}
@@ -646,7 +737,7 @@ export function ScreenControlModal({
         <div
           ref={stageFocusRef}
           onDragOver={e=>e.preventDefault()} onDrop={assistant ? e => e.preventDefault() : drop}
-          style={{overflow:'auto',display:'block',maxHeight:'65dvh'}}
+          style={streaming ? undefined : {overflow:'auto',display:'block',maxHeight:'65dvh'}}
           tabIndex={0}
           className={`preview-stage preview-stage-v14 ${captureKeys ? 'capturing-keys' : ''} ${mouseEnabled && isHolder ? 'mouse-active' : ''}`}
           onKeyDown={handleKeyDown}
@@ -658,13 +749,14 @@ export function ScreenControlModal({
             if (mouseEnabled && isHolder) e.preventDefault()
           }}
         >
-          <div ref={imgWrapRef} className="preview-img-wrap" style={{display:preview&&!specialFailure?'flex':'none',width:zoom*100+'%'}}>
+          <div ref={imgWrapRef} className="preview-img-wrap" style={{display:view&&!specialFailure?'flex':'none',
+            width:video ? `min(${zoom*100}cqw, ${zoom*100*video.out_width/video.out_height}cqh)` : zoom*100+'%'}}>
             <canvas ref={canvas} aria-label={device.name+' 屏幕'}
               style={{width:'100%',height:'auto',touchAction:pad?'none':'auto',cursor:mouseEnabled?'crosshair':'default'}}
               onMouseMove={e=>{
                 if(!mouseEnabled || pad)return
                 const c=coordsFromEvent(e.clientX,e.clientY,e.currentTarget)
-                if(c)void throttle.current(performance.now(),()=>sendInput({action:'move',...c},true))
+                if(c)sendInput({action:'move',...c},true)
               }}
               onPointerDown={e=>{
                 if(!pad)return
@@ -672,24 +764,24 @@ export function ScreenControlModal({
                 touch.current={x:e.clientX,y:e.clientY,moved:false}
               }}
               onPointerMove={e=>{
-                if(!pad || !preview || !mouseEnabled || !e.currentTarget.hasPointerCapture(e.pointerId))return
+                if(!pad || !view || !mouseEnabled || !e.currentTarget.hasPointerCapture(e.pointerId))return
                 const t=touch.current, dx=e.clientX-t.x, dy=e.clientY-t.y
                 if(!t.moved && Math.hypot(dx,dy)<4)return
                 touch.current={x:e.clientX,y:e.clientY,moved:true}
                 const c=cursor.current
                 c.x=Math.max(0,Math.min(1,c.x+dx/e.currentTarget.clientWidth))
                 c.y=Math.max(0,Math.min(1,c.y+dy/e.currentTarget.clientHeight))
-                void throttle.current(performance.now(),()=>sendInput({action:'move',...padPoint()},true))
+                sendInput({action:'move',...padPoint()},true)
               }}
               onPointerUp={()=>{
-                if(pad && mouseEnabled && preview)void sendInput({action:touch.current.moved?'move':'click',button:'left',...padPoint()},true)
+                if(pad && mouseEnabled && view)sendInput({action:touch.current.moved?'move':'click',button:'left',...padPoint()},true)
               }}
               onClick={pad?undefined:handleImgClick} onContextMenu={pad?undefined:handleContextMenu}/>
             {captureKeys && <div className="key-capture-badge mono">键盘捕获已开启 · 按 Esc 退出捕获</div>}
           </div>
 
           {busyOverlay && !specialFailure && (
-            <div className="preview-overlay"><IconRefresh size={16} className="spin" /> 正在向设备请求截屏…</div>
+            <div className="preview-overlay"><IconRefresh size={16} className="spin" /> {streaming ? '正在连接实时视频…' : '正在向设备请求截屏…'}</div>
           )}
 
           {specialFailure && (
@@ -736,7 +828,7 @@ export function ScreenControlModal({
 
         <div className="preview-foot">
           <span className="mono muted">
-            {preview
+            {streaming ? '实时视频 · 不保存视频帧 · 切到后台自动停止' : preview
               ? `更新于 ${new Date(preview.captured_at).toLocaleTimeString('zh-CN', { hour12: false })} · ${preview.captured_by} · ${formatBytes(preview.bytes)}${preview.duration_ms ? ` · ${preview.duration_ms} ms` : ''}${preview.unchanged ? ' · 画面未变化（复用缓存，未写审计）' : ''}`
               : '尚无截图'}
           </span>

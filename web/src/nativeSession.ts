@@ -16,8 +16,20 @@ export function nativeSlot({ device, provider, root, id }: Scope) {
   return JSON.stringify(['native', device, provider, root, id])
 }
 
-export function nativeControl(Action: 'status' | 'stop', Key: string, Root: string, Provider: string) {
-  return { Action, Key, Root, Provider }
+export type NativeEvent = {
+  device: string; provider: string; root: string; session_id: string; key: string; state: Reply
+}
+export function matchesNativeEvent(scope: Scope, key: string, event: NativeEvent) {
+  return !!key && event.device === scope.device && event.key === key && event.provider === scope.provider &&
+    event.root === scope.root && event.session_id === scope.id && !!event.state && (!event.state.Key || event.state.Key === key)
+}
+
+export function nativeControl(Action: 'status' | 'stop', Key: string, Root: string, Provider: string, ID: string) {
+  return { Action, Key, Root, Provider, ID }
+}
+
+export function canResumeNative(state: Reply, id: string, lastKey: string): state is Reply & { Key: string } {
+  return !!state.Active && !state.Done && !!state.Key && state.Key !== lastKey && state.Previous === id
 }
 
 export function nativeActive(Root: string, Provider: string, ID: string) {

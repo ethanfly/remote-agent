@@ -54,7 +54,17 @@ func (e *Executor) Capabilities() []string {
 	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		caps = append(caps, proto.AgentProbe, proto.AgentHistory, proto.AgentHistoryV2, proto.AgentChat, proto.AgentPreview, proto.AgentInstall)
 	}
+	if videoAvailable() {
+		caps = append(caps, proto.ScreenVideoCapability)
+	}
 	return caps
+}
+
+// ScreenVideo is owned by a single goroutine from open through Close.
+type ScreenVideo interface {
+	Info() proto.VideoInfo
+	Next() ([]byte, error)
+	Close()
 }
 
 func (e *Executor) screenCapture(a proto.ScreenCaptureArgs) (*proto.ScreenCaptureResult, error) {

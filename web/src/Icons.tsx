@@ -214,6 +214,18 @@ export const IconArrowUp = ({ size, style, className }: IconProps) => (<svg {...
   </svg>
 )
 
+export const IconSplit = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
+    <rect x="3" y="4" width="18" height="16" rx="3" />
+    <path d="M12 4v16" />
+  </svg>
+)
+
+export const IconSidebar = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
+    <rect x="3" y="4" width="18" height="16" rx="3" />
+    <path d="M9 4v16M6 8h.1M6 11h.1" />
+  </svg>
+)
+
 export const IconGrid = ({ size, style, className }: IconProps) => (<svg {...base(size, style, className)}>
     <rect x="3" y="3" width="7" height="7" rx="1.5" />
     <rect x="14" y="3" width="7" height="7" rx="1.5" />

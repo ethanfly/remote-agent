@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ethanfly/remote-agent/proto"
@@ -34,15 +35,29 @@ func main() {
 		fs := flag.NewFlagSet("sign", flag.ExitOnError)
 		filePath := fs.String("file", "", "Path to agentd binary")
 		privHex := fs.String("privkey", "", "Hex-encoded Ed25519 private key")
+		privFile := fs.String("privkey-file", "", "Read a hex-encoded Ed25519 key from a protected file instead of the command line")
 		version := fs.String("version", "", "Release version")
 		osName := fs.String("os", "windows", "Target OS")
 		arch := fs.String("arch", "amd64", "Target arch")
 		notes := fs.String("notes", "", "Release notes")
 		outDir := fs.String("out", "", "Output directory for manifest JSON")
 		_ = fs.Parse(os.Args[2:])
-		if *filePath == "" || *privHex == "" || *version == "" {
-			fmt.Fprintln(os.Stderr, "Error: --file, --privkey, and --version are required")
+		if *filePath == "" || *version == "" || (*privHex == "") == (*privFile == "") {
+			fmt.Fprintln(os.Stderr, "Error: supply --file, --version and exactly one of --privkey-file or --privkey")
 			os.Exit(1)
+		}
+		name := proto.AgentBinaryName(*osName, *arch)
+		if filepath.Base(*filePath) != name {
+			fmt.Fprintln(os.Stderr, "Error: the public download endpoint expects", name)
+			os.Exit(1)
+		}
+		if *privFile != "" {
+			key, err := os.ReadFile(*privFile)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "Error: cannot read signing key file")
+				os.Exit(1)
+			}
+			*privHex = strings.TrimSpace(string(key))
 		}
 		privBytes, err := hex.DecodeString(*privHex)
 		if err != nil || len(privBytes) != ed25519.PrivateKeySize {
@@ -55,12 +70,12 @@ func main() {
 		}
 		sum := sha256.Sum256(raw)
 		sig := ed25519.Sign(ed25519.PrivateKey(privBytes), sum[:])
-		name := filepath.Base(*filePath)
 		manifest := proto.UpdateManifest{
 			Version:          *version,
 			OS:               *osName,
 			Arch:             *arch,
 			Filename:         name,
+			Size:             int64(len(raw)),
 			SHA256:           hex.EncodeToString(sum[:]),
 			SignatureEd25519: hex.EncodeToString(sig),
 			DownloadURL:      "/api/v1/agent/download/" + name,

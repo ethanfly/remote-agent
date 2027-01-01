@@ -1,51 +1,47 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { AgentInstall } from './AgentInstall'
 import { AgentHistory } from './AgentHistory'
-import { Choice } from './Choice'
-import { IconArrowLeft, IconCpu, IconRefresh, IconSettings } from './Icons'
+import { useAgentRead } from './useAgentRead'
+import { IconArrowLeft, IconRefresh, IconSettings } from './Icons'
 import { inventoryState } from './inventoryState'
+import { agents, type AgentCard } from './agentWorkspace'
+import { AgentMark } from './AgentMark'
+import { SourceLink } from './SourceLink'
 import { api, req } from './api'
-import type { Device } from './types'
+import type { ChatSession, Device } from './types'
 import './native.css'
+import './agentWorkspace.css'
 
-const providers: Record<string, string> = {
-  pi: 'Pi', codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode',
-  antigravity: 'Antigravity CLI', valimart: 'Valimart Harness',
-}
-type Card = { id: string; cli: boolean; desktop: boolean; version: string; read: boolean; write: boolean }
-type Props = { device: Device; refreshDevices: () => Promise<void>; back: () => void }
+type Props = { device: Device; sessions: ChatSession[]; hidden: boolean; refreshDevices: () => Promise<void>; back: () => void }
 
 export function AgentCenter(props: Props) {
   return <Inventory key={inventoryState(props.device).key} {...props} />
 }
 
-function Inventory({ device, refreshDevices, back }: Props) {
+function Inventory({ device, sessions, hidden, refreshDevices, back }: Props) {
   const { reason, enabled } = inventoryState(device)
-  const [selected, select] = useState('')
-  const [cards, setCards] = useState<Card[]>([])
+  const [cards, setCards] = useState<AgentCard[]>([])
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [manage, setManage] = useState(false)
   const [revision, refresh] = useState(0)
   const caps = device.capabilities || []
-  const available = cards.filter(c => c.cli || c.desktop || c.read || c.write)
-  const card = available.find(c => c.id === selected) || available.find(c => c.write) || available[0]
-  const requireLocal = Boolean(device.policy?.require_local_high_risk)
+  const available = cards.filter(c => Object.hasOwn(agents, c.id) && (c.cli || c.desktop || c.read || c.write))
+  const card = available.find(c => c.write) || available[0]
+  const [launch, setLaunch] = useState<{ provider: string }>()
 
-  useEffect(() => {
+  useAgentRead(hidden, signal => {
     if (reason) return
-    const controller = new AbortController()
     setError('')
     setLoading(true)
-    req<Card[]>(`/api/v1/devices/${encodeURIComponent(device.id)}/agents/probe`, {
-      method: 'POST', signal: controller.signal,
+    req<AgentCard[]>(`/api/v1/devices/${encodeURIComponent(device.id)}/agents/probe`, {
+      method: 'POST', signal,
     }).then(result => {
-      if (!controller.signal.aborted) setCards(result)
+      if (!signal.aborted) setCards(result || [])
     }).catch(err => {
-      if (!controller.signal.aborted) setError(err.message)
-    }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
-    return () => controller.abort()
+      if (!signal.aborted) setError(err.message)
+    }).finally(() => { if (!signal.aborted) setLoading(false) })
   }, [device.id, reason, revision])
 
   async function toggle() {
@@ -71,23 +67,6 @@ function Inventory({ device, refreshDevices, back }: Props) {
     </button>
   )
 
-  const providerChoice = !reason && available.length > 0 ? (
-    <Choice
-      label="设备 Agent"
-      className="compact native-provider-choice"
-      icon={<IconCpu size={14} />}
-      value={card?.id || ''}
-      placeholder="选择 Agent"
-      items={available.map(c => ({
-        value: c.id,
-        label: providers[c.id],
-        hint: c.version || (c.desktop ? '桌面版' : '本机记录'),
-        badge: c.write ? '可对话' : '只读',
-      }))}
-      onChange={value => { select(value); setManage(false) }}
-    />
-  ) : null
-
   const headerActions = !reason ? (
     <>
       <button
@@ -101,22 +80,23 @@ function Inventory({ device, refreshDevices, back }: Props) {
         <IconRefresh size={14} className={loading ? 'spin' : undefined} />
         <span className="hide-mobile">刷新</span>
       </button>
-      <button
+      {card && <button
         type="button"
         className={`btn btn-sm ${manage ? 'btn-primary' : ''}`}
         aria-expanded={manage}
+        aria-label={manage ? '返回对话' : '管理 Agent'}
         onClick={() => setManage(!manage)}
       >
         <IconSettings size={13} />
-        <span>{manage ? '返回对话' : '管理'}</span>
-      </button>
+        <span className="hide-mobile">{manage ? '返回对话' : '管理'}</span>
+      </button>}
     </>
   ) : null
 
   const showFallback = !!reason || manage || !card
 
   return (
-    <div className="console-wrap native-center">
+    <div className="console-wrap native-center" style={hidden ? { display: 'none' } : undefined}>
       {showFallback && (
         <section className="console-main">
           <div className="console-subbar">
@@ -124,7 +104,6 @@ function Inventory({ device, refreshDevices, back }: Props) {
               {backButton}
               <span className="native-subbar-sep" aria-hidden="true" />
               <strong className="native-device" title={device.name}>{device.name}</strong>
-              {providerChoice}
             </div>
             <div className="session-actions">
               {headerActions}
@@ -140,7 +119,7 @@ function Inventory({ device, refreshDevices, back }: Props) {
                   <span className={`dot ${device.status === 'online' ? 'dot-online' : 'dot-offline'}`} />
                   <span>{device.name} · 设备 Agent</span>
                 </div>
-                <div className="hero-title">启用本机 Agent 接入</div>
+                <div className="hero-title">{enabled ? '设备 Agent 暂不可用' : '启用本机 Agent 接入'}</div>
                 <div className="hero-desc">{reason}</div>
                 <div style={{ marginTop: 20 }}>{toggleButton}</div>
               </div>
@@ -167,21 +146,25 @@ function Inventory({ device, refreshDevices, back }: Props) {
                   {toggleButton}
                 </div>
                 <div className="native-cards">
-                  {Object.entries(providers).map(([id, label]) => {
+                  {Object.entries(agents).map(([id, label]) => {
                     const c = cards.find(item => item.id === id)
-                    const statusClass = c?.write ? 'pill-ok' : c?.read || c?.desktop ? 'pill-low' : 'pill-low'
-                    const statusText = c?.write ? '可对话' : c?.read ? '仅历史' : c?.desktop ? '桌面版' : '未安装'
+                    const canChat = c?.write && caps.includes('agents.chat')
+                    const statusText = canChat ? '可对话' : c?.read ? '仅历史' : c?.desktop ? '桌面版' : c?.cli ? '仅检测到 CLI' : '未安装'
                     return (
                       <article className="card native-card" key={id}>
                         <div className="row-between">
-                          <strong>{label}</strong>
-                          <span className={`pill ${statusClass}`}>{statusText}</span>
+                          <strong className="row"><AgentMark provider={id} />{label}</strong>
+                          <span className={`pill ${canChat ? 'pill-ok' : 'pill-low'}`}>{statusText}</span>
                         </div>
                         <p className="muted native-card-meta">
                           {c?.version ? `CLI ${c.version}` : c?.cli ? 'CLI 版本未验证' : '未检测到 CLI'}
                           {c?.desktop && ' · 桌面版'}
                           {c?.read && ' · 有记录目录'}
                         </p>
+                        {available.some(a => a.id === id) && <button type="button" className="btn btn-sm"
+                          onClick={() => { setLaunch({ provider: id }); setManage(false) }}>
+                          打开 {label}
+                        </button>}
                         {caps.includes('agents.install') && caps.includes('agents.preview') && (
                           <AgentInstall device={device.id} provider={id} installed={() => refresh(n => n + 1)} />
                         )}
@@ -189,6 +172,7 @@ function Inventory({ device, refreshDevices, back }: Props) {
                     )
                   })}
                 </div>
+                <p className="muted agent-credits">搜索、时间显示和引用功能包含 Kettu 源码 · © 2026 Amigoer · <a href="/Kettu-LICENSE.txt" target="_blank" rel="noreferrer">AGPL-3.0</a> · <a href="/Kettu-LICENSE-EXCEPTION.txt" target="_blank" rel="noreferrer">附加说明</a> · <SourceLink /></p>
               </div>
             </div>
           )}
@@ -198,15 +182,15 @@ function Inventory({ device, refreshDevices, back }: Props) {
       {!reason && card && (
         <div className="native-history-shell" style={showFallback ? { display: 'none' } : undefined}>
           <AgentHistory
-            key={card.id}
             device={device}
-            provider={card.id}
-            label={providers[card.id]}
-            canChat={card.write && caps.includes('agents.chat')}
-            requireLocal={requireLocal}
+            sessions={sessions}
+            initialProvider={card.id}
+            available={available}
+            launch={launch}
+            hidden={hidden || manage}
             probeLoading={loading}
             probeError={error}
-            leadingControls={<>{backButton}<span className="native-subbar-sep" aria-hidden="true" />{providerChoice}</>}
+            leadingControls={backButton}
             trailingActions={headerActions}
           />
         </div>

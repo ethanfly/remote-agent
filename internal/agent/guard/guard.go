@@ -454,3 +454,9 @@ func NeedsApproval(tool string, risk proto.RiskLevel, policy proto.DevicePolicy)
 func CanScreenCapture(policy proto.DevicePolicy) bool {
 	return !policy.BlockScreenCapture
 }
+
+// A control grant never overrides a separate screenshot approval requirement.
+func CanStreamScreen(policy proto.DevicePolicy) bool {
+	approval, _ := NeedsApproval(proto.ToolScreenCapture, proto.RiskMedium, policy)
+	return policy.AllowRemoteInput && CanScreenCapture(policy) && !approval
+}

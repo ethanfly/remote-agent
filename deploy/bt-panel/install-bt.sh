@@ -72,7 +72,7 @@ fi
 echo ""
 echo "部署完成！请继续在宝塔面板完成最后 3 步："
 echo "  1. 宝塔 -> 网站 -> 添加站点（绑定域名），并在 SSL 中申请 Let's Encrypt 开启强制 HTTPS"
-echo "  2. 宝塔 -> 站点设置 -> 配置文件，参考 $SCRIPT_DIR/nginx.conf.tpl 添加 /ws/agent 与 SSE 反代规则"
+echo "  2. 宝塔 -> 站点设置 -> 配置文件，参考 $SCRIPT_DIR/nginx.conf.tpl 添加执行端、实时视频、交互终端 WebSocket 与 SSE 反代规则"
 echo "  3. 防火墙仅为站点放行 80 / 443，无需对外暴露 ${PORT}"
 echo ""
 echo "日志查看：tail -f $LOG_FILE"
